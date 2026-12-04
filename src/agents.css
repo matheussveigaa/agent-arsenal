@@ -1,0 +1,22 @@
+.agent-tree { padding: 16px 18px; margin-top: 18px; }
+.agent-tree-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 12px; }
+.agent-tree-heading h2 { display: flex; align-items: center; gap: 8px; margin: 0; }
+.agent-tree-heading svg, .agent-children > li > svg { color: #afd783; }
+.agent-tree-heading > span { color: #a7b4aa; font-size: 11px; }
+.agent-branch { border: 1px solid #38443c; border-radius: 8px; padding: 10px; margin-top: 9px; background: #1c2420; }
+.agent-root-label { display: flex; align-items: center; justify-content: space-between; gap: 9px; margin-bottom: 6px; }
+.agent-root-label > span, .agent-role { color: #bbceaa; font-size: 10px; font-weight: 650; }
+.agent-open {
+  display: flex; width: 100%; align-items: center; gap: 10px; text-align: left; border: 1px solid #354039;
+  color: #dfebde; background: #222c25; padding: 8px 10px; border-radius: 6px; font-size: 12px;
+}
+.agent-open[aria-pressed=true] { border-color: #9cc773; background: #303f2e; }
+.agent-open:hover { background: #2a392d; }
+.agent-open > span:first-of-type { flex: 1; min-width: 0; }
+.agent-open small { display: block; font-size: 11px; color: #a7b4aa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-status { color: #adbaaf; font-size: 10px; white-space: nowrap; }
+.agent-status.running { color: #c3e697; }
+.agent-children { list-style: none; padding: 0 0 0 12px; margin: 6px 0 0 8px; border-left: 1px solid #4c624d; }
+.agent-children > li { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
+.agent-children > li > div { flex: 1; min-width: 0; }
+.agent-role { display: block; margin: 0 0 3px 1px; }

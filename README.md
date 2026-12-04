@@ -1,0 +1,55 @@
+# Agent Arsenal Desktop
+
+Aplicação desktop local para iniciar sessões de Claude Code e Codex em um PTY, acompanhar terminais, consultar mudanças OpenSpec e descobrir skills por projeto, usuário e catálogo interno.
+
+## Executar
+
+Requisitos: Node.js, npm e pelo menos um CLI (`claude` ou `codex`) instalado e autenticado no PATH. Instale as dependências com `npm install`, inicie o ambiente de desenvolvimento com `npm run dev` e selecione a pasta do projeto na interface. Para compilar o frontend, use `npm run build`; para gerar os pacotes da plataforma atual, use `npm run dist`. A compilação do `node-pty` pode exigir ferramentas nativas de compilação para a plataforma.
+
+O instalador Windows é NSIS. No Linux x64, dê permissão de execução ao arquivo com `chmod +x 'Agent Arsenal-0.5.4.AppImage'` e abra-o. Se a distribuição não tiver FUSE disponível, adicione `--appimage-extract-and-run` ao executar o arquivo.
+
+## Projetos salvos
+
+No menu do projeto, use **Adicionar projetos** para cadastrar pastas. Trocar de projeto mantém as sessões abertas dos demais projetos enquanto o aplicativo estiver em execução. Na próxima abertura, o Agent Arsenal recupera a lista, o último projeto, o contexto e o agente selecionados. Remover um projeto do menu retira apenas a entrada da lista e preserva a memória. Adicione uma vez os projetos usados nas versões anteriores para reencontrar seus registros.
+
+Para gerar o AppImage em Linux, instale Node.js 22.12 ou mais recente, Python 3, `make` e um compilador C++. Use `npm ci` e `npm run dist:linux`. Se o Node.js estiver em uma instalação que inclui `include/node`, aponte `npm_config_nodedir` para a raiz da instalação ao rodar `npm ci`. Isso permite compilar o PTY usando os cabeçalhos locais.
+
+As dependências transitivas `tar` e `minimatch` têm versões corrigidas fixadas em `overrides` no `package.json` enquanto o empacotador ainda declara versões anteriores. Como essas substituições cruzam versões principais, valide novamente os pacotes de cada plataforma após atualizar dependências. Execute `npm audit` para consultar os avisos conhecidos atuais.
+
+## Sessões e permissões
+
+As sessões usam os CLIs locais e suas autenticações. O orquestrador usa um PTY interativo. Cada subagente usa um processo separado e não interativo (`claude -p` ou `codex exec`) com saída estruturada para que o aplicativo capture o repasse final. No Windows, atalhos npm reconhecidos são executados pelo Node.js com argumentos separados. As permissões e o sandbox são os configurados no CLI.
+
+## Skills e especificações
+
+Em **Especificações → OpenSpec Brownfield**, use **Inicializar OpenSpec** para preparar um projeto existente. O aplicativo usa o CLI oficial que acompanha o pacote e copia somente a pasta gerada `openspec/`. Se o projeto ou sua raiz Git já tiver essa pasta, a inicialização é ignorada.
+
+Escolha uma skill no formulário **Inicie um agente** ou use **Skills → Usar em uma sessão**. Selecione Claude Code ou Codex, escolha o modo de sessão e informe a tarefa. O aplicativo combina a tarefa e as instruções no primeiro prompt da sessão interativa ou do subagente. Os workflows internos são instruções para o agente, sem dependência de serviços de terceiros.
+
+Skills do projeto em `.arsenal/skills` têm prioridade sobre as do usuário em `~/.agent-arsenal/skills` e sobre o catálogo interno. Um `SKILL.md` usa o corpo Markdown como instruções. Um YAML pode fornecer o texto em `instructions` ou `prompt`. A biblioteca monitora alterações nesses arquivos.
+
+A visualização de OpenSpec lê `proposal.md`, `design.md` e `tasks.md` em `openspec/changes`. A gravação automática de conversas em SpecStory, a sincronização remota, o lockfile, os presets, o reinício ancorado na spec e a aprovação por cards ainda estão pendentes.
+
+## Contextos compartilhados
+
+Na **Central de agentes**, selecione um contexto ou crie um novo. As notas, as tarefas iniciais, o estado das sessões e os repasses ficam em `context-memory/`, dentro da pasta de dados do Agent Arsenal no perfil do usuário. Cada pasta de projeto tem sua própria memória, inclusive quando duas cópias do mesmo repositório estão na máquina. **Sobre o projeto** vale para todos os contextos daquela cópia.
+
+Na aba **Memórias**, selecione um contexto e use **Conteúdo salvo** para ler as notas do contexto e do projeto ou escolher qualquer sessão registrada. O visor separa repasse manual (`.md`), resultado e registro da sessão (`.json`) e saída recente (`.log`). A aba também mostra o local dos arquivos e permite editar ou gerenciar os dados sem abrir uma sessão.
+
+Na primeira abertura de um projeto, o app importa as memórias antigas de `.arsenal/contexts/` e `.arsenal/project-context.md`, quando existirem, deixando os arquivos originais no lugar. Os arquivos antigos continuam sujeitos às regras de Git do projeto até serem tratados pela equipe.
+
+As novas sessões recebem um resumo e o caminho da memória. Em um terminal interativo, use **Continuar com a memória atualizada** para copiar um novo pedido com o resumo mais recente. Se o sandbox do CLI bloquear a gravação fora do projeto, use **Editar repasse** no registro da sessão para salvar o texto pelo aplicativo.
+
+Em **Gerenciar memória**, você pode zerar o contexto mantendo o grupo, excluir um grupo personalizado ou limpar as notas gerais do projeto. Os dados vão para uma lixeira no seu perfil, de onde podem ser restaurados ou excluídos definitivamente após confirmação. Restaurar um contexto que já existe cria uma cópia com o sufixo **(restaurado)**. Encerre as sessões ativas de um grupo antes de zerá-lo ou excluí-lo.
+
+## Orquestração
+
+Abra uma sessão **Orquestrador** na Central de agentes e use **Novo subagente** na árvore do contexto. Escolha Claude Code ou Codex para a tarefa delegada. O Agent Arsenal inicia o processo diretamente e registra o vínculo. O subagente recebe a tarefa, um resumo curto do projeto e do contexto e o repasse do orquestrador quando houver. O terminal do subagente exibe a saída sem entrada interativa.
+
+O repasse final do subagente fica na atividade do contexto. Para levá-lo ao orquestrador, use **Continuar com a memória atualizada**. Os subagentes podem terminar mesmo depois que o terminal do orquestrador for fechado. Os processos compartilham a pasta do projeto, por isso convém delegar tarefas com escopos de edição distintos.
+
+Ao fechar o app, os processos são encerrados e a árvore, os resultados e o trecho recente da saída dos terminais ficam no perfil local. Use **Retomar conversa** quando o ID nativo estiver salvo. Para um terminal Codex sem ID, **Escolher conversa no Codex** abre o seletor nativo do projeto. **Reabrir com memória** abre uma conversa nova e mantém o vínculo com o histórico do app. Para retomar ou reexecutar um subagente interrompido, reabra primeiro o orquestrador original.
+
+## Painel do terminal
+
+Arraste a borda superior do painel para ajustar a altura. Com o foco na borda, use **↑**, **↓**, **Home** e **End**. Na barra do terminal, escolha entre **Encaixar embaixo**, **Sobrepor ao conteúdo** e **Abrir em janela separada**. Fechar a janela separada devolve o terminal ao painel. Os controles **Maximizar altura** e **Recolher painel** ajustam a área ocupada sem encerrar a sessão.

@@ -1,0 +1,84 @@
+.app { height: 100dvh; min-height: 0; overflow: hidden; }
+.app > main.workspace-main { display: flex; flex-direction: column; position: relative; min-height: 0; height: 100%; }
+.workspace-main > header { flex: 0 0 auto; }
+.workspace-scroll { flex: 1; min-height: 0; overflow: auto; }
+.terminal-mount { flex: 0 0 auto; min-width: 0; }
+.terminal-mount.docked { height: var(--terminal-height); border-top: 1px solid #414e44; }
+.terminal-mount.overlay {
+  height: var(--terminal-height); position: absolute; z-index: 4; inset: auto 12px 12px;
+  border: 1px solid #4d5d50; border-radius: 8px; box-shadow: 0 12px 34px #0009; overflow: hidden;
+}
+.terminal-mount.collapsed { height: 39px; }
+.terminal-placeholder { padding: 7px 13px; border-top: 1px solid #39443c; }
+.terminal-host, .terminal-dock, .terminal-dock-content { height: 100%; min-height: 0; }
+.terminal-dock { display: flex; flex-direction: column; background: #18201a; color: #e0ebde; }
+.terminal-dock-content { flex: 1; container-type: size; }
+.terminal-dock-content[hidden] { display: none; }
+.terminal-resize {
+  position: relative; flex: 0 0 6px; cursor: ns-resize; background: #263428; touch-action: none; z-index: 1;
+}
+.terminal-resize:hover, .terminal-resize:focus-visible { background: #8ba977; outline: none; }
+.terminal-toolbar {
+  flex: 0 0 37px; display: flex; justify-content: space-between; align-items: center; padding: 0 12px;
+  border-bottom: 1px solid #3a473e;
+}
+.terminal-toolbar strong { font-size: 12px; font-weight: 650; }
+.terminal-placement { display: flex; align-items: center; gap: 3px; }
+.terminal-placement button {
+  display: grid; place-items: center; border: 1px solid transparent; padding: 4px;
+  border-radius: 4px; color: #bfcfc3; background: transparent; cursor: pointer;
+}
+.terminal-placement button:hover { background: #314236; }
+.terminal-placement button[aria-pressed=true] { color: #caeca7; background: #344535; border-color: #4c6650; }
+.terminal-dock .terminal-panel {
+  display: flex; flex-direction: column; height: 100%; min-height: 0; margin: 0; border: 0; border-radius: 0; animation: none;
+}
+.terminal-dock .terminal-head { padding: 4px 12px; min-height: 32px; gap: 7px; }
+.terminal-dock .terminal-head h2 { font-size: 12px; margin: 0; }
+.terminal-dock .terminal-context-name { margin: 0; font-size: 10px; }
+.terminal-dock .terminal-actions { flex-wrap: wrap; justify-content: flex-end; }
+.terminal-dock .terminal-actions button { padding: 4px 7px; }
+.terminal-dock :is(.terminal-head, .terminal-session-navigation, .notice, .terminal-footer, .context-followup) { flex: 0 0 auto; }
+.terminal-session-navigation { min-width: 0; }
+.terminal-session-navigation .tabs { overflow-x: auto; scrollbar-width: thin; }
+.terminal-session-navigation .tabs button {
+  display: flex; align-items: center; flex: 0 0 auto; gap: 6px; padding: 5px 10px;
+}
+.terminal-tab { display: flex; flex: 0 0 auto; align-items: center; border-bottom: 2px solid transparent; }
+.terminal-tab.active { background: #202720; border-color: #b9e781; }
+.terminal-session-navigation .terminal-tab button { border-bottom: 0; }
+.terminal-tab.active .terminal-tab-select { color: #dbead9; }
+.terminal-session-navigation .terminal-tab-close {
+  justify-content: center; width: 24px; height: 23px; margin-right: 3px; padding: 0; border-radius: 4px;
+}
+.terminal-tab-close svg { color: inherit; }
+.terminal-session-navigation .tab-dot { margin: 0 2px 0 0; flex: 0 0 6px; }
+.terminal-session-navigation small, .terminal-session-task {
+  max-width: 26ch; overflow: hidden; text-overflow: ellipsis;
+}
+.terminal-session-navigation .terminal-session-members {
+  padding-left: 12px; background: #141b17; border-color: #29362d;
+}
+.terminal-session-members svg, .terminal-branch-count { color: #a5c384; }
+.terminal-branch-count { display: inline-flex; align-items: center; gap: 4px; margin-left: 4px; font-size: 10px; }
+.terminal-dock .terminal-body { flex: 1 1 0; height: auto; min-height: 0; overflow: hidden; padding: 6px 10px; transition: none; }
+.terminal-dock .terminal-body :is(.xterm-viewport, .archived-output) { overscroll-behavior: contain; }
+.terminal-dock .notice { margin: 0; padding: 5px 12px; }
+.terminal-dock .terminal-footer { padding: 4px 12px; }
+.terminal-dock .context-followup { max-height: 28%; overflow: auto; padding: 5px 12px; }
+.orchestrator-composer { flex: 0 0 auto; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 5px 12px; }
+.orchestrator-composer textarea { flex: 1; min-width: 0; min-height: 30px; height: 30px; padding: 6px 8px; margin: 0; resize: none; }
+.orchestrator-composer p { flex-basis: 100%; }
+.orchestrator-mode { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.orchestrator-mode input { accent-color: #c5f477; }
+.terminal-handoff {
+  flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 4px 12px; color: #d3e9c3; background: #252f24; font-size: 11px;
+}
+.terminal-handoff span { margin-right: auto; }
+.terminal-handoff .context-action { padding: 3px 7px; }
+@container (max-height: 250px) {
+  .terminal-dock .terminal-status-footer { display: none; }
+}
+.terminal-popup { margin: 0; height: 100dvh; overflow: hidden; background: #18201a; }
+.terminal-popup .terminal-host { height: 100dvh; }
