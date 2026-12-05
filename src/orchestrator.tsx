@@ -1,20 +1,20 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Braces, ChevronRight, GitBranch, LoaderCircle, MessageSquare, TerminalSquare, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronRight, GitBranch, LoaderCircle, MessageSquare, TerminalSquare, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
-import type { AgentSession } from './agents';
+import { subagentModelLabel, type AgentSession } from './agents';
+import { ActivityGroup, type ActivityEntry } from './conversation-activity';
+import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
 import type { HarnessModel, SessionModel } from './session-models';
 import imageLimits from '../electron/message-images.json';
 import './orchestrator.css';
+import { WorkflowStatus, type Workflow, type WorkflowRun } from './workflows';
 
 export type Delivery = 'pending' | 'sending' | 'answered' | 'failed';
-type Entry = {
-  seq: number;
+type Entry = ActivityEntry & {
   kind: 'user' | 'assistant' | 'handoff' | 'tool' | 'notice' | 'error' | 'log';
-  text: string;
   source?: string;
-  summary?: string;
   images?: string[];
 };
 type Approval = { id: string; title: string; detail: string; cwd?: string; reason?: string; canRemember?: boolean };
@@ -22,7 +22,10 @@ type Prompt = { key: string; text: string; header?: string; multiple: boolean; c
   options: { label: string; description?: string }[] };
 type Question = { id: string; prompts: Prompt[] };
 export type ConversationPreview = { drafts: { id: string; text: string }[]; tools: { id: string; title: string }[] };
-export type Conversation = { entries: Entry[]; running: boolean; queued: number; configuration?: SessionModel;
+type ConversationPage = { entries: Entry[]; before?: number };
+export type Conversation = ConversationPage & { running: boolean; queued: number; configuration?: SessionModel;
+  workflow?: WorkflowRun;
+  usage?: TokenUsage; limits?: ProviderLimit[];
   effective?: SessionModel; changingModel?: boolean; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
   pendingMessages?: { id: string; message: string; imageCount?: number }[] };
 export type SessionActivity = { running: boolean; queued: number; approvals: number; questions?: number };
@@ -50,14 +53,44 @@ function groupActivity(entries: Entry[]) {
   return groups;
 }
 
-function Message({ entry, agent, prepareHandoff }: { entry: Entry; agent: string; prepareHandoff(text: string): void }) {
+function ConversationMarkdown({ text, project }: { text: string; project: string }) {
+  const [linkError, setLinkError] = useState(false);
+
+  async function openLink(href: string) {
+    setLinkError(false);
+    try { await window.arsenal.openConversationLink(project, href); }
+    catch { setLinkError(true); }
+  }
+
+  return <div className="conversation-markdown">
+    <ReactMarkdown skipHtml disallowedElements={['img']} remarkPlugins={[remarkGfm]}
+      urlTransform={(url, key) => {
+        if (key !== 'href' || /^[#]|^[\\/]{2}/.test(url)) return '';
+        if (/^(?:https?|file):\/\/|^[a-z]:(?:[\\/]|%5c)/i.test(url)) return url;
+        return /^[a-z][a-z\d+.-]*:/i.test(url.replace(/:\d+(?::\d+)?$/, '')) ? '' : url;
+      }}
+      components={{
+        a: ({ href, children, title }) => href ? <a href={href} title={title} target="_blank" rel="noreferrer"
+          onClick={event => { event.preventDefault(); void openLink(href); }}
+          onAuxClick={event => {
+            event.preventDefault();
+            if (event.button === 1) void openLink(href);
+          }}>{children}</a> : <span>{children}</span>,
+      }}>{text}</ReactMarkdown>
+    {linkError && <p className="conversation-note error" role="alert">Não foi possível abrir o destino do link.</p>}
+  </div>;
+}
+
+function Message({ entry, agent, project, prepareHandoff }: {
+  entry: Entry; agent: string; project: string; prepareHandoff(text: string): void;
+}) {
   if (entry.kind === 'error' || entry.kind === 'notice') {
     return <p className={'conversation-note ' + entry.kind}>{entry.text}</p>;
   }
   if (entry.kind === 'handoff') {
     return <div className="conversation-handoff">
       <GitBranch size={15} aria-hidden="true"/>
-      <div><strong>Repasse de {entry.source ?? 'subagente'}</strong><p>{entry.text}</p></div>
+      <div><strong>Repasse de {entry.source ?? 'subagente'}</strong><ConversationMarkdown text={entry.text} project={project}/></div>
     </div>;
   }
   return <article className={'conversation-message ' + entry.kind}>
@@ -68,12 +101,7 @@ function Message({ entry, agent, prepareHandoff }: { entry: Entry; agent: string
         {entry.images.map((url, index) => imageLimits.types.some(type => url.startsWith(`data:${type};base64,`))
           && <img key={index} src={url} alt={`Imagem anexada ${index + 1}`}/>)}
       </div> : null}
-    </>
-      : <div className="conversation-markdown"><ReactMarkdown skipHtml disallowedElements={['img']} remarkPlugins={[remarkGfm]}
-        components={{
-          a: ({ href, children }) => href && /^https?:\/\//i.test(href)
-            ? <a href={href} target="_blank" rel="noreferrer">{children}</a> : <span>{children}</span>,
-        }}>{entry.text}</ReactMarkdown></div>}
+    </> : <ConversationMarkdown text={entry.text} project={project}/>}
     {entry.kind === 'assistant' && <button className="context-action" type="button" onClick={() => prepareHandoff(entry.text)}>
       Usar como repasse
     </button>}
@@ -91,8 +119,9 @@ function ConversationModel({ session, conversation, openPanel, closePanel }: {
   const configuration = conversation?.configuration ?? { model: session.model, effort: session.effort };
   const active = conversation?.effective?.model ?? configuration.model ?? 'Padrão do provedor';
   const activeEffort = conversation?.effective?.effort ?? configuration.effort;
-  const label = active + (activeEffort ? ' · esforço ' + activeEffort : '');
-  const editable = Boolean(conversation?.configuration && !session.archived && session.exitCode === undefined);
+  const background = session.mode === 'background-subagent';
+  const label = background ? subagentModelLabel(session) : active + (activeEffort ? ' · esforço ' + activeEffort : '');
+  const editable = Boolean(!background && conversation?.configuration && !session.archived && session.exitCode === undefined);
   const selected = models?.find(model => draft?.model ? model.id === draft.model : model.isDefault);
   const levels = selected?.efforts ?? (session.driver === 'claude'
     ? ['low', 'medium', 'high', 'xhigh', 'max']
@@ -130,7 +159,7 @@ function ConversationModel({ session, conversation, openPanel, closePanel }: {
 
   return <div className="conversation-model">
     <div className="conversation-model-status">
-      <span aria-label="Modelo atual" title={label}>{label}</span>
+      <span aria-label={background ? 'Modelo e esforço do subagente' : 'Modelo atual'} title={label}>{label}</span>
       {editable && <button type="button" className="context-action" onClick={open} disabled={Boolean(draft) || conversation?.changingModel}>
         <span className="conversation-model-label">Alterar modelo e esforço</span>
       </button>}
@@ -288,6 +317,9 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const [answered, setAnswered] = useState<string>();
   const [approvalError, setApprovalError] = useState('');
   const [queueError, setQueueError] = useState('');
+  const [historyPage, setHistoryPage] = useState<ConversationPage & { cursors: number[] }>();
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyError, setHistoryError] = useState('');
   const scroll = useRef<HTMLDivElement>(null);
   useEffect(() => window.arsenal.onEvent(event => {
     if (event.id === session.id && event.type === 'conversation-preview' && event.preview) setPreview(event.preview);
@@ -295,16 +327,40 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const live = preview ?? conversation?.preview;
 
   useLayoutEffect(() => {
-    if (following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [conversation, live, following, raw]);
+    if (historyPage && scroll.current) scroll.current.scrollTop = 0;
+  }, [historyPage, raw]);
+  useLayoutEffect(() => {
+    if (!historyPage && following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [historyPage, conversation, live, following, raw]);
 
-  const entries = conversation?.entries ?? [];
+  const visiblePage = historyPage ?? conversation;
+  const olderCursor = visiblePage?.before;
+  const entries = visiblePage?.entries ?? [];
   const activity = groupActivity(entries);
   const waiting = conversation?.running;
   const queued = conversation?.queued ?? 0;
   const approvals = conversation?.approvals?.filter(item => item.id !== answered) ?? [];
   const questions = conversation?.questions ?? [];
   const pendingMessages = conversation?.pendingMessages ?? [];
+
+  async function openHistory(cursors: number[]) {
+    setHistoryError('');
+    const before = cursors.at(-1);
+    if (before === undefined) {
+      setHistoryPage(undefined);
+      setFollowing(true);
+      return;
+    }
+    setLoadingHistory(true);
+    try {
+      const page = await window.arsenal.readConversation(session.project, session.contextId, session.id, before);
+      setHistoryPage({ entries: page.entries, before: page.before, cursors });
+    } catch (failure) {
+      setHistoryError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setLoadingHistory(false);
+    }
+  }
 
   async function removeMessage(id: string, restore = false) {
     setQueueError('');
@@ -344,38 +400,49 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
     {questions.map(question => <QuestionCard key={question.id} question={question}
       respond={answers => window.arsenal.answerQuestion(session.project, session.contextId, session.id, question.id, answers)}/>)}
   </>;
-  return <section className={'orchestrator-pane' + (raw ? ' raw' : '')} aria-label="Orquestrador integrado">
+  const background = session.mode === 'background-subagent';
+  return <section className={'orchestrator-pane' + (raw ? ' raw' : '')} aria-label={background ? 'Conversa do subagente' : 'Orquestrador integrado'}>
+    {conversation?.workflow && <WorkflowStatus key={conversation.workflow.id} sessionId={session.id} run={conversation.workflow}
+      editable={!session.archived && session.exitCode === undefined && !conversation.running}/>}
+    {!raw && <ConversationUsage session={session} usage={conversation?.usage} limits={conversation?.limits}
+      running={conversation?.running ?? false}/>}
     {raw && requests}
+    {!raw && (olderCursor !== undefined || historyPage) && <nav className="conversation-navigation" aria-label="Navegar pelo histórico">
+      {olderCursor !== undefined && <button type="button" className="context-action" disabled={loadingHistory}
+        onClick={() => void openHistory([...(historyPage?.cursors ?? []), olderCursor])}>
+        <ArrowUp size={14}/> Mensagens anteriores
+      </button>}
+      {historyPage && historyPage.cursors.length > 1 && <button type="button" className="context-action" disabled={loadingHistory}
+        onClick={() => void openHistory(historyPage.cursors.slice(0, -1))}>Próxima página</button>}
+      {historyPage && <button type="button" className="context-action" disabled={loadingHistory}
+        onClick={() => void openHistory([])}><ArrowDown size={14}/> Voltar à conversa recente</button>}
+      {loadingHistory && <span role="status">Carregando histórico…</span>}
+    </nav>}
     {!raw && <div className="conversation-scroll" ref={scroll} onScroll={event => {
       const node = event.currentTarget;
-      setFollowing(node.scrollHeight - node.scrollTop - node.clientHeight < 52);
+      if (!historyPage) setFollowing(node.scrollHeight - node.scrollTop - node.clientHeight < 52);
     }}>
       <div className="conversation-history" aria-label="Histórico da conversa" onLoadCapture={event => {
-        if (event.target instanceof HTMLImageElement && following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+        if (!historyPage && event.target instanceof HTMLImageElement && following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
       }}>
         {error && <p className="conversation-note error" role="alert">{error}</p>}
+        {historyError && <p className="conversation-note error" role="alert">{historyError}</p>}
         {!error && !conversation && <p className="conversation-empty" role="status">Carregando conversa…</p>}
         {conversation && !activity.length && <p className="conversation-empty">
-          {session.archived ? 'A saída das sessões anteriores está disponível em Saída do CLI.' : 'Envie uma mensagem para começar.'}
+          {session.archived ? 'A saída das sessões anteriores está disponível em Saída do CLI.'
+            : background ? 'Aguardando atividade do subagente…' : 'Envie uma mensagem para começar.'}
         </p>}
         {activity.map(group => group.tools
-          ? <details className="conversation-tools" key={group.key}>
-            <summary><ChevronRight size={13}/><Braces size={14}/>
-              {group.items[0].summary ?? (group.items.length === 1 ? '1 atividade do CLI' : group.items.length + ' atividades do CLI')}
-              {group.items[0].summary && group.items.length > 1 && <span>+{group.items.length - 1}</span>}
-            </summary>
-            <ul>{group.items.map(entry => <li key={entry.seq}>
-              {entry.summary && <strong>{entry.summary}</strong>}<pre>{entry.text}</pre>
-            </li>)}</ul>
-          </details>
-          : <Message key={group.key} entry={group.items[0]} agent={session.name} prepareHandoff={prepareHandoff}/>)}
-        {live?.drafts.map(({ id, text }) => <article className="conversation-message assistant streaming" key={id}
+          ? <ActivityGroup key={group.key} entries={group.items}/>
+          : <Message key={group.key} entry={group.items[0]} agent={session.name} project={session.project}
+            prepareHandoff={prepareHandoff}/>)}
+        {!historyPage && live?.drafts.map(({ id, text }) => <article className="conversation-message assistant streaming" key={id}
           aria-label="Resposta em andamento"><span className="conversation-author">{session.name}</span>
           <p>{text}</p></article>)}
         {requests}
       </div>
     </div>}
-    {!raw && !following && <button type="button" className="conversation-latest" onClick={() => setFollowing(true)}><ArrowDown size={14}/> Ir ao fim</button>}
+    {!raw && !historyPage && !following && <button type="button" className="conversation-latest" onClick={() => setFollowing(true)}><ArrowDown size={14}/> Ir ao fim</button>}
     {panel === 'resume' && <ResumePicker sessions={resumable} resume={resume} close={closePanel}/>}
     {panel === 'status' && <div className="conversation-panel" aria-label="Estado da sessão">
       <span>{session.name} · {waiting ? 'Em execução' : 'Ocioso'} · {queued} na fila · {approvals.length} permissões · {questions.length} perguntas</span>
@@ -422,9 +489,10 @@ function imageBytes(url: string) {
   return base64Length * 3 / 4 - (url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0);
 }
 
-export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPanel, entries, running, recovering }: {
+export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPanel, entries, running, recovering, workflows, workflow, selectWorkflow }: {
   id: string; draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
   openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean;
+  workflows: Workflow[]; workflow?: string; selectWorkflow(id?: string): void;
 }) {
   const { message, images } = draft;
   const [sending, setSending] = useState(false);
@@ -515,7 +583,8 @@ export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPan
     setSending(true);
     setError('');
     try {
-      await window.arsenal.sendPrompt(id, message, images);
+      await window.arsenal.sendPrompt(id, message, images, workflow);
+      if (workflow) selectWorkflow();
       history.current = undefined;
       updateDraft(current => ({
         message: current.message === message ? '' : current.message,
@@ -529,6 +598,12 @@ export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPan
   }
 
   return <form className="orchestrator-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
+    <label className="workflow-chat-picker">Workflow da próxima tarefa
+      <select value={workflow ?? ''} disabled={sending || !workflows.length} onChange={event => selectWorkflow(event.target.value || undefined)}>
+        <option value="">Sem workflow</option>
+        {workflows.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select>
+    </label>
     {!!matches.length && <ul className="orchestrator-commands" id={menuId} role="listbox" aria-label="Comandos do chat">
       {matches.map(({ name, label }, index) => <li key={name} role="option" id={`${menuId}-${index}`} aria-selected={index === selection}
         onMouseDown={event => event.preventDefault()} onClick={() => void send('/' + name)}>

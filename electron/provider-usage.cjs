@@ -1,0 +1,111 @@
+const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+const percentage = value => Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : undefined;
+
+function tokenSnapshot(value) {
+  return { total: tokenCount(value?.total), current: tokenCount(value?.current), nativeTotal: tokenCount(value?.nativeTotal) };
+}
+
+function claudeLimits(info) {
+  if (!info || typeof info !== 'object') return [];
+  const id = info.rateLimitType;
+  const remaining = percentage(Number.isFinite(info.utilization) ? (1 - info.utilization) * 100
+    : info.status === 'rejected' ? 0 : undefined);
+  if (typeof id !== 'string' || !/^[a-z_]{1,40}$/.test(id) || remaining === undefined) return [];
+  return [{ id, remaining, resetsAt: timestamp(info.resetsAt) }];
+}
+
+function timestamp(value) {
+  return Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000 ? value : undefined;
+}
+
+function codexLimits(snapshot) {
+  const groups = Object.values(snapshot?.rateLimitsByLimitId ?? {}).filter(group => group && typeof group === 'object');
+  if (!groups.length && snapshot?.rateLimits) groups.push(snapshot.rateLimits);
+  const limits = new Map();
+  for (const group of groups.slice(0, 20)) {
+    const rawId = group.limitId ?? 'codex';
+    if (typeof rawId !== 'string' || !/^[\w-]{1,80}$/.test(rawId)) continue;
+    const name = rawId === 'codex' ? undefined : (typeof group.limitName === 'string' ? group.limitName.slice(0, 80) : rawId);
+    for (const slot of ['primary', 'secondary', 'individualLimit']) {
+      const window = group[slot];
+      const remaining = percentage(slot === 'individualLimit' && window?.limit !== 'unlimited' ? window?.remainingPercent
+        : Number.isFinite(window?.usedPercent) ? 100 - window.usedPercent : undefined);
+      if (remaining === undefined) continue;
+      const id = `${rawId}:${slot}`;
+      limits.set(id, { id, name, remaining, resetsAt: timestamp(window.resetsAt), minutes: tokenCount(window.windowDurationMins),
+        monthly: slot === 'individualLimit' });
+    }
+  }
+  return [...limits.values()];
+}
+
+function mergeLimits(previous, windows, replace = false, updatedAt = Date.now()) {
+  const merged = new Map(replace ? [] : previous?.map(item => [item.id, item]));
+  for (const window of windows) merged.set(window.id, { ...window, updatedAt });
+  return [...merged.values()];
+}
+
+const claudeFields = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
+
+function wireTokens(usage, fields) {
+  const counts = fields.map(field => tokenCount(usage?.[field]));
+  if (counts.every(count => count === undefined)) return undefined;
+  return tokenCount(counts.reduce((sum, count) => sum + (count ?? 0), 0));
+}
+
+function trackWorkerUsage(driver, { nativeTotal, resumed = false } = {}, publish) {
+  const messages = new Map();
+  const streams = new Map();
+  let baseline = nativeTotal ?? (resumed ? undefined : 0);
+  let previous;
+  function notify(current, nativeTotal) {
+    if (current === previous?.current && nativeTotal === previous?.nativeTotal) return;
+    previous = { current, nativeTotal };
+    publish(previous);
+  }
+  function claude(event) {
+    if (event.type === 'result') {
+      const reported = wireTokens(event.usage, claudeFields);
+      if (reported !== undefined) notify(reported);
+      return;
+    }
+    let id, usage;
+    if (event.type === 'stream_event') {
+      const raw = event.event;
+      const stream = event.parent_tool_use_id ?? '';
+      if (raw?.type === 'message_start') streams.set(stream, raw.message?.id);
+      id = streams.get(stream);
+      usage = raw?.type === 'message_start' ? raw.message?.usage : raw?.type === 'message_delta' ? raw.usage : undefined;
+    } else if (event.type === 'assistant') {
+      id = event.message?.id;
+      usage = event.message?.usage;
+    }
+    if (typeof id !== 'string' || wireTokens(usage, claudeFields) === undefined) return;
+    const counts = { ...messages.get(id) };
+    for (const field of claudeFields) {
+      const value = tokenCount(usage[field]);
+      if (value !== undefined) counts[field] = Math.max(value, counts[field] ?? 0);
+    }
+    messages.set(id, counts);
+    notify([...messages.values()].reduce((sum, counts) => sum + wireTokens(counts, claudeFields), 0));
+  }
+  return {
+    event(event) {
+      if (driver === 'claude') claude(event);
+      else if (event.type === 'turn.completed') {
+        const total = wireTokens(event.usage, ['input_tokens', 'output_tokens']);
+        if (total !== undefined) this.codex(total);
+      }
+    },
+    codex(total, replay = false, last) {
+      if (tokenCount(total) === undefined) return;
+      if (replay) { baseline = total; return; }
+      // Older app-servers may skip the historical snapshot on resume. The first live increment supplies the baseline.
+      if (baseline === undefined && tokenCount(last) !== undefined && last <= total) baseline = total - last;
+      if (baseline !== undefined && total < baseline) baseline = 0;
+      notify(baseline === undefined ? undefined : total - baseline, total);
+    },
+  };
+}
+
+module.exports = { tokenSnapshot, claudeLimits, codexLimits, mergeLimits, trackWorkerUsage };

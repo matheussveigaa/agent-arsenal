@@ -41,6 +41,15 @@ async function client(url) {
   };
 }
 
+async function verifySessionTitle(app, row, provider, title, active = true) {
+  const name = provider === 'claude' ? 'Claude Code' : 'OpenAI Codex';
+  await waitFor(() => app.run(`Array.from(document.querySelectorAll(${JSON.stringify(row + ' .terminal-tab-select')}))
+    .some(button => (!${active} || button.getAttribute('aria-pressed') === 'true')
+      && button.querySelector('.terminal-session-task')?.textContent === ${JSON.stringify(title)}
+      && button.querySelector(${JSON.stringify('.session-provider-icon.' + provider)})?.getAttribute('aria-label') === ${JSON.stringify(name)}
+      && !button.textContent.includes(${JSON.stringify(name)}))`));
+}
+
 async function verifyScrollbars(app, provider, selectors) {
   await app.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
   for (const selector of selectors) {
@@ -60,6 +69,44 @@ async function verifyScrollbars(app, provider, selectors) {
       width: '10px', height: '10px', color: 'rgb(99, 116, 106)', radius: '999px', nativeWidth: 'auto',
     }, `${provider}: ${selector}`);
   }
+}
+
+async function verifyConversationLinks(app, main, project, provider) {
+  await main.run(`(() => {
+    const { shell } = process.mainModule.require('electron');
+    globalThis.testChatLinkCalls = [];
+    const originals = {};
+    for (const method of ['openExternal', 'openPath', 'showItemInFolder']) {
+      originals[method] = shell[method];
+      shell[method] = target => { testChatLinkCalls.push([method, target]); return ''; };
+    }
+    globalThis.restoreTestChatLinkShell = () => Object.assign(shell, originals);
+  })()`);
+  const link = label => `Array.from(document.querySelectorAll('.conversation-message.assistant .conversation-markdown a'))
+    .find(item => item.textContent === ${JSON.stringify(label)})`;
+  const web = 'https://example.com/arsenal?provider=' + provider + '#chat';
+  await waitFor(() => app.run(`Boolean(${link(web)})`));
+  const initialUrl = await app.run('location.href');
+  for (const label of [web, 'Arquivo absoluto', 'Arquivo relativo', 'Pasta local']) {
+    assert(await app.run(`Boolean(${link(label)})`), `${provider}: ${label}`);
+    await app.run(`${link(label)}.click()`);
+  }
+  const calls = await waitFor(async () => {
+    const calls = await main.run('testChatLinkCalls');
+    return calls.length >= 4 && calls;
+  });
+  assert.deepEqual(calls.sort(), [
+    ['openExternal', web],
+    ['openPath', path.join(project, 'pasta do projeto')],
+    ['showItemInFolder', path.join(project, 'AGENTS.md')],
+    ['showItemInFolder', path.join(project, 'AGENTS.md')],
+  ].sort());
+  assert.equal(await app.run(`Boolean(${link('Protocolo não permitido')})`), false);
+  await app.run(`${link('Destino ausente')}.click()`);
+  await waitFor(() => app.run('Boolean(document.querySelector(".conversation-markdown [role=alert]"))'));
+  assert.equal(await app.run('location.href'), initialUrl);
+  assert.equal((await main.run('testChatLinkCalls')).length, 4);
+  await main.run('restoreTestChatLinkShell(); true');
 }
 
 async function terminalSplit(app) {
@@ -111,6 +158,31 @@ async function verifyTerminalResize(app) {
   assert.equal((await terminalSplit(app)).terminalHeight, initial.terminalHeight);
 }
 
+async function verifyChatHistory(app, task) {
+  const row = `Array.from(document.querySelectorAll('.agent-open')).find(button => button.textContent.includes(${JSON.stringify(task)}))`;
+  await waitFor(() => app.run(`Boolean(${row})`));
+  await app.run(`${row}.click()`);
+  const contains = phrase => app.run(`document.querySelector('.conversation-history')?.textContent.includes(${JSON.stringify(phrase)})`);
+  const button = label => `Array.from(document.querySelectorAll('.conversation-navigation button')).find(item => item.textContent.trim() === ${JSON.stringify(label)})`;
+  const click = async label => {
+    await waitFor(() => app.run(`Boolean(${button(label)} && !${button(label)}.disabled)`));
+    await app.run(`${button(label)}.click()`);
+  };
+  await waitFor(() => contains('Última entrada do teste de histórico'));
+  assert.equal(await contains('Fim da mensagem extensa'), false);
+  await click('Mensagens anteriores');
+  await waitFor(() => contains('Entrada antiga 100'));
+  assert.equal(await contains('Última entrada do teste de histórico'), false);
+  await click('Mensagens anteriores');
+  await waitFor(() => contains('Fim da mensagem extensa'));
+  assert.equal(await app.run(`Boolean(${button('Mensagens anteriores')})`), false);
+  await click('Próxima página');
+  await waitFor(() => contains('Entrada antiga 100'));
+  assert.equal(await contains('Fim da mensagem extensa'), false);
+  await click('Voltar à conversa recente');
+  await waitFor(() => contains('Última entrada do teste de histórico'));
+}
+
 (async () => {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'arsenal-persistence-'));
   const profile = path.join(temporary, 'profile');
@@ -119,6 +191,7 @@ async function verifyTerminalResize(app) {
   const fixtureBin = path.join(temporary, 'bin');
   await Promise.all([profile, alpha, beta, fixtureBin].map(folder => fs.mkdir(folder)));
   await fs.writeFile(path.join(alpha, 'AGENTS.md'), 'PROJECT_RULE_MARKER');
+  await fs.mkdir(path.join(alpha, 'pasta do projeto'));
   await fs.mkdir(path.join(alpha, '.arsenal', 'skills'), { recursive: true });
   await fs.writeFile(path.join(alpha, '.arsenal', 'skills', 'multi-a.md'), '---\nname: Skill multi teste A\ndescription: teste\n---\nInstrução A');
   const localSkill = path.join(alpha, '.arsenal', 'skills');
@@ -228,10 +301,67 @@ async function verifyTerminalResize(app) {
     });
     const chooseHarness = (name, connection = app) => connection.run('document.querySelector(".harness-logo.' + name + '").closest("button").click()');
     const fill = (selector, value, event = 'input') => app.run('(() => { const node = document.querySelector(' + JSON.stringify(selector) + '); Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node),"value").set.call(node,' + JSON.stringify(value) + '); node.dispatchEvent(new Event(' + JSON.stringify(event) + ',{bubbles:true})); })()');
+    async function verifyWorkflowUi(workflowUi) {
+      const clickLabel = (selector, label) => workflowUi.run(`Array.from(document.querySelectorAll(${JSON.stringify(selector)}))
+        .find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
+      const fillWorkflowField = (selector, label, value, event = 'input') => workflowUi.run(`(() => {
+        const container = Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(label => label.firstChild.textContent === ${JSON.stringify(label)});
+        const input = container.querySelector('input, select, textarea');
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)});
+        input.dispatchEvent(new Event(${JSON.stringify(event)}, { bubbles: true }));
+      })()`);
+      await clickLabel('.sidebar nav button', 'Workflows');
+      await clickLabel('.workflow-editor button', 'Novo workflow');
+      await fillWorkflowField('.workflow-editor label', 'Nome do workflow', 'Entrega pela interface');
+      await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Preparar');
+      await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-prepare');
+      await clickLabel('.workflow-editor button', 'Adicionar etapa');
+      await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Conferir');
+      await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-check');
+      assert.ok(await workflowUi.run('document.querySelector("[aria-label=\\"Diagrama do workflow\\"]").textContent.includes("Turno concluído")'));
+      await clickLabel('.workflow-editor button', 'Salvar workflow');
+      await waitFor(() => workflowUi.run('document.querySelector(".workflow-editor [role=status]")?.textContent === "Workflow salvo."'));
+      const workflowId = await workflowUi.run('window.arsenal.listWorkflows().then(items => items[0].id)');
+      await clickLabel('.sidebar nav button', 'Central de agentes');
+      for (const provider of ['claude', 'codex']) {
+        await chooseHarness(provider, workflowUi);
+        await workflowUi.run(`(() => {
+          const task = document.querySelector('#session-task');
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(task, ${JSON.stringify('workflow-test: ui-start-' + provider)});
+          task.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await waitFor(() => workflowUi.run('!document.querySelector(".launch .primary")?.disabled'));
+        await workflowUi.run('document.querySelector(".launch .primary").click()');
+        await waitFor(() => workflowUi.run(`document.querySelector('.conversation-history')?.textContent.includes(${JSON.stringify('Workflow stage: ui-start-' + provider)})`));
+        await waitFor(() => workflowUi.run('!document.querySelector(".orchestrator-stop")'));
+        await fillWorkflowField('.orchestrator-composer label', 'Workflow da próxima tarefa', workflowId, 'change');
+        await workflowUi.run(`(() => {
+          const task = document.querySelector('.orchestrator-composer textarea');
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(task, 'Executar etapas pela interface');
+          task.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await workflowUi.run('document.querySelector(".orchestrator-composer button[type=submit]").click()');
+        await waitFor(() => workflowUi.run(`document.querySelector('.workflow-chat-status [data-status="completed"]')
+          && document.querySelector('.workflow-chat-status').textContent.includes('Etapa 2 · Conferir')`)).catch(async error => {
+          const status = await workflowUi.run(`({ workflow: document.querySelector('.workflow-chat-status')?.textContent,
+            input: document.querySelector('.orchestrator-composer')?.textContent,
+            history: document.querySelector('.conversation-history')?.textContent.slice(-1000) })`);
+          throw new Error(`${provider}: ${error.message}\n${JSON.stringify(status)}`);
+        });
+        assert.ok(await workflowUi.run(`document.querySelector('.conversation-history').textContent.includes('Workflow stage: ui-check')`));
+      }
+    }
+    if (process.argv.includes('--workflows-only')) {
+      await verifyWorkflowUi(app);
+      await shutdown(first);
+      console.log('Claude e Codex: editor e chat do workflow verificados.');
+      return;
+    }
     const composer = '.orchestrator-composer textarea';
     const chatKey = (key, code, windowsVirtualKeyCode) => app.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode });
     const projectNotes = 'Notas gerais existentes';
     const localNotes = 'Notas exclusivas da aba Memórias';
+    const readAgentMemory = (connection = app) => connection.run(`window.arsenal.readContext(${JSON.stringify(alpha)}, 'geral')`);
     const readProjectNotes = () => app.run(`window.arsenal.readContext(${JSON.stringify(alpha)}, 'geral').then(memory => memory.projectNotes)`);
     await app.run(`window.arsenal.saveMemory(${JSON.stringify(alpha)}, 'geral', 'project', ${JSON.stringify(projectNotes)})`);
     await app.run(`window.arsenal.saveMemory(${JSON.stringify(alpha)}, 'geral', 'context', ${JSON.stringify(localNotes)})`);
@@ -274,10 +404,19 @@ async function verifyTerminalResize(app) {
       }
       assert.equal(await app.run('Array.from(document.querySelectorAll(".session-skills-list label")).find(label => label.textContent.includes("Skill multi teste B")).querySelector("small").textContent'), '1');
     };
+    const workerModels = {
+      claude: { model: '', effort: 'high', label: 'claude-sonnet-test · esforço high' },
+      codex: { model: 'gpt-6-luna', effort: 'medium', label: 'gpt-6-luna · esforço medium' },
+    };
+    const workerModelSelector = '[aria-label="Modelo e esforço do subagente"]';
+    const usageSessions = [];
     try {
     for (const [parent, child] of [['claude','codex'],['codex','claude']]) {
       await app.run('document.querySelector(".switch button").click()');
       await chooseHarness(parent);
+      await waitFor(() => app.run('document.querySelector("#session-model")?.tagName === "SELECT"'));
+      await fill('#session-model', '', 'change');
+      await fill('#session-effort', '', 'change');
       await app.run('document.querySelector(".cli-diagnostics button").click()');
       await waitFor(() => app.run('document.querySelector(".cli-diagnostics [role=status]")?.textContent.includes('
         + JSON.stringify(parent === 'claude' ? 'Autenticado' : 'codex login') + ')'));
@@ -287,6 +426,7 @@ async function verifyTerminalResize(app) {
       await waitFor(() => app.run('!document.querySelector(".launch .primary")?.disabled'));
       await app.run('document.querySelector(".launch .primary").click()');
       await waitFor(() => app.run('Boolean(document.querySelector(".orchestrator-composer")) && document.querySelectorAll(".agent-root-label button").length === ' + (parent === 'claude' ? 1 : 2)));
+      await verifySessionTitle(app, '.terminal-session-groups', parent, 'Iniciar conversa');
       await verifyScrollbars(app, parent, ['.workspace-scroll', '.conversation-scroll', '.terminal-session-navigation .tabs']);
       await verifyTerminalResize(app);
       await waitFor(() => app.run('document.querySelector(".conversation-approval")?.textContent.includes("mkdir test-example")'));
@@ -351,8 +491,36 @@ async function verifyTerminalResize(app) {
       await chooseHarness(child);
       await selectSkills();
       await fill('#session-task','Revisar a tarefa');
+      const { model, effort, label } = workerModels[child];
+      await waitFor(() => app.run('document.querySelector("#session-model")?.tagName === "SELECT"'));
+      await fill('#session-model', model, 'change');
+      await fill('#session-effort', effort, 'change');
       await waitFor(() => app.run('!document.querySelector(".launch .primary")?.disabled'));
       await app.run('document.querySelector(".launch .primary").click()');
+      await waitFor(() => app.run('document.querySelector(\'[aria-label="Conversa do subagente"] .conversation-message.user\')?.textContent.includes("Revisar a tarefa")'));
+      await verifySessionTitle(app, '.terminal-session-members', child, 'Revisar a tarefa');
+      await waitFor(() => app.run('document.querySelector(".conversation-status")?.textContent.includes("Em execução")'));
+      await waitFor(() => app.run('Boolean(document.querySelector(".conversation-tools summary"))'));
+      await app.run('document.querySelector(".conversation-tools summary").click()');
+      await waitFor(() => app.run('document.querySelector(".conversation-tool summary")?.textContent.includes("worker-ready")'));
+      await waitFor(() => app.run(`document.querySelector(${JSON.stringify(workerModelSelector)})?.textContent === ${JSON.stringify(label)}`));
+      for (const selector of ['.terminal-session-members .terminal-tab-select[aria-pressed=true]', '.agent-children .agent-open[aria-pressed=true]']) {
+        assert(await app.run(`document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(label)})`));
+      }
+      assert(await app.run(`(() => {
+        const info = document.querySelector('.terminal-tab.active .terminal-session-model');
+        return info.clientWidth > 0 && info.scrollWidth <= info.clientWidth;
+      })()`));
+      assert.equal(await app.run('Boolean(document.querySelector(".orchestrator-composer"))'), false);
+      const workerId = (await readAgentMemory()).agents.find(agent => agent.driver === child && agent.task === 'Revisar a tarefa').id;
+      await assert.rejects(app.run(`window.arsenal.sendPrompt(${JSON.stringify(workerId)}, 'Mensagem extra')`), /orquestrador integrado foi encerrado/);
+      await app.run('document.querySelectorAll(".conversation-views button")[1].click()');
+      await waitFor(() => app.run('Boolean(document.querySelector(".terminal-search, .terminal-find")) && !document.querySelector(".conversation-history")'));
+      assert.equal(await app.run('Boolean(document.querySelector(".orchestrator-composer"))'), false);
+      await app.run('document.querySelectorAll(".conversation-views button")[0].click()');
+      await fs.writeFile(path.join(fixtureBin, child + '-finish-review'), '');
+      await waitFor(() => app.run('document.querySelector(".conversation-markdown strong")?.textContent === "Revisão concluída"'));
+      await waitFor(() => app.run('!document.querySelector(".conversation-spinner")'));
       await waitFor(() => app.run('Array.from(document.querySelectorAll(".agent-children .agent-status")).filter(item => item.textContent === "Repasse respondido").length === ' + (parent === 'claude' ? 1 : 2)));
       await app.run('Array.from(document.querySelectorAll(".agent-root .agent-open")).at(-1).click()');
       await waitFor(() => app.run('document.querySelector(".conversation-history")?.textContent.includes(' + JSON.stringify('Review delivered by '+parent) + ')'));
@@ -373,7 +541,7 @@ async function verifyTerminalResize(app) {
       await app.run('document.querySelector(".memory-editor button[type=button]").click()');
       assert.equal(await readProjectNotes(), projectNotes);
       await prepareSummary(child, 'Revisar a tarefa');
-      const workerDraft = projectNotes + '\n\nReview result from ' + child;
+      const workerDraft = projectNotes + '\n\nReview result from ' + child + '\n\n**Revisão concluída**';
       await waitFor(() => app.run(`document.querySelector(${JSON.stringify(summaryEditor)})?.value === ${JSON.stringify(workerDraft)}`));
       if (parent === 'codex') {
         await app.run('document.querySelector(".memory-editor button").click()');
@@ -453,6 +621,18 @@ async function verifyTerminalResize(app) {
       assert.equal(await app.run(`document.querySelector(${JSON.stringify(composer)}).value`), 'Continuar após a troca');
       await chatKey('ArrowDown', 'ArrowDown', 40);
       assert.equal(await app.run(`document.querySelector(${JSON.stringify(composer)}).value`), '');
+      await fill(composer, 'conversation-link-check');
+      await app.run('document.querySelector(".orchestrator-composer button[type=submit]").click()');
+      await verifyConversationLinks(app, main, alpha, parent);
+      await fill(composer, 'usage-first');
+      await chatKey('Enter', 'Enter', 13);
+      await waitFor(() => app.run(`document.querySelector('.conversation-token-counts')?.textContent === 'Última tarefa 61Total registrado 61tokens'
+        && document.querySelector('.conversation-usage summary').textContent.includes('63%')`));
+      await app.run(`document.querySelector('.conversation-usage summary').click()`);
+      assert(await app.run(`document.querySelector('.conversation-usage-limits li').textContent.includes('5 horas')`));
+      assert.equal(await app.run(`document.querySelector('.conversation-usage-limits li small').textContent.includes('Consulta às')`), true);
+      await app.run(`document.querySelector('.conversation-usage summary').click()`);
+      usageSessions.push((await readAgentMemory()).agents.find(agent => agent.driver === parent && agent.task === 'Iniciar conversa').id);
       await fill(composer, 'chat-interaction');
       await chatKey('Enter', 'Enter', 13);
       await waitFor(() => app.run('document.querySelector(".streaming")?.textContent.includes("Resposta em partes") && Boolean(document.querySelector(".conversation-question"))'));
@@ -465,7 +645,40 @@ async function verifyTerminalResize(app) {
       await waitFor(() => app.run(`document.querySelector(${JSON.stringify(composer)}).value === 'Rascunho com imagem' && document.querySelector('.orchestrator-images img')?.naturalWidth === 1`));
       await app.run('document.querySelector(".conversation-question input[value=Detalhado]").click(); document.querySelector(".conversation-question button[type=submit]").click()');
       await waitFor(() => app.run('!document.querySelector(".streaming") && !document.querySelector(".conversation-question") && Array.from(document.querySelectorAll(".conversation-message.assistant")).filter(item => item.textContent.includes("Resposta em partes")).length === 1'));
-      assert(await app.run('document.querySelector(".conversation-tools").closest(".conversation-history").textContent.includes("+depois")'));
+      await app.run(`Array.from(document.querySelectorAll('.conversation-tools > summary'))
+        .find(summary => summary.textContent.includes('exemplo.txt')).click()`);
+      await waitFor(() => app.run('document.querySelectorAll(".conversation-tools[open] .conversation-file").length === 3'));
+      assert(await app.run('document.querySelector(".conversation-tools[open] > summary").textContent.includes("3 alterações")'));
+      assert(!await app.run('Boolean(document.querySelector(".conversation-diff"))'));
+      await app.run(`document.querySelectorAll('.conversation-file > summary').forEach(summary => summary.click())`);
+      await waitFor(() => app.run('document.querySelectorAll(".conversation-diff").length === 3'));
+      assert(await app.run('document.querySelector(".conversation-diff .diff-add .diff-text").textContent === "+depois"'));
+      const renderedCode = await app.run(`(() => {
+        const code = document.querySelectorAll('.conversation-diff')[1];
+        const added = code.querySelector('.diff-add');
+        const removed = code.querySelector('.diff-remove');
+        const last = document.querySelectorAll('.conversation-diff')[2];
+        return {
+          added: added.querySelector('.diff-text').textContent,
+          removed: removed.querySelector('.diff-text').textContent,
+          after: [...added.querySelectorAll('.diff-number')].map(cell => cell.textContent),
+          before: [...removed.querySelectorAll('.diff-number')].map(cell => cell.textContent),
+          secondHunk: code.querySelector('.diff-add:last-child')?.querySelectorAll('.diff-number')[1]?.textContent ?? null,
+          canScroll: last.scrollWidth > last.clientWidth,
+          preservesLine: last.querySelector('.diff-line:last-child .diff-text').textContent.endsWith('// end of line'),
+        };
+      })()`);
+      const codex = parent === 'codex';
+      assert.equal(renderedCode.added, '+\tconst value = "after";');
+      assert.equal(renderedCode.removed, '-\tconst value = "before";');
+      assert.deepEqual(renderedCode.after, codex ? ['', '8'] : []);
+      assert.deepEqual(renderedCode.before, codex ? ['8', ''] : []);
+      assert.equal(renderedCode.secondHunk, codex ? '25' : null);
+      assert.equal(renderedCode.canScroll, true);
+      assert.equal(renderedCode.preservesLine, true);
+      await app.run(`Array.from(document.querySelectorAll('.conversation-tool summary'))
+        .find(summary => /(?:Saída|Concluído) · /.test(summary.textContent)).click()`);
+      assert(await app.run('document.querySelector(".conversation-tool[open] pre").innerText.includes("  indented output")'));
       await app.run('document.querySelector(".orchestrator-image button").click()');
       await fill(composer, 'chat-interaction');
       await chatKey('Enter', 'Enter', 13);
@@ -487,7 +700,7 @@ async function verifyTerminalResize(app) {
     for (const parent of ['claude','codex']) {
       assert.equal(events.filter(event => event.name === parent && event.value === 'multi-skills-orchestrator').length, 1);
       assert.equal(events.filter(event => event.name === parent && event.value === 'multi-skills-worker').length, 1);
-      assert.equal(events.filter(event => event.name === parent && event.value === 'instructions-present').length, 3);
+      assert.equal(events.filter(event => event.name === parent && event.value === 'instructions-present').length, 4);
       assert.equal(events.filter(event => event.name === parent && event.value === 'approval-answered').length, 1);
       const delivered = events.findIndex(event => event.name === parent && event.value === 'handoff');
       const finished = events.findIndex(event => event.name === parent && event.value === 'initial-done');
@@ -534,6 +747,7 @@ async function verifyTerminalResize(app) {
         }
       });
     }
+    console.log('Claude e Codex: links web, arquivos, pastas e destinos inválidos verificados.');
     console.log('Claude e Codex: colagem, prévia, remoção, envio e persistência das imagens verificados.');
     console.log('Claude e Codex: modelo ativo, transferência de contexto, recuperação de falha e persistência da troca verificados.');
     await app.run('document.querySelector(".switch button").click()');
@@ -545,6 +759,7 @@ async function verifyTerminalResize(app) {
       await waitFor(() => app.run('!document.querySelector(".launch .primary")?.disabled'));
       await app.run('document.querySelector(".launch .primary").click()');
       await waitFor(() => app.run('Array.from(document.querySelectorAll(".terminal-actions button")).some(button => button.textContent.includes("Abrir no modo integrado"))'));
+      await verifySessionTitle(app, '.terminal-session-groups', provider, 'Terminal interativo');
       await waitFor(() => app.run(`(() => {
         const pane = document.querySelector('.terminal-output-pane[style*="flex"]');
         const viewport = pane?.querySelector('.xterm-viewport');
@@ -614,7 +829,6 @@ async function verifyTerminalResize(app) {
     }
     await approvalsIn(app, true);
     const removedSessions = [];
-    const readAgentMemory = (connection = app) => connection.run(`window.arsenal.readContext(${JSON.stringify(alpha)}, 'geral')`);
     for (const provider of ['claude', 'codex']) {
       for (const hidden of [false, true]) {
         const task = `Excluir ${provider} ${hidden ? 'oculto' : 'pela árvore'}`;
@@ -678,6 +892,27 @@ async function verifyTerminalResize(app) {
         }
       }
     }
+    const histories = [];
+    const titledConversations = [];
+    for (const driver of ['claude', 'codex']) {
+      const launch = options => app.run(`window.arsenal.launch(${JSON.stringify({ project: alpha, contextId: 'geral', driver, ...options })})`);
+      const blank = await launch({ mode: 'interactive', integrated: true, prompt: '' });
+      await verifySessionTitle(app, '.terminal-session-groups', driver, 'Nova conversa', false);
+      const title = 'Verificar os títulos das sessões ' + driver;
+      await app.run(`window.arsenal.sendPrompt(${JSON.stringify(blank.id)}, ${JSON.stringify(title + '\nDetalhes da tarefa')})`);
+      await verifySessionTitle(app, '.terminal-session-groups', driver, title, false);
+      await app.run(`window.arsenal.sendPrompt(${JSON.stringify(blank.id)}, 'Segunda mensagem')`);
+      await verifySessionTitle(app, '.terminal-session-groups', driver, title, false);
+      titledConversations.push({ driver, title });
+      const parentTask = `history-pagination-check orquestrador ${driver}`;
+      const parent = await launch({ mode: 'interactive', integrated: true, prompt: parentTask });
+      await verifyChatHistory(app, parentTask);
+      const workerTask = `history-pagination-check subagente ${driver}`;
+      const worker = await launch({ mode: 'background-subagent', parentId: parent.id, prompt: workerTask });
+      await verifyChatHistory(app, workerTask);
+      await waitFor(async () => (await readAgentMemory()).agents.some(agent => agent.id === worker.id && agent.exitCode === 0));
+      histories.push(parentTask, workerTask);
+    }
     const presets = [
       { driver: 'claude', model: 'claude-sonnet-test', effort: 'high' },
       { driver: 'codex', model: 'gpt-6-luna', effort: 'medium' },
@@ -708,6 +943,31 @@ async function verifyTerminalResize(app) {
     assert.equal((await terminalSplit(restarted.app)).terminalHeight, 310);
     await installModelCatalog(restarted.main);
     const afterRestart = await readAgentMemory(restarted.app);
+    for (const { driver, title } of titledConversations) {
+      await verifySessionTitle(restarted.app, '.terminal-session-groups', driver, title, false);
+    }
+    for (const id of usageSessions) {
+      const chat = await restarted.app.run(`window.arsenal.readConversation(${JSON.stringify(alpha)}, 'geral', ${JSON.stringify(id)})`);
+      assert.equal(chat.usage.total, 61);
+    }
+    for (const task of histories) await verifyChatHistory(restarted.app, task);
+    console.log('Claude e Codex: histórico longo do orquestrador e dos subagentes consultado antes e após reiniciar.');
+    for (const driver of ['claude', 'codex']) {
+      const worker = afterRestart.agents.find(agent => agent.driver === driver && agent.task === 'Revisar a tarefa');
+      const { model, effort, label } = workerModels[driver];
+      assert.equal(worker.model, model || undefined);
+      assert.equal(worker.effort, effort);
+      if (driver === 'claude') assert.equal(worker.effective?.model, 'claude-sonnet-test');
+      const selectWorker = `Array.from(document.querySelectorAll(".agent-children .agent-open")).find(button => button.textContent.includes(${JSON.stringify(label)}) && button.textContent.includes("Revisar a tarefa"))`;
+      await waitFor(() => restarted.app.run(`Boolean(${selectWorker})`));
+      await restarted.app.run(`${selectWorker}.click()`);
+      await waitFor(() => restarted.app.run(`document.querySelector(${JSON.stringify(workerModelSelector)})?.textContent === ${JSON.stringify(label)}`));
+      const chat = await restarted.app.run(`window.arsenal.readConversation(${JSON.stringify(alpha)}, 'geral', ${JSON.stringify(worker.id)})`);
+      assert.equal(chat.running, false);
+      assert.deepEqual(chat.entries.map(entry => entry.kind), ['user', 'tool', 'assistant']);
+      assert.match(chat.entries.at(-1).text, /\*\*Revisão concluída\*\*/);
+    }
+    console.log('Claude e Codex: modelo e esforço nas abas, na árvore e nas conversas, inclusive após reiniciar.');
     for (const { id, task } of removedSessions) {
       assert(!afterRestart.agents.some(agent => agent.id === id));
       assert(!await restarted.app.run(`document.body.textContent.includes(${JSON.stringify(task)})`));
@@ -733,7 +993,9 @@ async function verifyTerminalResize(app) {
         ${JSON.stringify(`Launch defaults: ${preset.driver} ${preset.model} ${preset.effort}`)})`));
     }
     await approvalsIn(restarted.app, false);
+    await verifyWorkflowUi(restarted.app);
     await shutdown(restarted);
+    console.log('Claude e Codex: criação, seleção e acompanhamento visual do workflow.');
     console.log('Claude e Codex: aprovação global após reiniciar o app e trocar de projeto, além dos fluxos de fila, repasse e migração.');
   } finally {
     try {

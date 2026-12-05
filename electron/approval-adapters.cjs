@@ -1,4 +1,5 @@
 const { codexInitializeRequest } = require('./models.cjs');
+const { codexLimits } = require('./provider-usage.cjs');
 
 function promptsOf(questions, claude) {
   if (!Array.isArray(questions) || !questions.length || questions.length > 16) return;
@@ -18,6 +19,33 @@ function promptsOf(questions, claude) {
 
 function fileChanges(changes) {
   return Array.isArray(changes) ? changes.map(({ path, diff }) => [path, diff].filter(Boolean).join('\n')).join('\n\n') : '';
+}
+
+function showFileChange(io, path, body, { format = 'diff', operation, status } = {}) {
+  const label = status === 'failed' ? 'Falha ao alterar' : status === 'declined' ? 'Alteração negada' : 'Alteração';
+  const truncated = body.length > 48000;
+  io.output([path, body.slice(0, 48000)].filter(Boolean).join('\n'), 'tool', false, `${label} · ${path}`,
+    { path, format, operation, status, truncated });
+}
+
+function editPreview(before, after) {
+  const split = value => value ? value.replace(/\r\n/g, '\n').split('\n') : [];
+  const oldLines = split(before);
+  const newLines = split(after);
+  let start = 0;
+  let oldEnd = oldLines.length;
+  let newEnd = newLines.length;
+  while (start < Math.min(oldEnd, newEnd) && oldLines[start] === newLines[start]) start++;
+  while (oldEnd > start && newEnd > start && oldLines[oldEnd - 1] === newLines[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+  }
+  return [
+    ...oldLines.slice(0, start).map(line => ' ' + line),
+    ...oldLines.slice(start, oldEnd).map(line => '-' + line),
+    ...newLines.slice(start, newEnd).map(line => '+' + line),
+    ...oldLines.slice(oldEnd).map(line => ' ' + line),
+  ].join('\n');
 }
 
 function claudeTool(name, input = {}) {
@@ -106,9 +134,11 @@ function claude({ args, prompt, cwd, images = [], bootstrap }) {
           }
           if (block?.type !== 'tool_use') continue;
           const { title, detail } = claudeTool(block.name, block.input);
-          tools.set(block.id, { name: block.name, title });
+          const input = block.input ?? {};
+          const file = typeof input.file_path === 'string' && input.file_path && ['Edit', 'Write'].includes(block.name);
+          tools.set(block.id, { name: block.name, title, file: file ? input : undefined });
           io.tool(block.id, title);
-          io.output(detail, 'tool', false, title);
+          if (!file) io.output(detail, 'tool', false, title);
         }
         io.event({ ...event, message: { ...event.message, content: event.message.content.filter(block => block?.type !== 'tool_use') } });
         return true;
@@ -119,10 +149,20 @@ function claude({ args, prompt, cwd, images = [], bootstrap }) {
           const tool = tools.get(block.tool_use_id);
           io.completeTool(block.tool_use_id);
           tools.delete(block.tool_use_id);
-          if (!tool || !['Bash', 'PowerShell'].includes(tool.name)) continue;
+          if (!tool) continue;
           const content = Array.isArray(block.content) ? block.content.filter(part => part?.type === 'text').map(part => part.text).join('\n') : block.content;
-          io.output(String(content || 'Sem saída.').slice(0, 12000), 'tool', false,
-            (block.is_error ? 'Falhou · ' : 'Concluído · ') + tool.title);
+          if (tool.file) {
+            const { file_path, old_string, new_string, content: written } = tool.file;
+            const writtenFile = tool.name === 'Write';
+            showFileChange(io, file_path, writtenFile ? String(written ?? '') : editPreview(String(old_string ?? ''), String(new_string ?? '')), {
+              format: writtenFile ? 'content' : 'diff', operation: writtenFile ? 'write' : 'update',
+              status: block.is_error ? 'failed' : 'completed',
+            });
+          }
+          if (['Bash', 'PowerShell'].includes(tool.name) || block.is_error) {
+            io.output(String(content || 'Sem saída.').slice(0, 12000), 'tool', false,
+              (block.is_error ? 'Falhou · ' : 'Concluído · ') + tool.title);
+          }
         }
       }
       if (event.type === 'result') io.finish(event.is_error ? 1 : 0);
@@ -145,7 +185,16 @@ function codex({ cwd, configuration, nativeId, prompt, images = [], bootstrap, r
     },
     receive(event, io) {
       const { id, method, params = {}, result, error } = event;
-      if (method && id != null) {
+      if (id === 'usage-limits' && !method) {
+        if (result) io.limits(codexLimits(result), true);
+      } else if (method === 'account/rateLimits/updated' && id == null) {
+        const windows = codexLimits(params);
+        if (windows.length) io.limits(windows);
+      } else if (method === 'thread/tokenUsage/updated' && threadId && params.threadId === threadId) {
+        const usage = params.tokenUsage;
+        if (params.turnId && params.turnId === turnId) io.usage(usage?.total?.totalTokens, false, usage?.last?.totalTokens);
+        else if (!turnId && nativeId) io.usage(usage?.total?.totalTokens, true);
+      } else if (method && id != null) {
         const respond = result => io.send({ id, result });
         if (params.threadId === threadId && params.turnId === turnId && turnId && method === 'item/tool/requestUserInput') {
           const prompts = promptsOf(params.questions, false);
@@ -193,6 +242,7 @@ function codex({ cwd, configuration, nativeId, prompt, images = [], bootstrap, r
           params: { cwd, model: configuration.model, ...(nativeId ? { threadId: nativeId, excludeTurns: true } : {}) } });
       } else if (id === 2 && result?.thread?.id) {
         threadId = result.thread.id;
+        io.send({ id: 'usage-limits', method: 'account/rateLimits/read', params: { threadId } });
         io.event({ type: 'thread.started', thread_id: threadId, model: result.model,
           effort: configuration.effort ?? result.reasoningEffort });
         io.send({ id: 3, method: 'turn/start', params: {
@@ -210,6 +260,7 @@ function codex({ cwd, configuration, nativeId, prompt, images = [], bootstrap, r
             : 'Alterar ' + (params.item.changes?.map(change => change.path).join(', ') || 'arquivos'));
         } else if (method === 'item/completed') {
           const item = params.item;
+          const started = items.get(item?.id);
           items.delete(item?.id);
           if (item?.type === 'agentMessage') {
             io.completeText(item.id);
@@ -223,9 +274,12 @@ function codex({ cwd, configuration, nativeId, prompt, images = [], bootstrap, r
           }
           if (item?.type === 'fileChange') {
             io.completeTool(item.id);
-            const names = item.changes?.map(change => change.path).join(', ') || 'arquivos';
-            const verb = item.status === 'failed' ? 'Falha ao alterar ' : item.status === 'declined' ? 'Alteração negada · ' : 'Alteração · ';
-            io.output(fileChanges(item.changes).slice(0, 12000) || names, 'tool', false, verb + names);
+            const changes = item.changes?.length ? item.changes : started?.changes;
+            if (!changes?.length) io.output('Nenhum arquivo informado pelo CLI.', 'tool', false, 'Alteração de arquivos');
+            for (const { path, diff, kind } of changes ?? []) {
+              const operation = typeof kind === 'string' ? kind : kind?.type;
+              showFileChange(io, path, diff ?? '', { operation, status: item.status });
+            }
           }
         } else if (method === 'turn/completed' && params.turn?.id === turnId) {
           io.output(params.turn.error?.message, 'error');

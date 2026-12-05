@@ -124,11 +124,19 @@ async function client(url) {
     await waitFor(() => app.run('Boolean(document.querySelector(".agent-children .agent-open"))'));
     await app.run('document.querySelector(".agent-children .agent-open").click()');
     await waitFor(async () => Boolean(JSON.parse(await fs.readFile(path.join(profile, 'projects.json'), 'utf8')).projects.find(item => item.directory === alpha).agentId));
+    const context = await app.run(`window.arsenal.readContext(${JSON.stringify(alpha)}, 'geral')`);
+    const worker = context.agents.find(agent => agent.task === 'Liste os arquivos do README');
+    await waitFor(() => app.run(`window.arsenal.readAgentArchive(${JSON.stringify(alpha)}, 'geral', ${JSON.stringify(worker.parentId)})
+      .then(archive => archive.output.includes('CLAUDE_ARGS'))`));
     await shutdown(first);
+    await fs.unlink(path.join(context.location, 'sessions', worker.id + '.chat.json'));
 
     const second = await open();
     const restored = second.app;
     await waitFor(() => restored.run('document.querySelector(".projects summary").textContent.includes("Alpha") && document.querySelectorAll(".project-choice").length === 2'));
+    await waitFor(() => restored.run('document.querySelector(".conversation-message.assistant")?.textContent.includes("Persistent worker result")'));
+    assert.equal(await restored.run('Boolean(document.querySelector(".orchestrator-composer"))'), false);
+    await restored.run('document.querySelectorAll(".conversation-views button")[1].click()');
     await waitFor(() => restored.run('document.querySelector(".archived-output")?.textContent.includes("Persistent worker result")'));
     await restored.run('document.querySelector(".archived-output .terminal-find").click()');
     await restored.run(`(() => {
@@ -138,8 +146,9 @@ async function client(url) {
     })()`);
     assert.equal(await restored.run('document.querySelector(".archived-output mark")?.textContent'), 'Persistent worker');
     await restored.run('document.querySelector(".terminal-session-members button").click()');
-    await waitFor(() => restored.run('Boolean(document.querySelector(".conversation-views"))'));
-    await restored.run('document.querySelectorAll(".conversation-views button")[1].click()');
+    const orchestrator = '[aria-label="Orquestrador integrado"] .conversation-views button';
+    await waitFor(() => restored.run(`Boolean(document.querySelector(${JSON.stringify(orchestrator)}))`));
+    await restored.run(`document.querySelectorAll(${JSON.stringify(orchestrator)})[1].click()`);
     await waitFor(() => restored.run('document.querySelector(".archived-output")?.textContent.includes("CLAUDE_ARGS")'));
     assert.equal(await restored.run('document.querySelector(".terminal-head h2 span").textContent'), "2");
     await restored.run('Array.from(document.querySelectorAll(".terminal-actions button")).find(button => button.textContent.startsWith("Reabrir com")).click()');

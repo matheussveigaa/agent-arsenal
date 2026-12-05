@@ -52,9 +52,11 @@
 }
 .terminal-tab-close svg { color: inherit; }
 .terminal-session-navigation .tab-dot { margin: 0 2px 0 0; flex: 0 0 6px; }
-.terminal-session-navigation small, .terminal-session-task {
+.terminal-session-navigation small {
   max-width: 26ch; overflow: hidden; text-overflow: ellipsis;
 }
+.terminal-session-task { max-width: 36ch; overflow: hidden; text-overflow: ellipsis; }
+.terminal-session-navigation .terminal-session-model { max-width: 48ch; }
 .terminal-session-navigation .terminal-session-members {
   padding-left: 12px; background: #141b17; border-color: #29362d;
 }

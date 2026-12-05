@@ -2,10 +2,11 @@ import { useEffect, useId, useState } from 'react';
 import { BookOpen, Clipboard, Layers3, Plus, Search } from 'lucide-react';
 import './contexts.css';
 import type { Delivery } from './orchestrator';
+import type { SessionModel } from './session-models';
 
 export type ContextSummary = { id: string; name: string };
 type Run = { id: string; agent: string; mode: string; parentId?: string; task: string; exitCode?: number; live: boolean; interrupted: boolean; handoff: string; result: string; integrated?: boolean };
-export type SavedAgent = Omit<Run, 'handoff' | 'result'> & { driver: string | null; skillName?: string; model?: string; effort?: string; parentName?: string; nativeResume: boolean; delivery?: Delivery };
+export type SavedAgent = Omit<Run, 'handoff' | 'result'> & { driver: string | null; title?: string; skillName?: string; model?: string; effort?: string; effective?: SessionModel; parentName?: string; nativeResume: boolean; delivery?: Delivery };
 export type ContextMemory = ContextSummary & { location: string; notes: string; projectNotes: string; runs: Run[]; agents: SavedAgent[] };
 export type AgentArchive = { output: string; result: string; handoff: string; record: string };
 export type MemoryAction = 'reset-context' | 'delete-context' | 'clear-project';
@@ -303,8 +304,12 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
     try {
       if (!source && run.integrated) {
         setPreparing(run.id);
-        const { entries } = await window.arsenal.readConversation(project, memory.id, run.id);
-        source = entries.reverse().find(entry => entry.kind === 'assistant' && entry.text.trim())?.text.trim() ?? '';
+        let before: number | undefined;
+        do {
+          const page = await window.arsenal.readConversation(project, memory.id, run.id, before);
+          source = page.entries.reverse().find(entry => entry.kind === 'assistant' && entry.text.trim())?.text.trim() ?? '';
+          before = page.before;
+        } while (!source && before !== undefined);
       }
       source ||= run.task.trim();
       if (!source) {

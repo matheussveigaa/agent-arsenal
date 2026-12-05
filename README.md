@@ -20,6 +20,8 @@ As dependências transitivas `tar` e `minimatch` têm versões corrigidas fixada
 
 As sessões usam os CLIs locais e suas autenticações. No modo integrado, **Permitir e lembrar** registra a aprovação no perfil do Agent Arsenal e aprova automaticamente o mesmo comando, com os mesmos argumentos, quando o mesmo provedor voltar a solicitá-lo em qualquer projeto ou contexto. **Permitir uma vez** vale para a solicitação atual. O terminal nativo recebe as aprovações diretamente no CLI. Cada subagente usa um processo separado e não interativo (`claude -p` ou `codex exec`) com saída estruturada para que o aplicativo capture o repasse final. No Windows, atalhos npm reconhecidos são executados pelo Node.js com argumentos separados. As permissões e o sandbox são os configurados no CLI.
 
+No chat, **Limites da conta** mostra as janelas informadas pelo provedor, o saldo percentual e o horário de renovação. O Codex consulta a conta conectada periodicamente com o chat aberto e recebe atualizações durante a execução. O Claude Code fornece os limites por eventos do CLI durante as tarefas. O painel oferece um atalho para a página de uso da conta. Os contadores mostram os tokens da tarefa e o total registrado na conversa pelo Agent Arsenal, incluindo os tokens em cache informados pelo provedor.
+
 ## Skills e especificações
 
 Em **Especificações → OpenSpec Brownfield**, use **Inicializar OpenSpec** para preparar um projeto existente. O aplicativo usa o CLI oficial que acompanha o pacote e copia somente a pasta gerada `openspec/`. Se o projeto ou sua raiz Git já tiver essa pasta, a inicialização é ignorada.
@@ -45,6 +47,8 @@ Use **Editar repasse** na própria sessão ou na aba **Memórias** para revisar 
 Em **Gerenciar memória**, você pode zerar o contexto mantendo o grupo, excluir um grupo personalizado ou limpar as notas gerais do projeto. Os dados vão para uma lixeira no seu perfil, de onde podem ser restaurados ou excluídos definitivamente após confirmação. Restaurar um contexto que já existe cria uma cópia com o sufixo **(restaurado)**. Encerre as sessões ativas de um grupo antes de zerá-lo ou excluí-lo.
 
 ## Orquestração
+
+Na aba **Conversa** do orquestrador integrado ou de um subagente, use **Mensagens anteriores** para consultar as páginas do histórico salvo. **Voltar à conversa recente** retorna às mensagens mais novas. A navegação também está disponível ao selecionar uma sessão arquivada na árvore do contexto.
 
 Abra uma sessão **Orquestrador** na Central de agentes e use **Novo subagente** na árvore do contexto. Escolha Claude Code ou Codex para a tarefa delegada. O Agent Arsenal inicia o processo diretamente e registra o vínculo. O subagente recebe a tarefa, um resumo curto do projeto e do contexto e o repasse do orquestrador quando houver. O terminal do subagente exibe a saída sem entrada interativa.
 

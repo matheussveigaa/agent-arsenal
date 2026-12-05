@@ -1,6 +1,7 @@
 #!/opt/arsenal-node/bin/node
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const readline = require('node:readline');
 const name = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
@@ -49,11 +50,73 @@ function run(prompt, resumed, images = []) {
     else send({ type: 'result', result: text });
   }
   if (!rpc) send(codex ? { type: 'thread.started', thread_id: threadId } : { type: 'system', subtype: 'init', session_id: threadId, model: resolvedModel() });
+  const workflowAction = prompt.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
+  if (workflowAction) {
+    append({ workflowAction, resumed, images: images.length, prompt });
+    if (workflowAction === 'wait' && !fs.existsSync(path.join(__dirname, 'allow-workflow'))) return;
+    if (workflowAction === 'failure') {
+      if (rpc) send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed' } } });
+      else send({ type: 'result', is_error: true, result: 'Workflow failed' });
+      return;
+    }
+    if (workflowAction === 'approve') issue('Revisão aprovada.\n' + 'x'.repeat(8500) + '\n{"workflowEvent":"approved"}');
+    else if (workflowAction === 'changes') issue('Ajustes encontrados.\n{"workflowEvent":"changes"}');
+    else if (workflowAction === 'invalid') issue('Resultado incorreto.\n{"workflowEvent":"unknown"}');
+    else issue('Workflow stage: ' + workflowAction);
+    return;
+  }
+  const usagePrompt = prompt.match(/(?:^|\n)usage-(first|second)$/);
+  if (usagePrompt) {
+    const last = usagePrompt[1] === 'second';
+    if (rpc) {
+      const usage = (total, increment, thread = threadId) => send({ method: 'thread/tokenUsage/updated', params: {
+        threadId: thread, turnId, tokenUsage: { total: { totalTokens: total }, last: { totalTokens: increment } },
+      } });
+      send({ method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex',
+        primary: { usedPercent: 37, windowDurationMins: 300 } } } });
+      usage(9000, 9000, 'foreign-thread');
+      usage(last ? 85 : 24, 24);
+      setTimeout(() => { usage(last ? 122 : 61, 37); issue('Usage reply'); }, 150);
+    } else {
+      const rate_limit_info = { rateLimitType: 'five_hour', utilization: 0.37, status: 'allowed', resetsAt: 2000000000 };
+      send({ type: 'rate_limit_event', rate_limit_info });
+      const input = { input_tokens: 10, cache_read_input_tokens: 14, output_tokens: 0 };
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'usage', usage: input } } });
+      setTimeout(() => {
+        const usage = { ...input, output_tokens: 37 };
+        send({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 37 } } });
+        send({ type: 'assistant', message: { id: 'usage', usage, content: [{ type: 'text', text: 'Usage reply' }] } });
+        send({ type: 'result', result: 'Usage reply', usage });
+      }, 150);
+    }
+    return;
+  }
+  if (prompt.includes('history-pagination-check') && !prompt.includes('relato externo')) {
+    for (let index = 0; index < 650; index++) {
+      const text = index === 0 ? 'x'.repeat(12500) + ' Fim da mensagem extensa' : 'Entrada antiga ' + index;
+      if (rpc) send({ method: 'item/completed', params: { threadId, turnId,
+        item: { type: 'agentMessage', id: 'message-' + index, text } } });
+      else if (codex) send({ type: 'item.completed', item: { type: 'agent_message', text } });
+      else send({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+    }
+    issue('Última entrada do teste de histórico');
+    return;
+  }
+  if (prompt.includes('relato externo') && prompt.includes('Última entrada do teste de histórico')) {
+    issue('Repasse do teste recebido');
+    return;
+  }
   if (prompt.includes('chat-interaction')) {
     const text = 'Resposta em partes';
     const question = { id: 'format', question: 'Qual formato?', header: 'Formato',
       options: [{ label: 'Curto', description: 'Uma frase' }, { label: 'Detalhado', description: 'Com exemplos' }] };
-    const changes = [{ path: 'exemplo.txt', kind: 'update', diff: '-antes\n+depois' }];
+    const source = '  const value = "changed";' + ' '.repeat(240) + '// end of line';
+    const diff = ['--- a/src/code.ts', '+++ b/src/code.ts', '@@ -7,3 +7,3 @@', ' function read() {',
+      '-\tconst value = "before";', '+\tconst value = "after";', ' }',
+      '@@ -24,0 +25 @@', '+export { read };'].join('\r\n');
+    const changes = [{ path: 'exemplo.txt', kind: 'update', diff: '-antes\n+depois' },
+      { path: 'src/code.ts', kind: { type: 'update' }, diff },
+      { path: 'src/new.ts', kind: { type: 'add' }, diff: '@@ -0,0 +1 @@\n+' + source }];
     const notify = (method, fields) => send({ method, params: { threadId, turnId, ...fields } });
     const part = fields => send({ type: 'stream_event', event: fields });
     if (rpc) {
@@ -75,11 +138,22 @@ function run(prompt, resumed, images = []) {
     answerQuestion = value => {
       append({ answer: value });
       if (rpc) {
-        notify('item/completed', { item: { id: 'edit', type: 'fileChange', changes, status: 'completed' } });
+        notify('item/completed', { item: { id: 'edit', type: 'fileChange', status: 'completed' } });
+        notify('item/completed', { item: { id: 'cmd', type: 'commandExecution', command: 'echo ready',
+          aggregatedOutput: 'ready\n  indented output', exitCode: 0, status: 'completed' } });
         notify('item/completed', { item: { id: 'message', type: 'agentMessage', text } });
         notify('turn/completed', { turn: { id: turnId, status: 'completed' } });
       } else {
-        send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'edit', content: 'Editado' }] } });
+        send({ type: 'assistant', message: { content: [
+          { type: 'tool_use', id: 'code', name: 'Edit', input: { file_path: 'src/code.ts',
+            old_string: 'function read() {\r\n\tconst value = "before";\r\n}',
+            new_string: 'function read() {\r\n\tconst value = "after";\r\n}' } },
+          { type: 'tool_use', id: 'write', name: 'Write', input: { file_path: 'src/new.ts', content: source } },
+          { type: 'tool_use', id: 'cmd', name: 'Bash', input: { command: 'echo ready' } },
+        ] } });
+        send({ type: 'user', message: { content: ['edit', 'code', 'write', 'cmd'].map(tool_use_id => ({
+          type: 'tool_result', tool_use_id, content: tool_use_id === 'cmd' ? 'ready\n  indented output' : 'Editado',
+        })) } });
         send({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
         part({ type: 'content_block_stop', index: 0 });
         issue(text);
@@ -128,11 +202,33 @@ function run(prompt, resumed, images = []) {
   if (prompt.includes('Skill multi teste A') && prompt.includes('Skill multi teste B')) append(prompt.includes('Papel: subagente') ? 'multi-skills-worker' : 'multi-skills-orchestrator');
   if (prompt.includes('Papel: subagente')) {
     append('worker');
-    issue('Review result from ' + name);
+    if (prompt.includes('Pedido atual:\nTarefa do usuário:\nRevisar a tarefa\n')) {
+      if (codex) send({ type: 'item.completed', item: { type: 'command_execution', command: 'echo worker-ready', exit_code: 0 } });
+      else send({ type: 'assistant', message: { content: [
+        { type: 'tool_use', name: 'Bash', input: { command: 'echo worker-ready' } },
+      ] } });
+      const completion = path.join(__dirname, name + '-finish-review');
+      const timer = setInterval(() => {
+        if (!fs.existsSync(completion)) return;
+        clearInterval(timer);
+        issue('Review result from ' + name + '\n\n**Revisão concluída**');
+      }, 25);
+    } else issue('Review result from ' + name);
   } else if (prompt.includes('relato externo')) {
     if (!resumed || !args.includes(threadId) || !prompt.includes('Review result from ' + (codex ? 'claude' : 'codex'))) process.exit(2);
     append('handoff');
     issue('Review delivered by ' + name);
+  } else if (prompt.includes('conversation-link-check')) {
+    const file = pathToFileURL(path.resolve('AGENTS.md'));
+    const localLink = codex ? file.pathname + ':12:3' : file.href + '#L12-L15';
+    issue([
+      '[Arquivo absoluto](' + localLink + ')',
+      '[Arquivo relativo](AGENTS.md:12)',
+      '[Pasta local](./pasta%20do%20projeto/)',
+      '[Destino ausente](./missing.md)',
+      '[Protocolo não permitido](javascript:alert(1))',
+      'https://example.com/arsenal?provider=' + name + '#chat',
+    ].join('\n\n'));
   } else if (prompt.includes('Mensagem manual')) {
     if (!resumed) process.exit(3);
     append('manual');
@@ -167,6 +263,11 @@ if (rpc || stream) {
       send(typeof version === 'string' && version.length
         ? { id: event.id, result: {} }
         : { id: event.id, error: { code: -32602, message: 'Invalid request: missing field `version`' } });
+    }
+    if (event.method === 'account/rateLimits/read') {
+      send({ id: event.id, result: { rateLimits: { limitId: 'codex',
+        primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 2000000000 },
+        secondary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: 2000000000 } } } });
     }
     if (event.method === 'thread/start' || event.method === 'thread/resume') {
       model = event.params.model;

@@ -62,6 +62,14 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver()]) {
     assert.deepEqual(terminal.preview(), { drafts: [], tools: [] });
     assert.deepEqual(activity.filter(entry => entry.kind === 'assistant').map(entry => entry.text), ['Resposta em partes']);
     assert.ok(activity.some(entry => entry.summary?.includes('exemplo.txt') && entry.text.includes('+depois')));
+    const changes = activity.filter(entry => entry.file);
+    assert.deepEqual(changes.map(({ file }) => [file.path, file.format, file.operation, file.status]), [
+      ['exemplo.txt', 'diff', 'update', 'completed'], ['src/code.ts', 'diff', 'update', 'completed'],
+      ['src/new.ts', driver.id === 'codex' ? 'diff' : 'content', driver.id === 'codex' ? 'add' : 'write', 'completed'],
+    ]);
+    assert.match(changes[1].text, /-\tconst value = "before";\n\+\tconst value = "after";/);
+    assert.match(changes[1].text, /\n function read\(\) \{/);
+    assert.ok(activity.some(entry => !entry.file && entry.text === 'ready\n  indented output'));
     assert.ok(!activity.some(entry => entry.text === 'texto arquivado'));
     const answers = (await fs.readFile(path.join(cwd, 'events.log'), 'utf8')).trim().split('\n').map(JSON.parse);
     assert.deepEqual(answers[0].value.answer.answers ?? answers[0].value.answer.updatedInput.answers,

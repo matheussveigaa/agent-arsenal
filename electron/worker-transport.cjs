@@ -2,8 +2,9 @@ const { spawn, execFile } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { claudeLimits, trackWorkerUsage } = require('./provider-usage.cjs');
 
-function startWorker(command, args, cwd, driver, adapter, commandApprovals) {
+function startWorker(command, args, cwd, driver, adapter, commandApprovals, usageOptions) {
   const windows = process.platform === 'win32';
   const processHandle = spawn(command, args, {
     cwd,
@@ -12,9 +13,11 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals) {
     windowsHide: true,
   });
   const events = new EventEmitter();
+  const usage = trackWorkerUsage(driver.id, usageOptions, value => events.emit('usage', value));
   let line = '';
   let oversized = false;
   let report = '';
+  let reportTail = '';
   let assistantText = '';
   let spawnFailed = false;
   let closed = false;
@@ -26,13 +29,14 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals) {
   const drafts = new Map();
   const tools = new Map();
   const sanitize = value => value.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
-  const output = (value, kind = 'log', final = false, summary) => {
+  const output = (value, kind = 'log', final = false, summary, file) => {
     if (typeof value !== 'string' || !value) return;
-    const clean = sanitize(value);
+    const clean = sanitize(file ? value.replace(/\r\n/g, '\n') : value);
     if (!clean) return;
     events.emit('data', clean.replace(/\r?\n/g, '\r\n') + '\r\n');
     if (!(kind === 'assistant' && final && assistantText === clean.trim())) {
-      events.emit('activity', { kind, text: clean, ...(summary ? { summary: sanitize(summary).slice(0, 300) } : {}) });
+      events.emit('activity', { kind, text: clean, ...(summary ? { summary: sanitize(summary).slice(0, 300) } : {}),
+        ...(file ? { file: { ...file, path: sanitize(file.path) } } : {}) });
     }
     if (kind === 'assistant') assistantText = clean.trim();
   };
@@ -40,12 +44,17 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals) {
     const update = driver.workerEvent(event);
     if (update?.nativeId) events.emit('identity', update.nativeId);
     if (update?.model || update?.effort) events.emit('model', update.model, update.effort);
-    if (update?.report) report = update.report.slice(0, 8000);
+    if (update?.report) {
+      report = update.report.slice(0, 8000);
+      reportTail = update.report.slice(-1024);
+    }
     for (const part of update?.parts ?? (update ? [update] : [])) output(part.output, part.kind, part.final);
   }
   const io = {
     event: publish,
     output,
+    usage: usage.codex,
+    limits: (windows, replace = false) => events.emit('limits', windows, replace),
     delta(id, text) {
       if (closed || stopping || typeof text !== 'string' || !text || (drafts.size >= 16 && !drafts.has(id))) return;
       const previous = drafts.get(id) ?? '';
@@ -99,7 +108,13 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals) {
     if (!text.trim()) return;
     let event;
     try { event = JSON.parse(text); } catch { output(text); return; }
-    if (event && typeof event === 'object' && (!adapter || !adapter.receive(event, io))) publish(event);
+    if (!event || typeof event !== 'object') return;
+    usage.event(event);
+    if (driver.id === 'claude' && event.type === 'rate_limit_event') {
+      const windows = claudeLimits(event.rate_limit_info);
+      if (windows.length) io.limits(windows);
+    }
+    if (!adapter || !adapter.receive(event, io)) publish(event);
   }
   if (adapter) {
     processHandle.stdin.on('error', error => { if (!stopping) output(error.message, 'error'); });
@@ -132,7 +147,7 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals) {
     const exitCode = spawnFailed ? 125 : finishing ?? (adapter && code === 0 ? 1 : code ?? (signal ? 130 : 1));
     if (exitCode !== 0 && drafts.size) output([...drafts.values()].join('\n\n'), 'assistant');
     clearApprovals();
-    events.emit('exit', { exitCode, report: exitCode === 0 ? report : '' });
+    events.emit('exit', { exitCode, report: exitCode === 0 ? report : '', reportTail: exitCode === 0 ? reportTail : '' });
   });
 
   function subscribe(event, callback) {
@@ -161,6 +176,8 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals) {
     onExit: callback => subscribe('exit', callback),
     onIdentity: callback => subscribe('identity', callback),
     onModel: callback => subscribe('model', callback),
+    onUsage: callback => subscribe('usage', callback),
+    onLimits: callback => subscribe('limits', callback),
     onApproval: callback => subscribe('approval', callback),
     onPreview: callback => subscribe('preview', callback),
     preview: () => ({ drafts: [...drafts].map(([id, text]) => ({ id, text })),

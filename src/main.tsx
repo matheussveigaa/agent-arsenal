@@ -5,11 +5,11 @@ import { createPortal } from 'react-dom';
 import { Terminal as XTerminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SerializeAddon } from '@xterm/addon-serialize';
-import { Activity, ArrowDownToLine, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, FileText, FolderOpen, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
+import { Activity, ArrowDownToLine, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, FileText, FolderOpen, GitFork, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import './motion.css';
-import { AgentTree, ArchivedOutput, DeleteSessionButton, groupSessions, type AgentSession as Session } from './agents';
+import { AgentTree, ArchivedOutput, DeleteSessionButton, groupSessions, SessionProviderIcon, sessionTitle, type AgentSession as Session } from './agents';
 import { Projects, type ProjectItem } from './projects';
 import { Specifications, type SpecProject } from './specifications';
 import { TerminalLayout } from './terminal-layout';
@@ -20,12 +20,19 @@ import { CliDiagnostics, type CliDiagnostic } from './cli-diagnostics';
 import { findTerminalMatches, TerminalSearch } from './terminal-search';
 import { useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from './session-models';
 import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from './contexts';
+import { WorkflowEditor, type Workflow } from './workflows';
 
 type Harness = { id: string; name: string; path: string | null };
 type Skill = { id: string; name: string; description: string; category: string; scope: string; usable: boolean; repository?: string };
 type Snapshot = { project: string | null; harnesses: Harness[]; skills: Skill[]; openspecPath: string | null; projects: ProjectItem[]; hiddenTerminals: string[]; selection: { contextId?: string; agentId?: string } };
 type Event = { type: string; id?: string; data?: string; text?: string; exitCode?: number; activity?: SessionActivity; preview?: ConversationPreview };
 interface ArsenalApiExtras {
+  listWorkflows(): Promise<Workflow[]>;
+  saveWorkflow(workflow: Workflow): Promise<Workflow[]>;
+  removeWorkflow(id: string): Promise<Workflow[]>;
+  controlWorkflow(id: string, run: string, action: 'resume' | 'cancel', confirmed: boolean): Promise<void>;
+  openConversationLink(project: string, href: string): Promise<void>;
+  refreshSessionLimits(project: string, context: string, id: string): Promise<void>;
   removeMessage(id: string, messageId: string): Promise<void>;
   recoverMessage(id: string, messageId: string): Promise<ComposerDraft>;
   answerQuestion(project: string, context: string, id: string, request: string, answers: string[][] | null): Promise<void>;
@@ -33,7 +40,7 @@ interface ArsenalApiExtras {
   pasteTerminal(): Promise<string>;
   harnessDiagnostic(id: string): Promise<CliDiagnostic>;
 }
-declare global { interface Window { arsenal: ArsenalApiExtras & { chooseProject(): Promise<Snapshot>; selectProject(project: string): Promise<Snapshot>; removeProject(project: string): Promise<Snapshot>; rememberSelection(project: string, context: string, agent?: string): Promise<void>; setTerminalHidden(project: string, id: string, hidden: boolean): Promise<void>; deleteAgent(project: string, context: string, id: string): Promise<void>; readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>; readConversation(project: string, context: string, id: string): Promise<Conversation>; resumeAgent(options: {project: string; contextId: string; id: string; fresh: boolean; integrated?: boolean}): Promise<Session>; snapshot(): Promise<Snapshot>; importGithubSkills(repository: string): Promise<{repository: string; count: number; snapshot: Snapshot}>; workspaceSpecs(project: string): Promise<SpecProject[]>; initializeOpenSpec(project: string): Promise<{status: 'created' | 'existing'; snapshot: Snapshot}>; harnessModels(project: string, driver: string): Promise<HarnessModel[]>; changeSessionModel(project: string, context: string, id: string, options: SessionModel): Promise<void>; launch(options: SessionModel & {driver: string; integrated?: boolean; mode: string; project: string; prompt: string; skills?: {id: string; scope: string}[]; contextId: string; parentId?: string}): Promise<Session>; listContexts(project: string): Promise<ContextSummary[]>; readContext(project: string, id: string): Promise<ContextMemory>; createContext(project: string, name: string): Promise<ContextSummary>; saveMemory(project: string, id: string, kind: 'context' | 'project', text: string): Promise<void>; saveHandoff(project: string, id: string, session: string, text: string): Promise<void>; listTrash(project: string): Promise<TrashItem[]>; archiveMemory(project: string, id: string, action: MemoryAction): Promise<void>; restoreMemory(project: string, trashId: string): Promise<void>; purgeMemory(project: string, trashId: string): Promise<void>; copyFollowup(id: string, task: string): Promise<void>; copyHandoff(project: string, context: string, id: string): Promise<void>; sendPrompt(id: string, text: string, images?: string[]): Promise<void>; interrupt(id: string): Promise<void>; decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>; attach(id: string): void; written(id: string): void; detach(id: string): void; write(id: string, data: string): void; resize(id: string, cols: number, rows: number): void; stop(id: string): Promise<void>; onEvent(fn: (event: Event) => void): () => void } } }
+declare global { interface Window { arsenal: ArsenalApiExtras & { chooseProject(): Promise<Snapshot>; selectProject(project: string): Promise<Snapshot>; removeProject(project: string): Promise<Snapshot>; rememberSelection(project: string, context: string, agent?: string): Promise<void>; setTerminalHidden(project: string, id: string, hidden: boolean): Promise<void>; deleteAgent(project: string, context: string, id: string): Promise<void>; readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>; readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>; resumeAgent(options: {project: string; contextId: string; id: string; fresh: boolean; integrated?: boolean}): Promise<Session>; snapshot(): Promise<Snapshot>; importGithubSkills(repository: string): Promise<{repository: string; count: number; snapshot: Snapshot}>; workspaceSpecs(project: string): Promise<SpecProject[]>; initializeOpenSpec(project: string): Promise<{status: 'created' | 'existing'; snapshot: Snapshot}>; harnessModels(project: string, driver: string): Promise<HarnessModel[]>; changeSessionModel(project: string, context: string, id: string, options: SessionModel): Promise<void>; launch(options: SessionModel & {driver: string; integrated?: boolean; mode: string; project: string; prompt: string; skills?: {id: string; scope: string}[]; contextId: string; parentId?: string}): Promise<Session>; listContexts(project: string): Promise<ContextSummary[]>; readContext(project: string, id: string): Promise<ContextMemory>; createContext(project: string, name: string): Promise<ContextSummary>; saveMemory(project: string, id: string, kind: 'context' | 'project', text: string): Promise<void>; saveHandoff(project: string, id: string, session: string, text: string): Promise<void>; listTrash(project: string): Promise<TrashItem[]>; archiveMemory(project: string, id: string, action: MemoryAction): Promise<void>; restoreMemory(project: string, trashId: string): Promise<void>; purgeMemory(project: string, trashId: string): Promise<void>; copyFollowup(id: string, task: string): Promise<void>; copyHandoff(project: string, context: string, id: string): Promise<void>; sendPrompt(id: string, text: string, images?: string[], workflow?: string): Promise<void>; interrupt(id: string): Promise<void>; decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>; attach(id: string): void; written(id: string): void; detach(id: string): void; write(id: string, data: string): void; resize(id: string, cols: number, rows: number): void; stop(id: string): Promise<void>; onEvent(fn: (event: Event) => void): () => void } } }
 const empty: Snapshot = { project: null, harnesses: [], skills: [], openspecPath: null, projects: [], hiddenTerminals: [], selection: {} };
 
 function Terminal({ session, active, host }: { session: Session; active: boolean; host: Document }) {
@@ -212,6 +219,10 @@ function Terminal({ session, active, host }: { session: Session; active: boolean
 }
 function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>(empty); const [page, setPage] = useState('workspace');
+  const [workflows, setWorkflows] = useState<Workflow[]>([]);
+  const [workflowLoadError, setWorkflowLoadError] = useState('');
+  const [workflowSelections, setWorkflowSelections] = useState<Record<string, string | undefined>>({});
+  useEffect(() => { void window.arsenal.listWorkflows().then(setWorkflows).catch(error => setWorkflowLoadError(String(error))); }, []);
   const { driver, selectDriver: setDriver, preference, savePreference } = useSessionDefaults();
   const [sessions, setSessions] = useState<Session[]>([]); const [active, setActive] = useState(''); const [prompt, setPrompt] = useState(''); const [subagent, setSubagent] = useState(false); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notices, setNotices] = useState<Record<string, boolean>>({});
   const [parentId, setParentId] = useState('');
@@ -354,16 +365,20 @@ function App() {
   const [closing, setClosing] = useState<string[]>([]);
   const projectSessions = sessions.filter(session => session.project === snapshot.project);
   const saved = (contexts.memory?.agents ?? []).filter(agent => !deletedSessions.has(agent.id));
-  const deliveries = new Map(saved.map(agent => [agent.id, agent.delivery]));
+  const savedById = new Map(saved.map(agent => [agent.id, agent]));
   const openSessions = projectSessions.filter(session => session.contextId === contexts.selected)
-    .map(session => ({ ...session, delivery: deliveries.get(session.id) }));
+    .map(session => {
+      const entry = savedById.get(session.id);
+      return { ...session, title: entry?.title ?? session.title, delivery: entry?.delivery, effective: entry?.effective };
+    });
   const openedIds = new Set(openSessions.map(session => session.id));
   const names = new Map(saved.map(agent => [agent.id, agent.agent]));
   const history: Session[] = saved.filter(agent => !openedIds.has(agent.id)).map(agent => ({
-    id: agent.id, driver: agent.driver ?? '', name: agent.agent,
+    id: agent.id, driver: agent.driver ?? '', name: agent.agent, title: agent.title,
     integrated: agent.integrated, delivery: agent.delivery,
     mode: agent.mode === 'background-subagent' ? 'background-subagent' : 'interactive',
     project: snapshot.project!, contextId: contexts.selected, task: agent.task, skillName: agent.skillName, model: agent.model, effort: agent.effort,
+    effective: agent.effective,
     parentId: agent.parentId, parentName: agent.parentName ?? (agent.parentId ? names.get(agent.parentId) : undefined),
     exitCode: agent.exitCode, interrupted: agent.interrupted, archived: true, nativeResume: agent.nativeResume,
   }));
@@ -374,7 +389,8 @@ function App() {
   const sessionGroups = groupSessions(visibleSessions);
   const current = visibleSessions.find(session => session.id === active)
     ?? visibleSessions.filter(session => !session.archived).at(-1) ?? visibleSessions[0];
-  const chat = useConversation(current?.integrated ? current : undefined);
+  const hasConversation = current?.integrated || current?.mode === 'background-subagent';
+  const chat = useConversation(hasConversation ? current : undefined);
   const draft = current ? drafts[current.id] ?? emptyComposerDraft : emptyComposerDraft;
   const canRecoverDraft = !recoveringDraft && !draft.message && !draft.images.length;
   const resumable = contextSessions.filter(session => session.id !== current?.id && session.mode === 'interactive'
@@ -383,7 +399,7 @@ function App() {
     ? contextSessions.filter(session => session.parentId === current.id && (session.delivery === 'pending' || session.delivery === 'failed'))
     : [];
   const nextHandoff = unresolvedHandoffs[0];
-  const rawVisible = !current?.integrated || rawConversation === current.id;
+  const rawVisible = !hasConversation || rawConversation === current?.id;
   const orchestrators = openSessions.filter(session => session.mode === 'interactive' && session.exitCode === undefined && !closing.includes(session.id));
   const selectedParent = orchestrators.find(session => session.id === parentId)
     ?? orchestrators.find(session => session.id === (current?.parentId ?? current?.id)) ?? orchestrators[0];
@@ -530,10 +546,11 @@ function App() {
     {selectedSkills.filter(skill => !snapshot.skills.some(item => item.usable && item.id === skill.id && item.scope === skill.scope)).map(skill => <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked onChange={() => setSelectedSkills(previous => previous.filter(item => item.id !== skill.id || item.scope !== skill.scope))}/><span>{skill.name} (indisponível — remova para continuar)</span></label>)}
   </div>
 </fieldset>{snapshot.project && <><label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label><textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/></>}{sessionModels.fields(busy)}<button className="primary" aria-busy={busy} disabled={busy || !snapshot.project || !currentContext || (subagent && (!selectedParent || sessionModels.loading)) || !snapshot.harnesses.some(h => h.id === driver && h.path) || selectedSkills.some(skill => !snapshot.skills.some(item => item.usable && item.id === skill.id && item.scope === skill.scope)) || ((subagent || selectedSkills.length > 0) && !prompt.trim())} onClick={launch}>{busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? 'Iniciando...' : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}</button>{!snapshot.project && <div className="hint">Selecione uma pasta de projeto para começar.</div>}</section>;
-  return <div className="app"><aside className="sidebar"><div className="brand"><img className="brand-icon" src={new URL('../resources/icon-512.png', import.meta.url).href} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav><button className={page === 'workspace' ? 'selected' : ''} onClick={() => setPage('workspace')}><TerminalSquare size={18}/> Central de agentes</button><button className={page === 'memory' ? 'selected' : ''} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => setPage('memory')}><BookOpen size={18}/> Memórias</button><button className={page === 'specs' ? 'selected' : ''} onClick={() => setPage('specs')}><Layers3 size={18}/> Especificações</button><button className={page === 'skills' ? 'selected' : ''} onClick={() => setPage('skills')}><Blocks size={18}/> Skills <small>{snapshot.skills.length}</small></button></nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
-  <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
-  <div className="workspace-panes"><div className="workspace-scroll"><div className="content"><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button>}</div>
+  return <div className="app"><aside className="sidebar"><div className="brand"><img className="brand-icon" src={new URL('../resources/icon-512.png', import.meta.url).href} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav><button className={page === 'workspace' ? 'selected' : ''} onClick={() => setPage('workspace')}><TerminalSquare size={18}/> Central de agentes</button><button className={page === 'memory' ? 'selected' : ''} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => setPage('memory')}><BookOpen size={18}/> Memórias</button><button className={page === 'specs' ? 'selected' : ''} onClick={() => setPage('specs')}><Layers3 size={18}/> Especificações</button><button className={page === 'skills' ? 'selected' : ''} onClick={() => setPage('skills')}><Blocks size={18}/> Skills <small>{snapshot.skills.length}</small></button><button className={page === 'workflows' ? 'selected' : ''} aria-current={page === 'workflows' ? 'page' : undefined} onClick={() => setPage('workflows')}><GitFork size={18}/> Workflows</button></nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
+  <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'workflows' ? 'WORKFLOWS' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
+  <div className="workspace-panes"><div className="workspace-scroll"><div className="content"><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button>}</div>
   {error && <div className="alert error">{error}<button onClick={() => setError('')}><X size={16}/></button></div>}
+  {page === 'workflows' && <WorkflowEditor workflows={workflows} skills={snapshot.skills} setWorkflows={setWorkflows} loadError={workflowLoadError}/>}
   {page === 'specs' && <Specifications key={snapshot.project ?? ''} workspace={snapshot.project} emptyContent={<section className="panel brownfield">
     <div className="icon-box"><Layers3 size={18}/></div>
     <div className="brownfield-body">
@@ -624,7 +641,7 @@ function App() {
     {!!hiddenSessions.length && <details className="terminal-hidden">
       <summary>Abas ocultas ({hiddenSessions.length})</summary>
       <ul>{hiddenSessions.map(session => <li key={session.id}><button type="button" disabled={closing.includes(session.id)} onClick={() => void openFromHistory(session.id)}>
-        {session.name} · {session.task || session.id.slice(0, 8)}
+        <SessionProviderIcon session={session}/> {sessionTitle(session)}
       </button><DeleteSessionButton session={session} disabled={busy || closing.includes(session.id)} onDelete={requestDelete}/></li>)}</ul>
     </details>}
     {pendingClose?.project === snapshot.project && pendingClose && <div className="terminal-confirm" role="alertdialog" aria-label="Encerrar sessão">
@@ -649,8 +666,8 @@ function App() {
       </button>
     </div>}
     {current && !current.archived && notices[current.id] && <div className="notice"><ShieldCheck size={15}/>Confira a possível solicitação de permissão no terminal.<button aria-label="Dispensar aviso" onClick={() => setNotices(previous => ({ ...previous, [current.id]: false }))}><X size={14}/></button></div>}
-    <div className={'terminal-body' + (current?.integrated ? ' has-conversation' : '')}>
-      {current?.integrated && <OrchestratorView key={current.terminalKey ?? current.id} session={current}
+    <div className={'terminal-body' + (hasConversation ? ' has-conversation' : '')}>
+      {current && hasConversation && <OrchestratorView key={current.terminalKey ?? current.id} session={current}
         prepareHandoff={text => setHandoffDraft({ id: current.id, text })}
         conversation={chat?.conversation} error={chat?.error} raw={rawVisible} showRaw={value => setRawConversation(value ? current.id : '')}
         panel={chatPanel?.id === current.id ? chatPanel.panel : undefined} closePanel={() => setChatPanel(undefined)}
@@ -671,7 +688,9 @@ function App() {
       ? <OrchestratorComposer key={current.id} id={current.id} draft={draft}
         updateDraft={update => updateDraft(current.id, update)} delegate={task => openDelegate(current.id, task)}
         openPanel={panel => setChatPanel({ id: current.id, panel })} entries={chat?.conversation?.entries ?? []}
-        running={activity[current.id]?.running ?? chat?.conversation?.running ?? false} recovering={recoveringDraft === current.id}/>
+        running={activity[current.id]?.running ?? chat?.conversation?.running ?? false} recovering={recoveringDraft === current.id}
+        workflows={workflows} workflow={workflows.find(item => item.id === workflowSelections[current.id])?.id}
+        selectWorkflow={id => setWorkflowSelections(previous => ({ ...previous, [current.id]: id }))}/>
       : <ContextFollowup key={current.id} sessionId={current.id}/>)}
     {!current?.integrated && <div className="terminal-footer terminal-status-footer"><span><ShieldCheck size={14}/> As permissões são controladas pelo CLI.</span><span>{current?.archived ? 'HISTÓRICO LOCAL' : current?.mode === 'background-subagent' ? 'SAÍDA DO SUBAGENTE' : 'PTY · LOCAL'}</span></div>}
   </section>

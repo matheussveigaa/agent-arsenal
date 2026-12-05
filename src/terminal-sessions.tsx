@@ -1,6 +1,6 @@
 import { GitBranch, Plus, X } from 'lucide-react';
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
-import type { AgentSession, SessionGroup } from './agents';
+import { SessionProviderIcon, sessionTitle, subagentModelLabel, type AgentSession, type SessionGroup } from './agents';
 import type { SessionActivity } from './orchestrator';
 
 function SessionDot({ session, running }: { session?: AgentSession; running?: boolean }) {
@@ -75,11 +75,12 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
         const root = group.root;
         const target = root ?? group.children[0];
         const state = root && !root.archived && root.exitCode === undefined ? activity[root.id] : undefined;
+        const title = root ? sessionTitle(root) : group.id ? 'Orquestrador indisponível' : group.name;
         return <TerminalTab active={group === activeGroup} key={group.id} select={() => select(target.id)}
-          title={root?.task || group.name} close={root ? () => close(root) : undefined} closing={closing.includes(target.id)}>
+          title={title} close={root ? () => close(root) : undefined} closing={closing.includes(target.id)}>
           <SessionDot session={root} running={state?.running}/>
-          {group.name}
-          <small>{group.root ? group.root.task || group.id.slice(0, 8) : group.id ? 'terminal indisponível' : ''}</small>
+          {root && <SessionProviderIcon session={root}/>}
+          <span className="terminal-session-task">{title}</span>
           {state && (state.approvals > 0 || state.questions || state.running || state.queued > 0) && <span className="terminal-branch-count">
             {state.approvals > 0 ? 'Aguardando permissão' : state.questions ? 'Aguardando resposta' : state.running ? 'Em execução' : 'Aguardando execução'}
             {state.queued > 0 && ' · ' + state.queued + ' na fila'}
@@ -97,9 +98,10 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
       {activeGroup.root && <button type="button" className={current?.id === activeGroup.root.id ? 'active' : ''}
         aria-pressed={current?.id === activeGroup.root.id} onClick={() => select(activeGroup.root!.id)}>Orquestrador</button>}
       {activeGroup.children.map(child => <TerminalTab active={current?.id === child.id} key={child.id}
-        select={() => select(child.id)} title={child.task || child.name} close={() => close(child)} closing={closing.includes(child.id)}>
-        <GitBranch size={13}/><SessionDot session={child} running/>
-        <span className="terminal-session-task">{child.task || child.name}</span>
+        select={() => select(child.id)} title={`${sessionTitle(child)} · ${subagentModelLabel(child)}`} close={() => close(child)} closing={closing.includes(child.id)}>
+        <GitBranch size={13}/><SessionDot session={child} running/><SessionProviderIcon session={child}/>
+        <span className="terminal-session-task">{sessionTitle(child)}</span>
+        <small className="terminal-session-model">{subagentModelLabel(child)}</small>
         {child.interrupted ? <small>Interrompido</small> : child.exitCode !== undefined && child.exitCode !== 0 ? <small>Saída {child.exitCode}</small> : null}
       </TerminalTab>)}
     </div>}

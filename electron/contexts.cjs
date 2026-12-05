@@ -4,14 +4,13 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { stripVTControlCharacters } = require('node:util');
 const { setTimeout: delay } = require('node:timers/promises');
+const { reportedModel } = require('./models.cjs');
 
 const contextId = /^(geral|[a-f0-9-]{36})$/;
 const runId = /^[a-f0-9-]{36}$/;
 const nativeIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const LOG_LIMIT = 96000;
 const RUN_RECORD_LIMIT = 64000;
-const CONVERSATION_LIMIT = 256000;
-const CONVERSATION_FILE_LIMIT = 16 * 1024 * 1024;
 const instance = randomUUID();
 const root = project => path.join(project, 'contexts');
 const base = (project, id) => path.join(root(project), id);
@@ -253,10 +252,12 @@ async function getContext(project, id, scope) {
         parentName: typeof entry.parentName === 'string' ? entry.parentName.slice(0, 100) : undefined,
         result: typeof entry.result === 'string' ? entry.result.slice(0, 8000) : '',
         task: typeof entry.task === 'string' ? entry.task.slice(0, 500) : '',
+        title: typeof entry.title === 'string' ? entry.title.slice(0, 500) : undefined,
         driver: entry.driver === 'codex' || entry.driver === 'claude' ? entry.driver : entry.agent === 'OpenAI Codex' ? 'codex' : entry.agent === 'Claude Code' ? 'claude' : null,
         skillName: typeof entry.skillName === 'string' ? entry.skillName : undefined,
         model: typeof entry.model === 'string' ? entry.model.slice(0, 160) : undefined,
         effort: typeof entry.effort === 'string' ? entry.effort.slice(0, 12) : undefined,
+        effective: entry.effective && reportedModel(entry.effective.model, entry.effective.effort),
         integrated: entry.integrated === true,
         delivery: deliveryOf(entry),
         nativeId: typeof entry.nativeId === 'string' && nativeIdPattern.test(entry.nativeId) ? entry.nativeId : undefined,
@@ -419,6 +420,7 @@ async function startRun(project, id, run) {
   const file = path.join(base(project, id), 'sessions', run.id + '.json');
   const log = path.join(base(project, id), 'sessions', run.id + '.log');
   const conversation = path.join(base(project, id), 'sessions', run.id + '.chat.json');
+  const workflow = path.join(base(project, id), 'sessions', run.id + '.workflow.json');
   let pending = Promise.resolve();
   function serialize(action) {
     const job = pending.then(action);
@@ -429,6 +431,15 @@ async function startRun(project, id, run) {
   return {
     log: text => serialize(() => write(log, text.slice(-LOG_LIMIT))),
     conversation: entries => serialize(() => write(conversation, JSON.stringify(entries))),
+    workflow: state => serialize(() => write(workflow, JSON.stringify(state))),
+    title: title => serialize(async () => {
+      entry.title = title;
+      await write(file, JSON.stringify(entry, null, 2));
+    }),
+    usage: usage => serialize(async () => {
+      await write(file, JSON.stringify({ ...entry, usage }, null, 2));
+      entry.usage = usage;
+    }),
     identity: value => serialize(async () => {
       if (typeof value !== 'string' || !nativeIdPattern.test(value)) return;
       entry.nativeId = value;
@@ -439,6 +450,12 @@ async function startRun(project, id, run) {
       await write(conversation, JSON.stringify(history));
       await write(file, JSON.stringify(next, null, 2));
       Object.assign(entry, next);
+    }),
+    reportModel: ({ model, effort }) => serialize(async () => {
+      const effective = { model: model ?? entry.effective?.model, effort: effort ?? entry.effective?.effort };
+      const next = { ...entry, effective };
+      await write(file, JSON.stringify(next, null, 2));
+      entry.effective = effective;
     }),
     finish: (exitCode, result = '', interrupted = false) => serialize(async () => {
       Object.assign(entry, { exitCode, result: result.slice(0, 8000), interrupted, endedAt: new Date().toISOString() });
@@ -457,6 +474,15 @@ async function readConversation(project, id, agentId) {
   if (!raw) return [];
   const entries = JSON.parse(raw);
   return Array.isArray(entries) ? entries : [];
+}
+
+async function readWorkflow(project, id, agentId) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(directory)) return;
+  const raw = await read(path.join(directory, agentId + '.workflow.json'), Infinity);
+  return raw ? JSON.parse(raw) : undefined;
 }
 
 async function saveDelivery(project, id, agentId, state) {
@@ -484,13 +510,13 @@ async function deleteAgent(project, id, agentId) {
   }
   if (!hasSessions) return;
   // Remove the record last so a partial failure leaves the session available for retry.
-  for (const extension of ['.log', '.chat.json', '.json']) {
+  for (const extension of ['.log', '.chat.json', '.workflow.json', '.json']) {
     const file = path.join(sessions, agentId + extension);
     await withFileAccess(file, () => fs.rm(file, { force: true }));
   }
 }
 
-async function readAgent(project, id, agentId) {
+async function readAgentRecord(project, id, agentId) {
   if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
   await contextInfo(project, id);
   const directory = base(project, id);
@@ -501,6 +527,13 @@ async function readAgent(project, id, agentId) {
   if (!content) throw new Error('Agente não encontrado neste contexto.');
   const record = JSON.parse(content);
   if (record.id !== agentId) throw new Error('Registro de agente inválido.');
+  return record;
+}
+
+async function readAgent(project, id, agentId) {
+  const record = await readAgentRecord(project, id, agentId);
+  const directory = base(project, id);
+  const logDirectory = path.join(directory, 'sessions');
   const handoffDirectory = path.join(directory, 'handoffs');
   return {
     ...record, nativeId: typeof record.nativeId === 'string' && nativeIdPattern.test(record.nativeId) ? record.nativeId : undefined,
@@ -546,4 +579,4 @@ function buildContextPrompt(context, id, task, { includeSummary = true, parent, 
   return [header, excerpt, request].filter(Boolean).join('\n\n');
 }
 
-module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, readAgent, readConversation, archiveOutput, LOG_LIMIT, CONVERSATION_LIMIT, CONVERSATION_FILE_LIMIT, buildContextPrompt };
+module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, readAgent, readAgentRecord, readConversation, readWorkflow, archiveOutput, LOG_LIMIT, buildContextPrompt };

@@ -2,6 +2,7 @@ import { GitBranch, Network, Plus, TerminalSquare, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { TerminalSearch, textMatches } from './terminal-search';
 import type { Delivery } from './orchestrator';
+import type { SessionModel } from './session-models';
 import './agents.css';
 
 export type AgentSession = {
@@ -12,11 +13,13 @@ export type AgentSession = {
   skillName?: string;
   model?: string;
   effort?: string;
+  effective?: SessionModel;
   integrated?: boolean;
   delivery?: Delivery;
   project: string;
   contextId: string;
   task: string;
+  title?: string;
   parentId?: string;
   parentName?: string;
   exitCode?: number;
@@ -25,6 +28,24 @@ export type AgentSession = {
   nativeResume?: boolean;
   terminalKey?: string;
 };
+
+export function sessionTitle(session: AgentSession) {
+  const task = session.task || session.title;
+  return task?.trim().split(/\r?\n/, 1)[0].trim()
+    || (session.integrated ? 'Nova conversa' : 'Terminal interativo');
+}
+
+export function SessionProviderIcon({ session }: { session: AgentSession }) {
+  if (session.driver !== 'claude' && session.driver !== 'codex') return null;
+  return <span className={`session-provider-icon ${session.driver}`}
+    role="img" title={session.name} aria-label={session.name}>{session.driver === 'claude' ? '✳' : '◉'}</span>;
+}
+
+export function subagentModelLabel(session: AgentSession) {
+  const model = session.effective?.model ?? session.model;
+  const effort = session.effective?.effort ?? session.effort;
+  return `${model ?? 'Modelo padrão do provedor'} · esforço ${effort ?? 'padrão do provedor'}`;
+}
 
 function status(session: AgentSession) {
   if (session.delivery === 'answered') return 'Repasse respondido';
@@ -76,9 +97,10 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
   function openSession(session: AgentSession) {
     return <div className="agent-session-row"><button className="agent-open" type="button" aria-pressed={currentId === session.id}
       disabled={closing.includes(session.id)} onClick={() => select(session.id)}>
-      <TerminalSquare size={15} aria-hidden="true"/>
-      <span><strong>{session.name}</strong><small>{session.task || 'Terminal interativo'}</small>
-        {(session.model || session.effort) && <small>{[session.model ?? 'Modelo padrão', session.effort].filter(Boolean).join(' · ')}</small>}</span>
+      {session.driver ? <SessionProviderIcon session={session}/> : <TerminalSquare size={15} aria-hidden="true"/>}
+      <span className="agent-session-details"><strong title={sessionTitle(session)}>{sessionTitle(session)}</strong>
+        {session.mode === 'background-subagent' ? <small>{subagentModelLabel(session)}</small>
+          : (session.model || session.effort) && <small>{[session.model ?? 'Modelo padrão', session.effort].filter(Boolean).join(' · ')}</small>}</span>
       <span className={!session.archived && session.exitCode === undefined ? 'agent-status running' : 'agent-status'}>{status(session)}</span>
     </button><DeleteSessionButton session={session} disabled={closing.includes(session.id)} onDelete={onDelete}/></div>;
   }

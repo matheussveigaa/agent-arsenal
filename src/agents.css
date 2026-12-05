@@ -24,7 +24,8 @@
 }
 .agent-open[aria-pressed=true] { border-color: #9cc773; background: #303f2e; }
 .agent-open:hover { background: #2a392d; }
-.agent-open > span:first-of-type { flex: 1; min-width: 0; }
+.agent-session-details { flex: 1; min-width: 0; }
+.agent-session-details strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-open small { display: block; font-size: 11px; color: #a7b4aa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-status { color: #adbaaf; font-size: 10px; white-space: nowrap; }
 .agent-status.running { color: #c3e697; }
@@ -32,3 +33,6 @@
 .agent-children > li { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
 .agent-children > li > div { flex: 1; min-width: 0; }
 .agent-role { display: block; margin: 0 0 3px 1px; }
+.session-provider-icon { flex: none; font-size: 15px; line-height: 1; }
+.session-provider-icon.claude { color: #d19b7e; }
+.session-provider-icon.codex { color: #b5d6ba; }
