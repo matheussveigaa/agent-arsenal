@@ -7,7 +7,7 @@
 .skill:nth-child(3n + 2) { animation-delay: 45ms; }
 .skill:nth-child(3n + 3) { animation-delay: 90ms; }
 
-.brand-icon { box-shadow: 0 0 22px #c5f47733; }
+.brand-icon { background: transparent; object-fit: contain; box-shadow: 0 0 22px #c5f47733; }
 .heading { position: relative; isolation: isolate; }
 .heading::before {
   position: absolute;

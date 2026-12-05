@@ -5,32 +5,35 @@ import { createPortal } from 'react-dom';
 import { Terminal as XTerminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SerializeAddon } from '@xterm/addon-serialize';
-import { Activity, ArrowDownToLine, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, Command, FileText, FolderOpen, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
+import { Activity, ArrowDownToLine, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, FileText, FolderOpen, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import './motion.css';
-import { AgentTree, ArchivedOutput, groupSessions, type AgentSession as Session } from './agents';
+import { AgentTree, ArchivedOutput, DeleteSessionButton, groupSessions, type AgentSession as Session } from './agents';
 import { Projects, type ProjectItem } from './projects';
 import { Specifications, type SpecProject } from './specifications';
 import { TerminalLayout } from './terminal-layout';
 import { TerminalSessions } from './terminal-sessions';
-import { OrchestratorComposer, OrchestratorView, type Conversation, type SessionActivity } from './orchestrator';
+import { emptyComposerDraft, OrchestratorComposer, OrchestratorView, useConversation, type ChatPanel,
+  type ComposerDraft, type Conversation, type ConversationPreview, type SessionActivity } from './orchestrator';
 import { CliDiagnostics, type CliDiagnostic } from './cli-diagnostics';
 import { findTerminalMatches, TerminalSearch } from './terminal-search';
-import { useSessionModels, type HarnessModel, type SessionModel } from './session-models';
-import { ContextFollowup, ContextSwitcher, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from './contexts';
+import { useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from './session-models';
+import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from './contexts';
 
 type Harness = { id: string; name: string; path: string | null };
 type Skill = { id: string; name: string; description: string; category: string; scope: string; usable: boolean; repository?: string };
 type Snapshot = { project: string | null; harnesses: Harness[]; skills: Skill[]; openspecPath: string | null; projects: ProjectItem[]; hiddenTerminals: string[]; selection: { contextId?: string; agentId?: string } };
-type Event = { type: string; id?: string; data?: string; text?: string; exitCode?: number; activity?: SessionActivity };
+type Event = { type: string; id?: string; data?: string; text?: string; exitCode?: number; activity?: SessionActivity; preview?: ConversationPreview };
 interface ArsenalApiExtras {
   removeMessage(id: string, messageId: string): Promise<void>;
+  recoverMessage(id: string, messageId: string): Promise<ComposerDraft>;
+  answerQuestion(project: string, context: string, id: string, request: string, answers: string[][] | null): Promise<void>;
   copyTerminal(text: string): Promise<void>;
   pasteTerminal(): Promise<string>;
   harnessDiagnostic(id: string): Promise<CliDiagnostic>;
 }
-declare global { interface Window { arsenal: ArsenalApiExtras & { chooseProject(): Promise<Snapshot>; selectProject(project: string): Promise<Snapshot>; removeProject(project: string): Promise<Snapshot>; rememberSelection(project: string, context: string, agent?: string): Promise<void>; setTerminalHidden(project: string, id: string, hidden: boolean): Promise<void>; readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>; readConversation(project: string, context: string, id: string): Promise<Conversation>; resumeAgent(options: {project: string; contextId: string; id: string; fresh: boolean; integrated?: boolean}): Promise<Session>; snapshot(): Promise<Snapshot>; importGithubSkills(repository: string): Promise<{repository: string; count: number; snapshot: Snapshot}>; workspaceSpecs(project: string): Promise<SpecProject[]>; initializeOpenSpec(project: string): Promise<{status: 'created' | 'existing'; snapshot: Snapshot}>; harnessModels(project: string, driver: string): Promise<HarnessModel[]>; launch(options: SessionModel & {driver: string; integrated?: boolean; mode: string; project: string; prompt: string; skills?: {id: string; scope: string}[]; contextId: string; parentId?: string}): Promise<Session>; listContexts(project: string): Promise<ContextSummary[]>; readContext(project: string, id: string): Promise<ContextMemory>; createContext(project: string, name: string): Promise<ContextSummary>; saveMemory(project: string, id: string, kind: 'context' | 'project', text: string): Promise<void>; saveHandoff(project: string, id: string, session: string, text: string): Promise<void>; listTrash(project: string): Promise<TrashItem[]>; archiveMemory(project: string, id: string, action: MemoryAction): Promise<void>; restoreMemory(project: string, trashId: string): Promise<void>; purgeMemory(project: string, trashId: string): Promise<void>; copyFollowup(id: string, task: string): Promise<void>; copyHandoff(project: string, context: string, id: string): Promise<void>; sendPrompt(id: string, text: string): Promise<void>; interrupt(id: string): Promise<void>; decideApproval(project: string, context: string, id: string, request: string, allowed: boolean): Promise<void>; attach(id: string): void; written(id: string): void; detach(id: string): void; write(id: string, data: string): void; resize(id: string, cols: number, rows: number): void; stop(id: string): Promise<void>; onEvent(fn: (event: Event) => void): () => void } } }
+declare global { interface Window { arsenal: ArsenalApiExtras & { chooseProject(): Promise<Snapshot>; selectProject(project: string): Promise<Snapshot>; removeProject(project: string): Promise<Snapshot>; rememberSelection(project: string, context: string, agent?: string): Promise<void>; setTerminalHidden(project: string, id: string, hidden: boolean): Promise<void>; deleteAgent(project: string, context: string, id: string): Promise<void>; readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>; readConversation(project: string, context: string, id: string): Promise<Conversation>; resumeAgent(options: {project: string; contextId: string; id: string; fresh: boolean; integrated?: boolean}): Promise<Session>; snapshot(): Promise<Snapshot>; importGithubSkills(repository: string): Promise<{repository: string; count: number; snapshot: Snapshot}>; workspaceSpecs(project: string): Promise<SpecProject[]>; initializeOpenSpec(project: string): Promise<{status: 'created' | 'existing'; snapshot: Snapshot}>; harnessModels(project: string, driver: string): Promise<HarnessModel[]>; changeSessionModel(project: string, context: string, id: string, options: SessionModel): Promise<void>; launch(options: SessionModel & {driver: string; integrated?: boolean; mode: string; project: string; prompt: string; skills?: {id: string; scope: string}[]; contextId: string; parentId?: string}): Promise<Session>; listContexts(project: string): Promise<ContextSummary[]>; readContext(project: string, id: string): Promise<ContextMemory>; createContext(project: string, name: string): Promise<ContextSummary>; saveMemory(project: string, id: string, kind: 'context' | 'project', text: string): Promise<void>; saveHandoff(project: string, id: string, session: string, text: string): Promise<void>; listTrash(project: string): Promise<TrashItem[]>; archiveMemory(project: string, id: string, action: MemoryAction): Promise<void>; restoreMemory(project: string, trashId: string): Promise<void>; purgeMemory(project: string, trashId: string): Promise<void>; copyFollowup(id: string, task: string): Promise<void>; copyHandoff(project: string, context: string, id: string): Promise<void>; sendPrompt(id: string, text: string, images?: string[]): Promise<void>; interrupt(id: string): Promise<void>; decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>; attach(id: string): void; written(id: string): void; detach(id: string): void; write(id: string, data: string): void; resize(id: string, cols: number, rows: number): void; stop(id: string): Promise<void>; onEvent(fn: (event: Event) => void): () => void } } }
 const empty: Snapshot = { project: null, harnesses: [], skills: [], openspecPath: null, projects: [], hiddenTerminals: [], selection: {} };
 
 function Terminal({ session, active, host }: { session: Session; active: boolean; host: Document }) {
@@ -208,7 +211,8 @@ function Terminal({ session, active, host }: { session: Session; active: boolean
   </div>;
 }
 function App() {
-  const [snapshot, setSnapshot] = useState<Snapshot>(empty); const [page, setPage] = useState('workspace'); const [driver, setDriver] = useState('claude');
+  const [snapshot, setSnapshot] = useState<Snapshot>(empty); const [page, setPage] = useState('workspace');
+  const { driver, selectDriver: setDriver, preference, savePreference } = useSessionDefaults();
   const [sessions, setSessions] = useState<Session[]>([]); const [active, setActive] = useState(''); const [prompt, setPrompt] = useState(''); const [subagent, setSubagent] = useState(false); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notices, setNotices] = useState<Record<string, boolean>>({});
   const [parentId, setParentId] = useState('');
   const [delegateModal, setDelegateModal] = useState(false);
@@ -219,13 +223,20 @@ function App() {
   const [selectedSkills, setSelectedSkills] = useState<Skill[]>([]);
   const sessionModels = useSessionModels({ workspace: snapshot.project, driver,
     binary: snapshot.harnesses.find(harness => harness.id === driver)?.path,
-    visible: page === 'workspace', subagent, prompt, hasSkill: selectedSkills.length > 0 });
+    visible: page === 'workspace', subagent, prompt, hasSkill: selectedSkills.length > 0,
+    preference, savePreference });
   const taskInput = useRef<HTMLTextAreaElement>(null);
   const [initializing, setInitializing] = useState(false);
   const [activity, setActivity] = useState<Record<string, SessionActivity>>({});
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, ComposerDraft>>({});
+  const [chatPanel, setChatPanel] = useState<{ id: string; panel: ChatPanel }>();
+  const [handoffDraft, setHandoffDraft] = useState<{ id: string; text?: string }>();
+  const [recoveringDraft, setRecoveringDraft] = useState<string>();
+  const recoveringDraftRef = useRef<string>();
   const [pendingClose, setPendingClose] = useState<Session>();
   const [pendingMigration, setPendingMigration] = useState<Session>();
+  const [pendingDelete, setPendingDelete] = useState<{ session: Session; host: Document; error?: string }>();
+  const [deletedSessions, setDeletedSessions] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     const refresh = () => window.arsenal.snapshot().then(setSnapshot).catch(error => setError(String(error)));
     void refresh();
@@ -280,11 +291,11 @@ function App() {
     remember(contexts.selected, id);
   }
 
-  function updateDraft(id: string, value: string, expected?: string) {
+  function updateDraft(id: string, update: (current: ComposerDraft) => ComposerDraft) {
     setDrafts(previous => {
-      if (expected !== undefined && previous[id] !== expected) return previous;
+      const value = update(previous[id] ?? emptyComposerDraft);
       const next = { ...previous };
-      if (value) next[id] = value;
+      if (value.message || value.images.length) next[id] = value;
       else delete next[id];
       return next;
     });
@@ -342,7 +353,7 @@ function App() {
   }
   const [closing, setClosing] = useState<string[]>([]);
   const projectSessions = sessions.filter(session => session.project === snapshot.project);
-  const saved = contexts.memory?.agents ?? [];
+  const saved = (contexts.memory?.agents ?? []).filter(agent => !deletedSessions.has(agent.id));
   const deliveries = new Map(saved.map(agent => [agent.id, agent.delivery]));
   const openSessions = projectSessions.filter(session => session.contextId === contexts.selected)
     .map(session => ({ ...session, delivery: deliveries.get(session.id) }));
@@ -363,6 +374,11 @@ function App() {
   const sessionGroups = groupSessions(visibleSessions);
   const current = visibleSessions.find(session => session.id === active)
     ?? visibleSessions.filter(session => !session.archived).at(-1) ?? visibleSessions[0];
+  const chat = useConversation(current?.integrated ? current : undefined);
+  const draft = current ? drafts[current.id] ?? emptyComposerDraft : emptyComposerDraft;
+  const canRecoverDraft = !recoveringDraft && !draft.message && !draft.images.length;
+  const resumable = contextSessions.filter(session => session.id !== current?.id && session.mode === 'interactive'
+    && (session.archived ? session.nativeResume || (session.driver === 'codex' && !session.integrated) : session.exitCode === undefined));
   const unresolvedHandoffs = current?.mode === 'interactive'
     ? contextSessions.filter(session => session.parentId === current.id && (session.delivery === 'pending' || session.delivery === 'failed'))
     : [];
@@ -396,6 +412,19 @@ function App() {
       remember(reopened.contextId, reopened.id);
     } catch (error) { setError(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
+  }
+
+  async function recoverQueuedDraft(id: string, messageId: string) {
+    if (!canRecoverDraft || recoveringDraftRef.current) return;
+    recoveringDraftRef.current = id;
+    setRecoveringDraft(id);
+    try {
+      const recovered = await window.arsenal.recoverMessage(id, messageId);
+      updateDraft(id, () => recovered);
+    } finally {
+      recoveringDraftRef.current = undefined;
+      setRecoveringDraft(undefined);
+    }
   }
 
   async function copyHandoff(session: Session) {
@@ -435,7 +464,7 @@ function App() {
       if (!session.archived) {
         if (session.exitCode === undefined) await window.arsenal.stop(id);
         window.arsenal.detach(id);
-        updateDraft(id, '');
+        updateDraft(id, () => emptyComposerDraft);
         setSessions(previous => previous.filter(item => item.id !== id));
       }
       await setTerminalHidden(session.project, id, true);
@@ -446,6 +475,34 @@ function App() {
       });
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setClosing(previous => previous.filter(item => item !== id));
+    }
+  }
+
+  function requestDelete(session: Session, host: Document) {
+    if (busy || closing.includes(session.id)) return;
+    setPendingDelete({ session, host });
+  }
+
+  async function deleteSession(session: Session) {
+    const { id } = session;
+    setClosing(previous => [...previous, id]);
+    try {
+      await window.arsenal.deleteAgent(session.project, session.contextId, id);
+      setDeletedSessions(previous => new Set(previous).add(id));
+      setSessions(previous => previous.filter(item => item.id !== id));
+      setActive(previous => previous === id ? '' : previous);
+      updateDraft(id, () => emptyComposerDraft);
+      setSnapshot(previous => previous.project === session.project ? {
+        ...previous,
+        hiddenTerminals: previous.hiddenTerminals.filter(item => item !== id),
+        selection: previous.selection.agentId === id ? { ...previous.selection, agentId: undefined } : previous.selection,
+      } : previous);
+      setPendingDelete(undefined);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setPendingDelete(previous => previous && { ...previous, error: message });
     } finally {
       setClosing(previous => previous.filter(item => item !== id));
     }
@@ -473,9 +530,9 @@ function App() {
     {selectedSkills.filter(skill => !snapshot.skills.some(item => item.usable && item.id === skill.id && item.scope === skill.scope)).map(skill => <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked onChange={() => setSelectedSkills(previous => previous.filter(item => item.id !== skill.id || item.scope !== skill.scope))}/><span>{skill.name} (indisponível — remova para continuar)</span></label>)}
   </div>
 </fieldset>{snapshot.project && <><label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label><textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/></>}{sessionModels.fields(busy)}<button className="primary" aria-busy={busy} disabled={busy || !snapshot.project || !currentContext || (subagent && (!selectedParent || sessionModels.loading)) || !snapshot.harnesses.some(h => h.id === driver && h.path) || selectedSkills.some(skill => !snapshot.skills.some(item => item.usable && item.id === skill.id && item.scope === skill.scope)) || ((subagent || selectedSkills.length > 0) && !prompt.trim())} onClick={launch}>{busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? 'Iniciando...' : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}</button>{!snapshot.project && <div className="hint">Selecione uma pasta de projeto para começar.</div>}</section>;
-  return <div className="app"><aside className="sidebar"><div className="brand"><div className="brand-icon"><Command size={20}/></div><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav><button className={page === 'workspace' ? 'selected' : ''} onClick={() => setPage('workspace')}><TerminalSquare size={18}/> Central de agentes</button><button className={page === 'memory' ? 'selected' : ''} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => setPage('memory')}><BookOpen size={18}/> Memórias</button><button className={page === 'specs' ? 'selected' : ''} onClick={() => setPage('specs')}><Layers3 size={18}/> Especificações</button><button className={page === 'skills' ? 'selected' : ''} onClick={() => setPage('skills')}><Blocks size={18}/> Skills <small>{snapshot.skills.length}</small></button></nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
+  return <div className="app"><aside className="sidebar"><div className="brand"><img className="brand-icon" src={new URL('../resources/icon-512.png', import.meta.url).href} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav><button className={page === 'workspace' ? 'selected' : ''} onClick={() => setPage('workspace')}><TerminalSquare size={18}/> Central de agentes</button><button className={page === 'memory' ? 'selected' : ''} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => setPage('memory')}><BookOpen size={18}/> Memórias</button><button className={page === 'specs' ? 'selected' : ''} onClick={() => setPage('specs')}><Layers3 size={18}/> Especificações</button><button className={page === 'skills' ? 'selected' : ''} onClick={() => setPage('skills')}><Blocks size={18}/> Skills <small>{snapshot.skills.length}</small></button></nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
   <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
-  <div className="workspace-scroll"><div className="content"><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button>}</div>
+  <div className="workspace-panes"><div className="workspace-scroll"><div className="content"><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button>}</div>
   {error && <div className="alert error">{error}<button onClick={() => setError('')}><X size={16}/></button></div>}
   {page === 'specs' && <Specifications key={snapshot.project ?? ''} workspace={snapshot.project} emptyContent={<section className="panel brownfield">
     <div className="icon-box"><Layers3 size={18}/></div>
@@ -491,12 +548,42 @@ function App() {
     <div className="dashboard">{!delegateModal && launchForm}
   {page === 'workspace' && snapshot.project && contexts.memory && <MemoryPanel key={snapshot.project + ":" + contexts.memory.id} project={snapshot.project} memory={contexts.memory}/>}
   </div>
-  {snapshot.project && <AgentTree groups={groupSessions(contextSessions)} currentId={current?.id} select={id => void openFromHistory(id)} delegate={delegate}/>}
+  {snapshot.project && <AgentTree groups={groupSessions(contextSessions)} currentId={current?.id} select={id => void openFromHistory(id)}
+    delegate={delegate} onDelete={requestDelete} closing={closing}/>}
   </div>{page === 'memory' && <MemoryLibrary key={snapshot.project ?? ''} project={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} memory={contexts.memory}/>}
   {page === 'workspace' || page === 'memory' ? null : page === 'skills' ? <><GithubSkillsImport disabled={busy} onImport={async repository => { const result = await window.arsenal.importGithubSkills(repository); setSnapshot(result.snapshot); return result; }} /><div className="info-banner">Escolha skills para incluir suas instruções na próxima tarefa do Claude ou Codex.</div><div className="cards">{snapshot.skills.map(s => <article className="panel skill" key={s.id}><div className="skill-top"><div className="icon-box"><Blocks size={18}/></div><span className="badge">{s.scope}</span></div><h3>{s.name}</h3><p>{s.description || 'Skill local disponível neste workspace.'}</p><div className="skill-meta">{s.category} <span>·</span> {s.repository ?? s.id}</div>{s.usable ? <button className="skill-apply" disabled={busy} onClick={() => useSkill(s)}>Usar em uma sessão</button> : <p className="skill-unavailable">Sem instruções para sessão</p>}</article>)}</div></> : null}
   </div></div>
+  {pendingDelete?.session.project === snapshot.project && pendingDelete && (() => {
+    const { session, host, error } = pendingDelete;
+    const deleting = closing.includes(session.id);
+    return createPortal(<div className="delegate-backdrop">
+      <div className="delegate-dialog session-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-session-title"
+        aria-describedby="delete-session-description" onKeyDown={event => {
+          if (event.key === 'Escape' && !deleting) setPendingDelete(undefined);
+        }}>
+        <h2 id="delete-session-title">Excluir sessão permanentemente?</h2>
+        <p id="delete-session-description"><strong>{session.name} · {session.task || session.id.slice(0, 8)}</strong><br/>
+          O histórico e o repasse da sessão no Agent Arsenal serão apagados de forma irreversível.
+          {!session.archived && session.exitCode === undefined && ' A execução em andamento será encerrada.'}
+          {session.mode === 'interactive' && ' Os subagentes vinculados serão preservados.'}</p>
+        {error && <p role="alert">{error}</p>}
+        <div className="session-delete-actions">
+          <button type="button" className="context-action" autoFocus disabled={deleting} onClick={() => setPendingDelete(undefined)}>Cancelar</button>
+          <button type="button" className="context-action session-delete-confirm" disabled={deleting || busy} onClick={() => void deleteSession(session)}>
+            {deleting ? 'Excluindo…' : 'Excluir permanentemente'}
+          </button>
+        </div>
+      </div>
+    </div>, host.defaultView && !host.defaultView.closed ? host.body : document.body);
+  })()}
   <TerminalLayout onError={setError}>{host => (
   <section className="terminal-panel">
+    {current && handoffDraft?.id === current.id && createPortal(<div className="delegate-backdrop">
+      <div className="delegate-dialog" role="dialog" aria-modal="true" aria-label="Editar repasse da sessão">
+        <HandoffEditor key={current.id} project={current.project} contextId={current.contextId} id={current.id}
+          initialText={handoffDraft.text} close={() => setHandoffDraft(undefined)}/>
+      </div>
+    </div>, host.body)}
     {delegateModal && createPortal(<div className="delegate-backdrop" onClick={() => { if (!busy) setDelegateModal(false); }}>
       <div className="delegate-dialog" role="dialog" aria-modal="true" aria-label="Configurar subagente" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === 'Escape' && !busy) setDelegateModal(false); }}>
         <button type="button" className="delegate-close" aria-label="Fechar" disabled={busy} onClick={() => setDelegateModal(false)}><X size={18}/></button>
@@ -529,15 +616,16 @@ function App() {
           {current.nativeResume && <button disabled={busy || !orchestrators.some(agent => agent.id === current.parentId)} onClick={() => void resume(current, false)}>Retomar subagente</button>}
           <button disabled={busy || !orchestrators.some(agent => agent.id === current.parentId)} onClick={() => void resume(current, true)}>Reexecutar tarefa</button>
         </>}
+        {current && <button type="button" onClick={() => setHandoffDraft({ id: current.id })}>Editar repasse</button>}
       </div>
     </div>
     <TerminalSessions groups={sessionGroups} current={current} delegate={openDelegate} select={selectAgent} closing={closing}
       activity={activity} close={session => void hideSession(session)}/>
     {!!hiddenSessions.length && <details className="terminal-hidden">
       <summary>Abas ocultas ({hiddenSessions.length})</summary>
-      <ul>{hiddenSessions.map(session => <li key={session.id}><button type="button" onClick={() => void openFromHistory(session.id)}>
+      <ul>{hiddenSessions.map(session => <li key={session.id}><button type="button" disabled={closing.includes(session.id)} onClick={() => void openFromHistory(session.id)}>
         {session.name} · {session.task || session.id.slice(0, 8)}
-      </button></li>)}</ul>
+      </button><DeleteSessionButton session={session} disabled={busy || closing.includes(session.id)} onDelete={requestDelete}/></li>)}</ul>
     </details>}
     {pendingClose?.project === snapshot.project && pendingClose && <div className="terminal-confirm" role="alertdialog" aria-label="Encerrar sessão">
       <p>Encerrar {pendingClose.name}? A execução em andamento será interrompida.
@@ -563,7 +651,16 @@ function App() {
     {current && !current.archived && notices[current.id] && <div className="notice"><ShieldCheck size={15}/>Confira a possível solicitação de permissão no terminal.<button aria-label="Dispensar aviso" onClick={() => setNotices(previous => ({ ...previous, [current.id]: false }))}><X size={14}/></button></div>}
     <div className={'terminal-body' + (current?.integrated ? ' has-conversation' : '')}>
       {current?.integrated && <OrchestratorView key={current.terminalKey ?? current.id} session={current}
-        raw={rawVisible} showRaw={value => setRawConversation(value ? current.id : '')}/>}
+        prepareHandoff={text => setHandoffDraft({ id: current.id, text })}
+        conversation={chat?.conversation} error={chat?.error} raw={rawVisible} showRaw={value => setRawConversation(value ? current.id : '')}
+        panel={chatPanel?.id === current.id ? chatPanel.panel : undefined} closePanel={() => setChatPanel(undefined)}
+        resumable={resumable} resume={id => {
+          const session = resumable.find(item => item.id === id);
+          if (!session || busy) return;
+          setChatPanel(undefined);
+          if (session.archived) void resume(session, false, !session.integrated);
+          else void openFromHistory(id);
+        }} canRecover={canRecoverDraft} recover={messageId => recoverQueuedDraft(current.id, messageId)}/>}
       {sessions.map(session => <Terminal key={session.terminalKey ?? session.id} session={session} active={rawVisible && !current?.archived && session.id === current?.id} host={host}/>)}
       {current?.archived && rawVisible && <ArchivedOutput key={current.id} session={current}/>}
       {!current && <div className="terminal-empty"><div className="empty-icon"><TerminalSquare size={25}/></div><strong>Pronto para começar</strong><p>{snapshot.project ? 'As sessões deste contexto aparecem aqui.' : 'Selecione um projeto para iniciar uma sessão.'}</p></div>}
@@ -571,12 +668,14 @@ function App() {
     {current?.archived && current.mode === 'background-subagent' && current.exitCode !== 0 && !orchestrators.some(agent => agent.id === current.parentId)
       && <div className="terminal-footer">Reabra o orquestrador original para retomar este subagente.</div>}
     {current?.mode === 'interactive' && !current.archived && current.exitCode === undefined && (current.integrated
-      ? <OrchestratorComposer key={current.id} id={current.id} message={drafts[current.id] ?? ''}
-        setMessage={(value, expected) => updateDraft(current.id, value, expected)} delegate={task => openDelegate(current.id, task)}/>
+      ? <OrchestratorComposer key={current.id} id={current.id} draft={draft}
+        updateDraft={update => updateDraft(current.id, update)} delegate={task => openDelegate(current.id, task)}
+        openPanel={panel => setChatPanel({ id: current.id, panel })} entries={chat?.conversation?.entries ?? []}
+        running={activity[current.id]?.running ?? chat?.conversation?.running ?? false} recovering={recoveringDraft === current.id}/>
       : <ContextFollowup key={current.id} sessionId={current.id}/>)}
-    <div className="terminal-footer terminal-status-footer"><span><ShieldCheck size={14}/> As permissões são controladas pelo CLI.</span><span>{current?.archived ? 'HISTÓRICO LOCAL' : current?.mode === 'background-subagent' ? 'SAÍDA DO SUBAGENTE' : current?.integrated ? 'ORQUESTRADOR INTEGRADO' : 'PTY · LOCAL'}</span></div>
+    {!current?.integrated && <div className="terminal-footer terminal-status-footer"><span><ShieldCheck size={14}/> As permissões são controladas pelo CLI.</span><span>{current?.archived ? 'HISTÓRICO LOCAL' : current?.mode === 'background-subagent' ? 'SAÍDA DO SUBAGENTE' : 'PTY · LOCAL'}</span></div>}
   </section>
   )}</TerminalLayout>
-  </main></div>;
+  </div></main></div>;
 }
 createRoot(document.getElementById('root')!).render(<App/>);

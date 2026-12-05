@@ -10,6 +10,39 @@ export type HarnessModel = {
   defaultEffort?: string;
 };
 export type SessionModel = { model?: string; effort?: string };
+type ModelPreference = SessionModel & { automatic?: boolean };
+type SessionDefaults = { driver: string; models: Record<string, ModelPreference> };
+const defaultsKey = 'arsenal.sessionDefaults';
+
+export function useSessionDefaults() {
+  const [defaults, setDefaults] = useState<SessionDefaults>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(defaultsKey) ?? 'null') as Partial<SessionDefaults> | null;
+      return {
+        driver: saved?.driver === 'codex' ? 'codex' : 'claude',
+        models: saved?.models ?? {},
+      };
+    } catch {
+      return { driver: 'claude', models: {} };
+    }
+  });
+
+  useEffect(() => {
+    try { localStorage.setItem(defaultsKey, JSON.stringify(defaults)); }
+    catch { /* Keep the selection for the current run if storage is unavailable. */ }
+  }, [defaults]);
+
+  const { driver, models } = defaults;
+  return {
+    driver,
+    selectDriver: (driver: string) => setDefaults(previous => ({ ...previous, driver })),
+    preference: models[driver],
+    savePreference: (value: ModelPreference) => setDefaults(previous => ({
+      ...previous,
+      models: { ...previous.models, [driver]: value },
+    })),
+  };
+}
 
 const levelLabels: Record<string, string> = {
   none: 'Nenhum', minimal: 'Mínimo', low: 'Baixo', medium: 'Médio',
@@ -42,14 +75,13 @@ export function recommendModel(prompt: string, models: HarnessModel[], hasSkill:
   return { reason: 'Escopo aberto. Usando a configuração do harness.' };
 }
 
-export function useSessionModels({ workspace, driver, binary, visible, subagent, prompt, hasSkill }: {
+export function useSessionModels({ workspace, driver, binary, visible, subagent, prompt, hasSkill, preference, savePreference }: {
   workspace: string | null; driver: string; binary: string | null | undefined; visible: boolean;
   subagent: boolean; prompt: string; hasSkill: boolean;
+  preference?: ModelPreference; savePreference: (value: ModelPreference) => void;
 }) {
   const key = JSON.stringify([workspace, driver, binary]);
-  const selectionKey = key + (subagent ? ':subagent' : ':interactive');
   const [catalog, setCatalog] = useState<{ key: string; models: HarnessModel[] }>();
-  const [override, setOverride] = useState<{ key: string; value: SessionModel }>();
   const [revision, setRevision] = useState(0);
 
   useEffect(() => {
@@ -66,18 +98,24 @@ export function useSessionModels({ workspace, driver, binary, visible, subagent,
   const models = result ?? [];
   const loading = Boolean(workspace && binary && !result);
   const standard = models.find(model => model.isDefault);
-  const automatic = subagent && override?.key !== selectionKey;
+  const automatic = subagent && (!preference || preference.automatic === true);
   const suggestion = automatic && models.length ? recommendModel(prompt, models, hasSkill) : undefined;
-  const manual = override?.key === selectionKey ? override.value : undefined;
-  const selected = manual?.model ?? (suggestion?.model !== standard ? suggestion?.model?.id : undefined);
+  const selected = automatic
+    ? (suggestion?.model !== standard ? suggestion?.model?.id : undefined)
+    : preference?.model;
   const model = models.find(item => item.id === selected) ?? (!selected ? standard : undefined);
-  const effort = manual ? manual.effort : suggestion?.effort;
+  const effort = automatic ? suggestion?.effort : preference?.effort;
   const value: SessionModel = {
     model: !models.length || models.some(item => item.id === selected) ? selected : undefined,
-    effort: effort && model?.efforts.includes(effort) ? effort : undefined,
+    effort: !models.length || (effort && model?.efforts.includes(effort)) ? effort : undefined,
   };
 
-  function edit(next: SessionModel) { setOverride({ key: selectionKey, value: next }); }
+  function selectModel(id: string) {
+    const next = id ? models.find(item => item.id === id) : standard;
+    const effort = !models.length ? value.effort
+      : value.effort && next?.efforts.includes(value.effort) ? value.effort : undefined;
+    savePreference({ model: id || undefined, effort });
+  }
   function refresh() { setCatalog(undefined); setRevision(value => value + 1); }
 
   function fields(disabled: boolean) {
@@ -86,21 +124,21 @@ export function useSessionModels({ workspace, driver, binary, visible, subagent,
       <legend>Modelo e esforço</legend>
       {subagent && <div className="model-toolbar">
         <label><input type="checkbox" checked={automatic}
-          onChange={event => event.target.checked ? setOverride(undefined) : edit(value)}/> Selecionar pela tarefa</label>
+          onChange={event => savePreference(event.target.checked ? { ...preference, automatic: true } : value)}/> Selecionar pela tarefa</label>
       </div>}
       {loading ? <p role="status">Consultando modelos do harness…</p> : <>
         <div className="model-inputs">
           <label htmlFor="session-model">Modelo
             {models.length ? <select id="session-model" className="session-skill" value={value.model ?? ''}
-              onChange={event => edit({ model: event.target.value || undefined })}>
+              onChange={event => selectModel(event.target.value)}>
               <option value="">Padrão do harness</option>
               {models.filter(item => item.id !== 'default').map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
             </select> : <input id="session-model" type="text" value={value.model ?? ''} maxLength={160}
-              placeholder="Padrão do harness" onChange={event => edit({ model: event.target.value.trim() || undefined })}/>}
+              placeholder="Padrão do harness" onChange={event => selectModel(event.target.value.trim())}/>}
           </label>
           {!!model?.efforts.length && <label htmlFor="session-effort">Esforço
             <select id="session-effort" className="session-skill" value={value.effort ?? ''}
-              onChange={event => edit({ ...value, effort: event.target.value || undefined })}>
+              onChange={event => savePreference({ ...value, effort: event.target.value || undefined })}>
               <option value="">{value.model && model.defaultEffort ? `Padrão (${levelLabels[model.defaultEffort]})` : 'Padrão'}</option>
               {model.efforts.map(level => <option key={level} value={level}>{levelLabels[level] ?? level}</option>)}
             </select>

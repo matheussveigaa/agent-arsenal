@@ -71,6 +71,18 @@ function createProjectStore(profile) {
         else delete project.hiddenTerminals;
       });
     },
+    forgetSession(directory, agentId) {
+      return edit(state => {
+        const project = state.projects.find(item => key(item.directory) === key(directory));
+        if (!project) return;
+        if (project.agentId === agentId) delete project.agentId;
+        if (Array.isArray(project.hiddenTerminals)) {
+          const remaining = project.hiddenTerminals.filter(id => id !== agentId);
+          if (remaining.length) project.hiddenTerminals = remaining;
+          else delete project.hiddenTerminals;
+        }
+      });
+    },
     remove(directory) {
       return edit(state => {
         state.projects = state.projects.filter(item => key(item.directory) !== key(directory));

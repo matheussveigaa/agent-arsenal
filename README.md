@@ -18,7 +18,7 @@ As dependências transitivas `tar` e `minimatch` têm versões corrigidas fixada
 
 ## Sessões e permissões
 
-As sessões usam os CLIs locais e suas autenticações. O orquestrador usa um PTY interativo. Cada subagente usa um processo separado e não interativo (`claude -p` ou `codex exec`) com saída estruturada para que o aplicativo capture o repasse final. No Windows, atalhos npm reconhecidos são executados pelo Node.js com argumentos separados. As permissões e o sandbox são os configurados no CLI.
+As sessões usam os CLIs locais e suas autenticações. No modo integrado, **Permitir e lembrar** registra a aprovação no perfil do Agent Arsenal e aprova automaticamente o mesmo comando, com os mesmos argumentos, quando o mesmo provedor voltar a solicitá-lo em qualquer projeto ou contexto. **Permitir uma vez** vale para a solicitação atual. O terminal nativo recebe as aprovações diretamente no CLI. Cada subagente usa um processo separado e não interativo (`claude -p` ou `codex exec`) com saída estruturada para que o aplicativo capture o repasse final. No Windows, atalhos npm reconhecidos são executados pelo Node.js com argumentos separados. As permissões e o sandbox são os configurados no CLI.
 
 ## Skills e especificações
 
@@ -38,7 +38,9 @@ Na aba **Memórias**, selecione um contexto e use **Conteúdo salvo** para ler a
 
 Na primeira abertura de um projeto, o app importa as memórias antigas de `.arsenal/contexts/` e `.arsenal/project-context.md`, quando existirem, deixando os arquivos originais no lugar. Os arquivos antigos continuam sujeitos às regras de Git do projeto até serem tratados pela equipe.
 
-As novas sessões recebem um resumo e o caminho da memória. Em um terminal interativo, use **Continuar com a memória atualizada** para copiar um novo pedido com o resumo mais recente. Se o sandbox do CLI bloquear a gravação fora do projeto, use **Editar repasse** no registro da sessão para salvar o texto pelo aplicativo.
+As novas sessões recebem trechos das notas gerais do projeto e dos repasses vinculados. O modo integrado atualiza esses trechos a cada mensagem. No terminal interativo, use **Continuar com a memória atualizada** para copiar um novo pedido com o resumo mais recente.
+
+Use **Editar repasse** na própria sessão ou na aba **Memórias** para revisar e gravar o Markdown no perfil local pelo app. No modo integrado, **Usar como repasse** abre o editor com o texto da resposta escolhida. O arquivo é criado ao salvar, com até 1.500 caracteres.
 
 Em **Gerenciar memória**, você pode zerar o contexto mantendo o grupo, excluir um grupo personalizado ou limpar as notas gerais do projeto. Os dados vão para uma lixeira no seu perfil, de onde podem ser restaurados ou excluídos definitivamente após confirmação. Restaurar um contexto que já existe cria uma cópia com o sufixo **(restaurado)**. Encerre as sessões ativas de um grupo antes de zerá-lo ou excluí-lo.
 
@@ -52,4 +54,4 @@ Ao fechar o app, os processos são encerrados e a árvore, os resultados e o tre
 
 ## Painel do terminal
 
-Arraste a borda superior do painel para ajustar a altura. Com o foco na borda, use **↑**, **↓**, **Home** e **End**. Na barra do terminal, escolha entre **Encaixar embaixo**, **Sobrepor ao conteúdo** e **Abrir em janela separada**. Fechar a janela separada devolve o terminal ao painel. Os controles **Maximizar altura** e **Recolher painel** ajustam a área ocupada sem encerrar a sessão.
+A Central de agentes fica acima do terminal e tem rolagem própria. Arraste o divisor entre os painéis para ajustar a altura. Com o foco no divisor, use **↑**, **↓**, **Home** e **End**. Os controles **Maximizar altura** e **Recolher painel** ajustam a área ocupada sem encerrar a sessão. Use **Abrir em janela separada** para mover o terminal e **Encaixar embaixo** ou feche a janela para devolvê-lo ao painel.

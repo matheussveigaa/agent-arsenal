@@ -1,0 +1,6 @@
+{
+  "types": ["image/png", "image/jpeg", "image/webp", "image/gif"],
+  "maxCount": 4,
+  "maxBytes": 4194304,
+  "maxTotalBytes": 8388608
+}

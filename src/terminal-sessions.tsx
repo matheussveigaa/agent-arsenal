@@ -80,8 +80,8 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
           <SessionDot session={root} running={state?.running}/>
           {group.name}
           <small>{group.root ? group.root.task || group.id.slice(0, 8) : group.id ? 'terminal indisponível' : ''}</small>
-          {state && (state.approvals > 0 || state.running || state.queued > 0) && <span className="terminal-branch-count">
-            {state.approvals > 0 ? 'Aguardando permissão' : state.running ? 'Em execução' : 'Aguardando execução'}
+          {state && (state.approvals > 0 || state.questions || state.running || state.queued > 0) && <span className="terminal-branch-count">
+            {state.approvals > 0 ? 'Aguardando permissão' : state.questions ? 'Aguardando resposta' : state.running ? 'Em execução' : 'Aguardando execução'}
             {state.queued > 0 && ' · ' + state.queued + ' na fila'}
           </span>}
           {group.children.length > 0 && <span className="terminal-branch-count">

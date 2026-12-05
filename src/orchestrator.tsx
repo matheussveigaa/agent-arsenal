@@ -1,9 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Braces, ChevronRight, GitBranch, LoaderCircle, MessageSquare, TerminalSquare } from 'lucide-react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, Braces, ChevronRight, GitBranch, LoaderCircle, MessageSquare, TerminalSquare, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
 import type { AgentSession } from './agents';
+import type { HarnessModel, SessionModel } from './session-models';
+import imageLimits from '../electron/message-images.json';
 import './orchestrator.css';
 
 export type Delivery = 'pending' | 'sending' | 'answered' | 'failed';
@@ -12,10 +14,28 @@ type Entry = {
   kind: 'user' | 'assistant' | 'handoff' | 'tool' | 'notice' | 'error' | 'log';
   text: string;
   source?: string;
+  summary?: string;
+  images?: string[];
 };
-type Approval = { id: string; title: string; detail: string; cwd?: string; reason?: string };
-export type Conversation = { entries: Entry[]; running: boolean; queued: number; approvals?: Approval[]; pendingMessages?: { id: string; message: string }[] };
-export type SessionActivity = { running: boolean; queued: number; approvals: number };
+type Approval = { id: string; title: string; detail: string; cwd?: string; reason?: string; canRemember?: boolean };
+type Prompt = { key: string; text: string; header?: string; multiple: boolean; custom: boolean; secret: boolean;
+  options: { label: string; description?: string }[] };
+type Question = { id: string; prompts: Prompt[] };
+export type ConversationPreview = { drafts: { id: string; text: string }[]; tools: { id: string; title: string }[] };
+export type Conversation = { entries: Entry[]; running: boolean; queued: number; configuration?: SessionModel;
+  effective?: SessionModel; changingModel?: boolean; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
+  pendingMessages?: { id: string; message: string; imageCount?: number }[] };
+export type SessionActivity = { running: boolean; queued: number; approvals: number; questions?: number };
+export type ComposerDraft = { message: string; images: string[] };
+export const emptyComposerDraft: ComposerDraft = { message: '', images: [] };
+const commands = [
+  { name: 'model', label: 'Alterar modelo e esforço' },
+  { name: 'status', label: 'Ver o estado da sessão' },
+  { name: 'resume', label: 'Retomar uma conversa' },
+  { name: 'subagente', label: 'Configurar um subagente' },
+] as const;
+export type ChatPanel = Exclude<(typeof commands)[number]['name'], 'subagente'>;
+const manualModelOption = ':manual';
 
 type Group = { key: number; items: Entry[]; tools: boolean };
 
@@ -30,7 +50,7 @@ function groupActivity(entries: Entry[]) {
   return groups;
 }
 
-function Message({ entry, agent }: { entry: Entry; agent: string }) {
+function Message({ entry, agent, prepareHandoff }: { entry: Entry; agent: string; prepareHandoff(text: string): void }) {
   if (entry.kind === 'error' || entry.kind === 'notice') {
     return <p className={'conversation-note ' + entry.kind}>{entry.text}</p>;
   }
@@ -42,25 +62,128 @@ function Message({ entry, agent }: { entry: Entry; agent: string }) {
   }
   return <article className={'conversation-message ' + entry.kind}>
     <span className="conversation-author">{entry.kind === 'user' ? 'Você' : agent}</span>
-    {entry.kind === 'user' ? <p>{entry.text}</p>
+    {entry.kind === 'user' ? <>
+      {entry.text && <p>{entry.text}</p>}
+      {entry.images?.length ? <div className="conversation-images">
+        {entry.images.map((url, index) => imageLimits.types.some(type => url.startsWith(`data:${type};base64,`))
+          && <img key={index} src={url} alt={`Imagem anexada ${index + 1}`}/>)}
+      </div> : null}
+    </>
       : <div className="conversation-markdown"><ReactMarkdown skipHtml disallowedElements={['img']} remarkPlugins={[remarkGfm]}
         components={{
           a: ({ href, children }) => href && /^https?:\/\//i.test(href)
             ? <a href={href} target="_blank" rel="noreferrer">{children}</a> : <span>{children}</span>,
         }}>{entry.text}</ReactMarkdown></div>}
+    {entry.kind === 'assistant' && <button className="context-action" type="button" onClick={() => prepareHandoff(entry.text)}>
+      Usar como repasse
+    </button>}
   </article>;
 }
 
-export function OrchestratorView({ session, raw, showRaw }: { session: AgentSession; raw: boolean; showRaw(value: boolean): void }) {
-  const [conversation, setConversation] = useState<Conversation>();
+function ConversationModel({ session, conversation, openPanel, closePanel }: {
+  session: AgentSession; conversation?: Conversation; openPanel: boolean; closePanel(): void;
+}) {
+  const [draft, setDraft] = useState<SessionModel>();
+  const [models, setModels] = useState<HarnessModel[]>();
+  const [manualModel, setManualModel] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [following, setFollowing] = useState(true);
-  const [responding, setResponding] = useState<string>();
-  const [approvalError, setApprovalError] = useState('');
-  const [queueError, setQueueError] = useState('');
-  const scroll = useRef<HTMLDivElement>(null);
+  const configuration = conversation?.configuration ?? { model: session.model, effort: session.effort };
+  const active = conversation?.effective?.model ?? configuration.model ?? 'Padrão do provedor';
+  const activeEffort = conversation?.effective?.effort ?? configuration.effort;
+  const label = active + (activeEffort ? ' · esforço ' + activeEffort : '');
+  const editable = Boolean(conversation?.configuration && !session.archived && session.exitCode === undefined);
+  const selected = models?.find(model => draft?.model ? model.id === draft.model : model.isDefault);
+  const levels = selected?.efforts ?? (session.driver === 'claude'
+    ? ['low', 'medium', 'high', 'xhigh', 'max']
+    : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 
+  function open() {
+    setDraft(configuration);
+    setError('');
+    setManualModel(false);
+    if (!models?.length) {
+      setModels(undefined);
+      void window.arsenal.harnessModels(session.project, session.driver).then(setModels, () => setModels([]));
+    }
+  }
+  useEffect(() => { if (openPanel && editable && !draft && !conversation?.changingModel) open(); }, [openPanel, editable]);
+
+  function close() {
+    setDraft(undefined);
+    closePanel();
+  }
+
+  async function apply() {
+    if (!draft || saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      await window.arsenal.changeSessionModel(session.project, session.contextId, session.id, draft);
+      close();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <div className="conversation-model">
+    <div className="conversation-model-status">
+      <span aria-label="Modelo atual" title={label}>{label}</span>
+      {editable && <button type="button" className="context-action" onClick={open} disabled={Boolean(draft) || conversation?.changingModel}>
+        <span className="conversation-model-label">Alterar modelo e esforço</span>
+      </button>}
+      {conversation?.changingModel && <span role="status">Troca solicitada</span>}
+    </div>
+    {editable && draft && <fieldset className="model-fields" disabled={saving}>
+      <legend>Modelo e esforço da conversa</legend>
+      <div className="model-inputs">
+        <div>
+          <label>Modelo
+            <select autoFocus className="session-skill" value={manualModel ? manualModelOption : draft.model ?? ''}
+              onChange={event => {
+                const model = event.target.value;
+                setManualModel(model === manualModelOption);
+                if (model !== manualModelOption) setDraft({ model: model || undefined });
+              }}>
+              <option value="">Padrão do provedor</option>
+              {draft.model && (!selected || draft.model === 'default') && <option value={draft.model}>{draft.model}</option>}
+              {models?.filter(model => model.id !== 'default').map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
+              <option value={manualModelOption}>Informar ID do modelo…</option>
+            </select>
+          </label>
+          {manualModel && <label>ID do modelo
+            <input autoFocus value={draft.model ?? ''} maxLength={160} placeholder="Padrão do provedor"
+              onChange={event => setDraft({ model: event.target.value.trim() || undefined })}/>
+          </label>}
+        </div>
+        <label>Esforço
+          <select className="session-skill" value={draft.effort ?? ''} onChange={event => setDraft({ ...draft, effort: event.target.value || undefined })}>
+            <option value="">Padrão</option>
+            {Array.from(new Set([...levels, ...(draft.effort ? [draft.effort] : [])])).map(level => <option key={level}>{level}</option>)}
+          </select>
+        </label>
+      </div>
+      {models === undefined && <p role="status">Consultando modelos do provedor…</p>}
+      {models?.length === 0 && <p role="status">Catálogo indisponível. Você pode informar o ID do modelo.</p>}
+      {draft.model !== configuration.model && <p>A troca de modelo abre uma nova sessão no provedor com o histórico desta conversa.</p>}
+      <div className="model-toolbar">
+        <button type="button" className="context-action" onClick={() => void apply()}>Aplicar</button>
+        <button type="button" className="context-action" onClick={close}>Cancelar</button>
+      </div>
+      {error && <p className="conversation-note error" role="alert">{error}</p>}
+    </fieldset>}
+  </div>;
+}
+
+export function useConversation(session?: AgentSession) {
+  const key = session?.terminalKey ?? session?.id;
+  const [result, setResult] = useState<{ key: string; conversation?: Conversation; error?: string }>();
   useEffect(() => {
+    if (!session || !key) return;
+    const sessionKey = key;
+    const { project, contextId, id, archived } = session;
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let revision = 0;
@@ -68,86 +191,168 @@ export function OrchestratorView({ session, raw, showRaw }: { session: AgentSess
       timer = undefined;
       const requested = ++revision;
       try {
-        const result = await window.arsenal.readConversation(session.project, session.contextId, session.id);
-        if (active && requested === revision) { setConversation(result); setError(''); }
+        const conversation = await window.arsenal.readConversation(project, contextId, id);
+        if (active && requested === revision) setResult({ key: sessionKey, conversation });
       } catch (failure) {
-        if (active && requested === revision) setError(failure instanceof Error ? failure.message : String(failure));
+        if (active && requested === revision) setResult(previous => ({ key: sessionKey,
+          conversation: previous?.key === sessionKey ? previous.conversation : undefined,
+          error: failure instanceof Error ? failure.message : String(failure) }));
       }
     }
     const unsubscribe = window.arsenal.onEvent(event => {
-      if ((event.id === session.id && ['conversation-changed', 'exit'].includes(event.type))
-        || (session.archived && event.type === 'context-changed')) {
+      if ((event.id === id && ['conversation-changed', 'exit'].includes(event.type))
+        || (archived && event.type === 'context-changed')) {
         timer ??= setTimeout(() => void refresh(), 45);
       }
     });
     void refresh();
     return () => { active = false; clearTimeout(timer); unsubscribe(); };
-  }, [session.project, session.contextId, session.id, session.archived]);
+  }, [key, session?.project, session?.contextId, session?.id, session?.archived]);
+  return result?.key === key ? result : undefined;
+}
+
+function QuestionCard({ question, respond }: { question: Question; respond(answers: string[][] | null): Promise<void> }) {
+  const groupId = useId();
+  const [selected, setSelected] = useState<string[][]>(() => question.prompts.map(() => []));
+  const [custom, setCustom] = useState<string[]>(() => question.prompts.map(() => ''));
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const answers = question.prompts.map((prompt, index) => {
+    const own = custom[index].trim();
+    if (!own) return selected[index];
+    return prompt.multiple ? [...new Set([...selected[index], own])] : [own];
+  });
+  async function send(answers: string[][] | null) {
+    setError('');
+    setSending(true);
+    try { await respond(answers); }
+    catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+      setSending(false);
+    }
+  }
+  return <form className="conversation-approval conversation-question" aria-label="Perguntas do agente"
+    onSubmit={event => { event.preventDefault(); if (!sending && answers.every(answer => answer.length)) void send(answers); }}>
+    {question.prompts.map((prompt, index) => <fieldset key={prompt.key} disabled={sending}>
+      <legend>{prompt.header && <small>{prompt.header} · </small>}{prompt.text}</legend>
+      {prompt.options.map(({ label, description }, optionIndex) => <label className="conversation-question-option" key={optionIndex}>
+        <input type={prompt.multiple ? 'checkbox' : 'radio'} name={`${groupId}-${index}`} value={label}
+          checked={selected[index].includes(label)} onChange={event => {
+            const checked = event.target.checked;
+            setSelected(previous => previous.map((choices, position) => position !== index ? choices : prompt.multiple
+              ? checked ? [...choices, label] : choices.filter(choice => choice !== label) : [label]));
+            if (!prompt.multiple) setCustom(previous => previous.map((value, position) => position === index ? '' : value));
+          }}/><span>{label}{description && <small>{description}</small>}</span>
+      </label>)}
+      {prompt.custom && <label className="conversation-question-custom">{prompt.options.length ? 'Outra resposta' : 'Resposta'}
+        <input type={prompt.secret ? 'password' : 'text'} autoComplete="off" maxLength={2000} value={custom[index]}
+          onChange={event => {
+            const value = event.target.value;
+            setCustom(previous => previous.map((text, position) => position === index ? value : text));
+            if (!prompt.multiple && value.trim()) setSelected(previous => previous.map((choices, position) => position === index ? [] : choices));
+          }}/>
+      </label>}
+    </fieldset>)}
+    <button type="submit" disabled={sending || answers.some(answer => !answer.length)}>Enviar respostas</button>
+    <button type="button" disabled={sending} onClick={() => void send(null)}>Dispensar pergunta</button>
+    {error && <p className="conversation-note error" role="alert">{error}</p>}
+  </form>;
+}
+
+function ResumePicker({ sessions, resume, close }: {
+  sessions: AgentSession[]; resume(id: string): void; close(): void;
+}) {
+  const [query, setQuery] = useState('');
+  const matches = sessions.filter(session => `${session.name} ${session.task ?? ''}`.toLowerCase().includes(query.trim().toLowerCase()));
+  return <div className="conversation-panel" aria-label="Retomar conversa" onKeyDown={event => {
+    if (event.key === 'Escape') { event.stopPropagation(); close(); }
+    if (event.key === 'Enter' && event.target instanceof HTMLInputElement && matches.length) resume(matches[0].id);
+  }}>
+    <label>Buscar conversa <input autoFocus value={query} onChange={event => setQuery(event.target.value)}/></label>
+    <button type="button" onClick={close}>Fechar</button>
+    {matches.length ? <ul>{matches.map(session => <li key={session.id}>
+      <button type="button" onClick={() => resume(session.id)}>{session.name} · {session.task || session.id.slice(0, 8)}</button>
+    </li>)}</ul> : <p>Nenhuma conversa disponível neste contexto.</p>}
+  </div>;
+}
+
+export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff }: {
+  session: AgentSession; conversation?: Conversation; error?: string; raw: boolean; showRaw(value: boolean): void;
+  panel?: ChatPanel; closePanel(): void; resumable: AgentSession[]; resume(id: string): void;
+  recover(id: string): Promise<void>; canRecover: boolean;
+  prepareHandoff(text: string): void;
+}) {
+  const [preview, setPreview] = useState<ConversationPreview>();
+  const [following, setFollowing] = useState(true);
+  const [responding, setResponding] = useState<string>();
+  const [answered, setAnswered] = useState<string>();
+  const [approvalError, setApprovalError] = useState('');
+  const [queueError, setQueueError] = useState('');
+  const scroll = useRef<HTMLDivElement>(null);
+  useEffect(() => window.arsenal.onEvent(event => {
+    if (event.id === session.id && event.type === 'conversation-preview' && event.preview) setPreview(event.preview);
+  }), [session.id]);
+  const live = preview ?? conversation?.preview;
 
   useLayoutEffect(() => {
     if (following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [conversation, following, raw]);
+  }, [conversation, live, following, raw]);
 
   const entries = conversation?.entries ?? [];
   const activity = groupActivity(entries);
   const waiting = conversation?.running;
   const queued = conversation?.queued ?? 0;
-  const approvals = conversation?.approvals ?? [];
+  const approvals = conversation?.approvals?.filter(item => item.id !== answered) ?? [];
+  const questions = conversation?.questions ?? [];
   const pendingMessages = conversation?.pendingMessages ?? [];
 
-  async function removeMessage(id: string) {
+  async function removeMessage(id: string, restore = false) {
     setQueueError('');
-    try { await window.arsenal.removeMessage(session.id, id); }
+    try {
+      if (restore) await recover(id);
+      else await window.arsenal.removeMessage(session.id, id);
+    }
     catch (failure) { setQueueError(failure instanceof Error ? failure.message : String(failure)); }
   }
-  async function decide(request: string, allowed: boolean) {
+  async function decide(request: string, allowed: boolean, remember = false) {
     setResponding(request);
     setApprovalError('');
     try {
-      await window.arsenal.decideApproval(session.project, session.contextId, session.id, request, allowed);
-      setConversation(previous => previous && { ...previous, approvals: previous.approvals?.filter(item => item.id !== request) });
+      await window.arsenal.decideApproval(session.project, session.contextId, session.id, request, allowed, remember);
+      setAnswered(request);
     } catch (failure) {
       setApprovalError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       setResponding(undefined);
     }
   }
-  return <section className={'orchestrator-pane' + (raw ? ' raw' : '')} aria-label="Orquestrador integrado">
-    <div className="conversation-toolbar">
-      <div className="conversation-views" role="group" aria-label="Visualização da sessão">
-        <button type="button" aria-pressed={!raw} onClick={() => showRaw(false)}><MessageSquare size={14}/> Conversa</button>
-        <button type="button" aria-pressed={raw} onClick={() => showRaw(true)}><TerminalSquare size={14}/> Saída do CLI</button>
-      </div>
-      <div className="conversation-status" role="status">
-        {waiting && <><LoaderCircle size={13} className="conversation-spinner"/> Em execução</>}
-        {approvals.length > 0 && <span>Aguardando permissão ({approvals.length})</span>}
-        {queued > 0 && <span>{queued} na fila</span>}
-      </div>
-    </div>
-    {!!pendingMessages.length && <details className="conversation-queue">
-      <summary>Mensagens aguardando envio ({pendingMessages.length})</summary>
-      <ul>{pendingMessages.map(({ id, message }) => <li key={id}>
-        <span>{message}</span>
-        <button type="button" onClick={() => void removeMessage(id)}>Remover da fila</button>
-      </li>)}</ul>
-    </details>}
-    {queueError && <p className="conversation-note error" role="alert">{queueError}</p>}
+  const requests = <>
     {approvals.length > 0 && <div className="conversation-approvals" aria-label="Solicitações de permissão">
       {approvals.map(request => <section className="conversation-approval" key={request.id}>
         <strong>{session.name} solicita permissão · {request.title}</strong>
         {request.cwd && <div>{request.cwd}</div>}
         {request.reason && <p>{request.reason}</p>}
-        <pre>{request.detail}</pre>
+        <pre tabIndex={request.detail.length > 280 ? 0 : undefined}>{request.detail}</pre>
         <button type="button" disabled={Boolean(responding)} onClick={() => void decide(request.id, false)}>Negar</button>
         <button type="button" disabled={Boolean(responding)} onClick={() => void decide(request.id, true)}>Permitir uma vez</button>
+        {request.canRemember && <button type="button" disabled={Boolean(responding)}
+          title="Lembrar este comando neste provedor para todos os projetos"
+          onClick={() => void decide(request.id, true, true)}>Permitir e lembrar</button>}
       </section>)}
     </div>}
     {approvalError && <p className="conversation-note error" role="alert">{approvalError}</p>}
+    {questions.map(question => <QuestionCard key={question.id} question={question}
+      respond={answers => window.arsenal.answerQuestion(session.project, session.contextId, session.id, question.id, answers)}/>)}
+  </>;
+  return <section className={'orchestrator-pane' + (raw ? ' raw' : '')} aria-label="Orquestrador integrado">
+    {raw && requests}
     {!raw && <div className="conversation-scroll" ref={scroll} onScroll={event => {
       const node = event.currentTarget;
       setFollowing(node.scrollHeight - node.scrollTop - node.clientHeight < 52);
     }}>
-      <div className="conversation-history" aria-label="Histórico da conversa">
+      <div className="conversation-history" aria-label="Histórico da conversa" onLoadCapture={event => {
+        if (event.target instanceof HTMLImageElement && following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+      }}>
         {error && <p className="conversation-note error" role="alert">{error}</p>}
         {!error && !conversation && <p className="conversation-empty" role="status">Carregando conversa…</p>}
         {conversation && !activity.length && <p className="conversation-empty">
@@ -156,37 +361,166 @@ export function OrchestratorView({ session, raw, showRaw }: { session: AgentSess
         {activity.map(group => group.tools
           ? <details className="conversation-tools" key={group.key}>
             <summary><ChevronRight size={13}/><Braces size={14}/>
-              {group.items.length === 1 ? '1 atividade do CLI' : group.items.length + ' atividades do CLI'}
+              {group.items[0].summary ?? (group.items.length === 1 ? '1 atividade do CLI' : group.items.length + ' atividades do CLI')}
+              {group.items[0].summary && group.items.length > 1 && <span>+{group.items.length - 1}</span>}
             </summary>
-            <ul>{group.items.map(entry => <li key={entry.seq}><pre>{entry.text}</pre></li>)}</ul>
+            <ul>{group.items.map(entry => <li key={entry.seq}>
+              {entry.summary && <strong>{entry.summary}</strong>}<pre>{entry.text}</pre>
+            </li>)}</ul>
           </details>
-          : <Message key={group.key} entry={group.items[0]} agent={session.name}/>)}
+          : <Message key={group.key} entry={group.items[0]} agent={session.name} prepareHandoff={prepareHandoff}/>)}
+        {live?.drafts.map(({ id, text }) => <article className="conversation-message assistant streaming" key={id}
+          aria-label="Resposta em andamento"><span className="conversation-author">{session.name}</span>
+          <p>{text}</p></article>)}
+        {requests}
       </div>
     </div>}
     {!raw && !following && <button type="button" className="conversation-latest" onClick={() => setFollowing(true)}><ArrowDown size={14}/> Ir ao fim</button>}
+    {panel === 'resume' && <ResumePicker sessions={resumable} resume={resume} close={closePanel}/>}
+    {panel === 'status' && <div className="conversation-panel" aria-label="Estado da sessão">
+      <span>{session.name} · {waiting ? 'Em execução' : 'Ocioso'} · {queued} na fila · {approvals.length} permissões · {questions.length} perguntas</span>
+      <button autoFocus type="button" onClick={closePanel}>Fechar</button>
+    </div>}
+    {!!pendingMessages.length && <details className="conversation-queue">
+      <summary>Mensagens aguardando envio ({pendingMessages.length})</summary>
+      <ul>{pendingMessages.map(({ id, message, imageCount }) => <li key={id}>
+        <span>{message}{imageCount ? ` [${imageCount} ${imageCount === 1 ? 'imagem anexada' : 'imagens anexadas'}]` : ''}</span>
+        <button type="button" onClick={() => void removeMessage(id)}>Remover da fila</button>
+        <button type="button" disabled={!canRecover} title={!canRecover ? 'Esvazie o campo de mensagem para recuperar o item' : undefined}
+          onClick={() => void removeMessage(id, true)}>Voltar ao rascunho</button>
+      </li>)}</ul>
+    </details>}
+    {queueError && <p className="conversation-note error" role="alert">{queueError}</p>}
+    <div className="conversation-toolbar">
+      <div className="conversation-views" role="group" aria-label="Visualização da sessão">
+        <button type="button" aria-pressed={!raw} onClick={() => showRaw(false)}><MessageSquare size={14}/> Conversa</button>
+        <button type="button" aria-pressed={raw} onClick={() => showRaw(true)}><TerminalSquare size={14}/> Saída do CLI</button>
+      </div>
+      <div className="conversation-status" role="status">
+        {waiting && <><LoaderCircle size={13} className="conversation-spinner"/>
+          {live?.tools.map(tool => tool.title).join(' · ') || 'Em execução'}</>}
+        {approvals.length > 0 && <span>Aguardando permissão ({approvals.length})</span>}
+        {questions.length > 0 && <span>Aguardando resposta ({questions.length})</span>}
+        {queued > 0 && <span>{queued} na fila</span>}
+      </div>
+      <ConversationModel key={session.id} session={session} conversation={conversation} openPanel={panel === 'model'} closePanel={closePanel}/>
+    </div>
   </section>;
 }
 
-export function OrchestratorComposer({ id, message, setMessage, delegate }: {
-  id: string; message: string; setMessage(value: string, expected?: string): void; delegate(task: string): void;
+function readImage(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Não foi possível ler a imagem da área de transferência.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function imageBytes(url: string) {
+  const base64Length = url.length - url.indexOf(',') - 1;
+  return base64Length * 3 / 4 - (url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0);
+}
+
+export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPanel, entries, running, recovering }: {
+  id: string; draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
+  openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean;
 }) {
+  const { message, images } = draft;
   const [sending, setSending] = useState(false);
+  const [pasting, setPasting] = useState(false);
   const [error, setError] = useState('');
+  const [menuIndex, setMenuIndex] = useState(0);
+  const [menuDismissed, setMenuDismissed] = useState(false);
+  const menuId = useId();
+  const history = useRef<{ index: number; original: string; messages: string[] }>();
+  const input = useRef<HTMLTextAreaElement>(null);
+  const mounted = useRef(false);
+  const matches = /^\/\S*$/.test(message) && !menuDismissed
+    ? commands.filter(command => command.name.startsWith(message.slice(1).toLowerCase())) : [];
+  const selection = Math.min(menuIndex, matches.length - 1);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const wasRecovering = useRef(false);
+  useEffect(() => {
+    if (wasRecovering.current && !recovering) input.current?.focus();
+    wasRecovering.current = recovering;
+  }, [recovering]);
+
+  async function paste(event: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+    if (!files.length) return;
+    if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+    if (sending || pasting || recovering) return;
+    setError('');
+    if (files.some(file => !imageLimits.types.includes(file.type))) {
+      setError('Cole imagens PNG, JPEG, WebP ou GIF.');
+      return;
+    }
+    if (images.length + files.length > imageLimits.maxCount) {
+      setError('Anexe até 4 imagens por mensagem.');
+      return;
+    }
+    if (files.some(file => file.size > imageLimits.maxBytes)) {
+      setError('Cada imagem pode ter até 4 MB.');
+      return;
+    }
+    const total = images.reduce((bytes, image) => bytes + imageBytes(image), 0) + files.reduce((bytes, file) => bytes + file.size, 0);
+    if (total > imageLimits.maxTotalBytes) {
+      setError('As imagens podem somar até 8 MB por mensagem.');
+      return;
+    }
+    setPasting(true);
+    try {
+      const additions = await Promise.all(files.map(readImage));
+      if (mounted.current) updateDraft(current => current.images === images
+        ? { ...current, images: [...images, ...additions] } : current);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setPasting(false);
+    }
+  }
 
   async function interrupt() {
     try { await window.arsenal.interrupt(id); setError(''); }
     catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
   }
 
-  async function send() {
-    if (!message.trim() || sending) return;
-    const command = message.trim().match(/^\/subagente(?:\s+([\s\S]*))?$/i);
-    if (command) { delegate(command[1]?.trim() ?? ''); setMessage(''); return; }
+  function recall(direction: number) {
+    if (!history.current && direction < 0) {
+      history.current = { index: -1, original: message,
+        messages: entries.filter(entry => entry.kind === 'user' && entry.text).map(entry => entry.text).reverse() };
+    }
+    const nav = history.current;
+    if (!nav?.messages.length) return;
+    nav.index = Math.max(-1, Math.min(nav.messages.length - 1, nav.index - direction));
+    updateDraft(current => ({ ...current, message: nav.messages[nav.index] ?? nav.original }));
+    setMenuDismissed(true);
+  }
+
+  async function send(value = message) {
+    if ((!value.trim() && !images.length) || sending || pasting || recovering) return;
+    const [, name, args] = value.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/) ?? [];
+    const command = commands.find(command => command.name === name?.toLowerCase());
+    if (command) {
+      if (images.length) { setError('Remova as imagens para usar /' + command.name + '.'); return; }
+      if (args && command.name !== 'subagente') { setError('Use /' + command.name + ' para abrir o seletor.'); return; }
+      if (command.name === 'subagente') delegate(args?.trim() ?? '');
+      else openPanel(command.name);
+      setError('');
+      history.current = undefined;
+      updateDraft(() => emptyComposerDraft);
+      return;
+    }
     setSending(true);
     setError('');
     try {
-      await window.arsenal.sendPrompt(id, message);
-      setMessage('', message);
+      await window.arsenal.sendPrompt(id, message, images);
+      history.current = undefined;
+      updateDraft(current => ({
+        message: current.message === message ? '' : current.message,
+        images: current.images === images ? [] : current.images,
+      }));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -195,23 +529,73 @@ export function OrchestratorComposer({ id, message, setMessage, delegate }: {
   }
 
   return <form className="orchestrator-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
+    {!!matches.length && <ul className="orchestrator-commands" id={menuId} role="listbox" aria-label="Comandos do chat">
+      {matches.map(({ name, label }, index) => <li key={name} role="option" id={`${menuId}-${index}`} aria-selected={index === selection}
+        onMouseDown={event => event.preventDefault()} onClick={() => void send('/' + name)}>
+        <strong>/{name}</strong><span>{label}</span>
+      </li>)}
+    </ul>}
+    {!!images.length && <div className="orchestrator-images" aria-label="Imagens para enviar">
+      {images.map((url, index) => <div className="orchestrator-image" key={index}>
+        <img src={url} alt={`Prévia da imagem ${index + 1}`}/>
+        <button type="button" title="Remover imagem" aria-label={`Remover imagem ${index + 1}`} disabled={sending}
+          onClick={() => {
+            updateDraft(current => ({ ...current, images: current.images.filter((_, position) => position !== index) }));
+            setError('');
+            input.current?.focus();
+          }}><X size={13}/></button>
+      </div>)}
+    </div>}
     <div className="orchestrator-input">
       <ChevronRight size={17} aria-hidden="true"/>
-      <TextareaAutosize aria-label="Mensagem ao orquestrador" placeholder="Mensagem ao orquestrador…" minRows={1} maxRows={4} value={message}
-      maxLength={10000} readOnly={sending} onChange={event => setMessage(event.target.value)}
+      <TextareaAutosize ref={input} aria-label="Mensagem ao orquestrador" placeholder="Mensagem ao orquestrador…" minRows={1} maxRows={4} value={message}
+      aria-controls={matches.length ? menuId : undefined} aria-activedescendant={selection >= 0 ? `${menuId}-${selection}` : undefined}
+      maxLength={10000} readOnly={sending || recovering} onChange={event => {
+        const value = event.target.value;
+        history.current = undefined;
+        setMenuIndex(0);
+        setMenuDismissed(false);
+        updateDraft(current => ({ ...current, message: value }));
+      }} onPaste={event => void paste(event)}
       onKeyDown={event => {
-        if (event.key.toLowerCase() === 'c' && event.ctrlKey && !event.metaKey && event.currentTarget.selectionStart === event.currentTarget.selectionEnd) {
+        if (event.nativeEvent.isComposing) return;
+        const { selectionStart, selectionEnd } = event.currentTarget;
+        if (event.key === 'Escape' && matches.length) {
+          event.preventDefault(); setMenuDismissed(true); return;
+        }
+        if (running && (event.key === 'Escape' || (event.key.toLowerCase() === 'c' && event.ctrlKey && !event.metaKey
+          && selectionStart === selectionEnd))) {
           event.preventDefault();
           void interrupt();
           return;
         }
-        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+        if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || sending || recovering) return;
+        if (matches.length && ['ArrowUp', 'ArrowDown', 'Tab', 'Enter'].includes(event.key)) {
+          event.preventDefault();
+          const name = '/' + matches[selection].name;
+          if (event.key === 'Enter') void send(name);
+          else if (event.key === 'Tab') {
+            updateDraft(current => ({ ...current, message: name + ' ' }));
+            setMenuDismissed(true);
+          } else setMenuIndex((selection + (event.key === 'ArrowUp' ? -1 : 1) + matches.length) % matches.length);
+          return;
+        }
+        if (selectionStart === selectionEnd && ((event.key === 'ArrowUp' && !message.slice(0, selectionStart).includes('\n'))
+          || (event.key === 'ArrowDown' && history.current && !message.slice(selectionEnd).includes('\n')))) {
+          if (history.current?.messages.length || entries.some(entry => entry.kind === 'user' && entry.text)) {
+            event.preventDefault();
+            recall(event.key === 'ArrowUp' ? -1 : 1);
+          }
+          return;
+        }
+        if (event.key === 'Enter') {
           event.preventDefault();
           void send();
         }
       }}/>
-      <button type="button" className="orchestrator-stop" title="Interromper execução (Ctrl+C)" onClick={() => void interrupt()}>Parar</button>
-      <button type="submit" className="orchestrator-send" title="Enviar mensagem" disabled={sending || !message.trim()}>
+      {running && <button type="button" className="orchestrator-stop" title="Interromper execução (Esc ou Ctrl+C)" onClick={() => void interrupt()}>Parar</button>}
+      <button type="submit" className="orchestrator-send" title={running ? 'Enviar para a fila' : 'Enviar mensagem'}
+        disabled={sending || pasting || recovering || (!message.trim() && !images.length)}>
         <ArrowUp size={16}/> <span>Enviar</span>
       </button>
     </div>

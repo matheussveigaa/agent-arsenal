@@ -1,0 +1,30 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.join(__dirname, '..');
+const config = require('../package.json').build;
+const png = fs.readFileSync(path.join(root, config.linux.icon));
+const ico = fs.readFileSync(path.join(root, config.win.icon));
+assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+assert.equal(png.readUInt32BE(16), 512);
+assert.equal(png.readUInt32BE(20), 512);
+assert.equal(ico.readUInt16LE(2), 1);
+const count = ico.readUInt16LE(4);
+const sizes = [];
+for (let i = 0; i < count; i++) {
+  const entry = 6 + i * 16;
+  const size = ico[entry] || 256;
+  assert.equal(ico[entry + 1] || 256, size);
+  const offset = ico.readUInt32LE(entry + 12);
+  assert.equal(ico.subarray(offset, offset + 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(ico.readUInt32BE(offset + 16), size);
+  assert.equal(ico.readUInt32BE(offset + 20), size);
+  sizes.push(size);
+}
+assert.deepEqual(sizes, [16, 24, 32, 48, 64, 128, 256]);
+assert.ok(config.files.includes('resources/**/*'));
+const main = fs.readFileSync(path.join(root, 'electron/main.cjs'), 'utf8');
+assert.match(main, /setAppUserModelId\('dev\.agentarsenal\.desktop'\)/);
+assert.match(main, /process\.platform === 'win32' \? '\.\.\/resources\/icon\.ico' : '\.\.\/resources\/icon-512\.png'/);
+assert.equal((main.match(/icon: windowIcon/g) || []).length, 2);
+console.log('App icon configuration verified');

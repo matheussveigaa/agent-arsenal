@@ -62,6 +62,7 @@
       "**/node-pty/**/*"
     ],
     "win": {
+      "icon": "resources/icon.ico",
       "target": [
         "nsis"
       ]
@@ -72,6 +73,7 @@
       ]
     },
     "linux": {
+      "icon": "resources/icon-512.png",
       "target": [
         "AppImage",
         "deb"

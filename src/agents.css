@@ -6,6 +6,18 @@
 .agent-branch { border: 1px solid #38443c; border-radius: 8px; padding: 10px; margin-top: 9px; background: #1c2420; }
 .agent-root-label { display: flex; align-items: center; justify-content: space-between; gap: 9px; margin-bottom: 6px; }
 .agent-root-label > span, .agent-role { color: #bbceaa; font-size: 10px; font-weight: 650; }
+.agent-session-row, .terminal-hidden li { display: flex; align-items: center; gap: 6px; }
+.agent-session-row .agent-open { flex: 1; min-width: 0; }
+.session-delete, .terminal-hidden .session-delete {
+  flex: none; display: grid; place-items: center; width: 32px; min-height: 32px;
+  padding: 0; border: 1px solid #684943; border-radius: 6px; color: #ffb8ae; background: #302522;
+}
+.session-delete:not(:disabled):hover, .terminal-hidden .session-delete:not(:disabled):hover { background: #49302b; }
+.session-delete:disabled { opacity: .45; }
+.session-delete-dialog { display: grid; gap: 14px; padding: 20px; }
+.session-delete-dialog h2 { margin: 0; }
+.session-delete-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.session-delete-actions .session-delete-confirm { color: #ffd5ce; border-color: #885951; background: #49302b; }
 .agent-open {
   display: flex; width: 100%; align-items: center; gap: 10px; text-align: left; border: 1px solid #354039;
   color: #dfebde; background: #222c25; padding: 8px 10px; border-radius: 6px; font-size: 12px;

@@ -1,4 +1,4 @@
-import { GitBranch, Network, Plus, TerminalSquare } from 'lucide-react';
+import { GitBranch, Network, Plus, TerminalSquare, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { TerminalSearch, textMatches } from './terminal-search';
 import type { Delivery } from './orchestrator';
@@ -52,21 +52,35 @@ export function groupSessions(sessions: AgentSession[]) {
 
 export type SessionGroup = ReturnType<typeof groupSessions>[number];
 
-export function AgentTree({ groups, currentId, select, delegate }: {
+export function DeleteSessionButton({ session, disabled, onDelete }: {
+  session: AgentSession;
+  disabled: boolean;
+  onDelete(session: AgentSession, host: Document): void;
+}) {
+  const label = 'Excluir permanentemente';
+  return <button type="button" className="session-delete" disabled={disabled}
+    title={label} aria-label={`${label} · ${session.name} · ${session.task || session.id.slice(0, 8)}`}
+    onClick={event => onDelete(session, event.currentTarget.ownerDocument)}><Trash2 size={15} aria-hidden="true"/></button>;
+}
+
+export function AgentTree({ groups, currentId, select, delegate, onDelete, closing }: {
   groups: SessionGroup[];
   currentId?: string;
   select(id: string): void;
   delegate(id: string): void;
+  onDelete(session: AgentSession, host: Document): void;
+  closing: string[];
 }) {
   const running = (session: AgentSession) => !session.archived && session.exitCode === undefined;
 
   function openSession(session: AgentSession) {
-    return <button className="agent-open" type="button" aria-pressed={currentId === session.id} onClick={() => select(session.id)}>
+    return <div className="agent-session-row"><button className="agent-open" type="button" aria-pressed={currentId === session.id}
+      disabled={closing.includes(session.id)} onClick={() => select(session.id)}>
       <TerminalSquare size={15} aria-hidden="true"/>
       <span><strong>{session.name}</strong><small>{session.task || 'Terminal interativo'}</small>
         {(session.model || session.effort) && <small>{[session.model ?? 'Modelo padrão', session.effort].filter(Boolean).join(' · ')}</small>}</span>
       <span className={!session.archived && session.exitCode === undefined ? 'agent-status running' : 'agent-status'}>{status(session)}</span>
-    </button>;
+    </button><DeleteSessionButton session={session} disabled={closing.includes(session.id)} onDelete={onDelete}/></div>;
   }
 
   return <section className="panel agent-tree" aria-label="Orquestração do contexto">
@@ -80,7 +94,7 @@ export function AgentTree({ groups, currentId, select, delegate }: {
         <div className="agent-root-label">
           <span>{group.id ? 'Orquestrador' : 'Sessões anteriores'}</span>
           {group.root && !group.root.archived && group.root.exitCode === undefined &&
-            <button type="button" className="context-action" onClick={() => delegate(group.root!.id)}><Plus size={15}/> Novo subagente</button>}
+            <button type="button" className="context-action" disabled={closing.includes(group.root.id)} onClick={() => delegate(group.root!.id)}><Plus size={15}/> Novo subagente</button>}
         </div>
         {group.root ? openSession(group.root) : <p>{group.id ? group.name + ' · terminal fechado' : group.name}</p>}
       </div>

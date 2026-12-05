@@ -4,8 +4,8 @@ import './contexts.css';
 import type { Delivery } from './orchestrator';
 
 export type ContextSummary = { id: string; name: string };
-type Run = { id: string; agent: string; mode: string; parentId?: string; task: string; exitCode?: number; live: boolean; interrupted: boolean; handoff: string; result: string };
-export type SavedAgent = Omit<Run, 'handoff' | 'result'> & { driver: string | null; skillName?: string; model?: string; effort?: string; parentName?: string; nativeResume: boolean; integrated?: boolean; delivery?: Delivery };
+type Run = { id: string; agent: string; mode: string; parentId?: string; task: string; exitCode?: number; live: boolean; interrupted: boolean; handoff: string; result: string; integrated?: boolean };
+export type SavedAgent = Omit<Run, 'handoff' | 'result'> & { driver: string | null; skillName?: string; model?: string; effort?: string; parentName?: string; nativeResume: boolean; delivery?: Delivery };
 export type ContextMemory = ContextSummary & { location: string; notes: string; projectNotes: string; runs: Run[]; agents: SavedAgent[] };
 export type AgentArchive = { output: string; result: string; handoff: string; record: string };
 export type MemoryAction = 'reset-context' | 'delete-context' | 'clear-project';
@@ -155,7 +155,7 @@ export function MemoryLibrary({ project, groups, selected, select, memory }: {
       {!visible.length && <p>{filter ? 'Nenhum contexto encontrado.' : 'Carregando contextos…'}</p>}
     </aside>
     {memory
-      ? <MemoryPanel key={memory.id} project={project} memory={memory} detailed/>
+      ? <MemoryPanel key={project + ':' + memory.id} project={project} memory={memory} detailed/>
       : <div className="panel memory-loading" role="status">Carregando memória do contexto…</div>}
   </div>;
 }
@@ -167,10 +167,57 @@ const archiveViews = {
   output: { title: 'Saída do terminal', filename: 'sessions/{id}.log', empty: 'Esta sessão não tem saída de terminal arquivada.' },
 } as const;
 
+export function HandoffEditor({ project, contextId, id, initialText, close }: {
+  project: string; contextId: string; id: string; initialText?: string; close(saved?: boolean): void;
+}) {
+  const editorId = useId();
+  const [text, setText] = useState(initialText);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (initialText !== undefined) return;
+    let active = true;
+    void window.arsenal.readAgentArchive(project, contextId, id).then(
+      archive => { if (active) setText(archive.handoff || archive.result); },
+      failure => { if (active) setError(failure instanceof Error ? failure.message : String(failure)); },
+    );
+    return () => { active = false; };
+  }, [project, contextId, id, initialText]);
+
+  async function save() {
+    if (text === undefined || text.length > 1500 || saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      await window.arsenal.saveHandoff(project, contextId, id, text);
+      close(true);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <form className="memory-editor session-handoff-editor" onSubmit={event => { event.preventDefault(); void save(); }}
+    onKeyDown={event => { if (event.key === 'Escape' && !saving) close(); }}>
+    {text !== undefined ? <>
+      <label htmlFor={editorId}>Repasse da sessão</label>
+      <textarea id={editorId} autoFocus value={text} disabled={saving} onChange={event => setText(event.target.value)}/>
+      <p>{text.length} / 1.500 caracteres</p>
+    </> : !error && <p role="status">Carregando repasse…</p>}
+    <button className="context-action" disabled={saving || text === undefined || text.length > 1500}>
+      {saving ? 'Salvando…' : 'Salvar repasse'}
+    </button>
+    <button className="context-action" type="button" disabled={saving} onClick={() => close()}>Cancelar</button>
+    {error && <p role="alert">{error}</p>}
+  </form>;
+}
+
 function AgentMemoryContent({ project, contextId, id }: { project: string; contextId: string; id: string }) {
   const [selection, setSelection] = useState<keyof AgentArchive>();
   const [archive, setArchive] = useState<AgentArchive>();
   const [error, setError] = useState('');
+  const [editing, setEditing] = useState(false);
   useEffect(() => {
     let active = true;
     let revision = 0;
@@ -202,6 +249,9 @@ function AgentMemoryContent({ project, contextId, id }: { project: string; conte
     </div>
     {error ? <p role="alert">{error}</p> : !archive ? <p role="status">Carregando sessão…</p> :
       <MemoryDocument filename={view.filename.replace('{id}', id)} text={archive[tab]} empty={view.empty}/>}
+    {archive && (editing
+      ? <HandoffEditor project={project} contextId={contextId} id={id} close={saved => { setEditing(false); if (saved) setSelection('handoff'); }}/>
+      : <button className="context-action" type="button" onClick={() => setEditing(true)}>Editar repasse</button>)}
   </>;
 }
 
@@ -242,14 +292,40 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
   const [editor, setEditor] = useState<Editor | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [preparing, setPreparing] = useState<string>();
+  const [summaryMessage, setSummaryMessage] = useState<{ id: string; text: string }>();
+  const busy = saving || Boolean(preparing);
   const editorId = useId();
+
+  async function prepareProjectSummary(run: Run) {
+    setSummaryMessage(undefined);
+    let source = run.handoff.trim() || run.result.trim();
+    try {
+      if (!source && run.integrated) {
+        setPreparing(run.id);
+        const { entries } = await window.arsenal.readConversation(project, memory.id, run.id);
+        source = entries.reverse().find(entry => entry.kind === 'assistant' && entry.text.trim())?.text.trim() ?? '';
+      }
+      source ||= run.task.trim();
+      if (!source) {
+        setSummaryMessage({ id: run.id, text: 'Esta sessão ainda não tem conteúdo para o resumo. Registre um repasse para continuar.' });
+        return;
+      }
+      setError('');
+      setEditor({ kind: 'project', text: [memory.projectNotes.trim(), source].filter(Boolean).join('\n\n') });
+    } catch (failure) {
+      setSummaryMessage({ id: run.id, text: failure instanceof Error ? failure.message : String(failure) });
+    } finally {
+      setPreparing(undefined);
+    }
+  }
+
   async function save() {
-    if (!editor) return;
+    if (!editor || editor.kind === 'handoff' || busy) return;
     setSaving(true);
     setError('');
     try {
-      if (editor.kind === 'handoff') await window.arsenal.saveHandoff(project, memory.id, editor.sessionId, editor.text);
-      else await window.arsenal.saveMemory(project, memory.id, editor.kind, editor.text);
+      await window.arsenal.saveMemory(project, memory.id, editor.kind, editor.text);
       setEditor(null);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
@@ -266,25 +342,27 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
     </details>}
     {detailed && <MemoryContent project={project} memory={memory}/>}
     {detailed ? <div className="memory-content-tabs">
-      <button className="context-action" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={saving}>Editar contexto</button>
-      <button className="context-action" onClick={() => setEditor({ kind: 'project', text: memory.projectNotes })} disabled={saving}>Editar projeto</button>
+      <button className="context-action" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={busy}>Editar contexto</button>
+      <button className="context-action" onClick={() => setEditor({ kind: 'project', text: memory.projectNotes })} disabled={busy}>Editar projeto</button>
     </div> : <div className="memory-notes">
       <div>
         <h3>Este contexto</h3>
         <p>{memory.notes || 'Registre o objetivo, decisões e próximos passos.'}</p>
-        <button className="context-action" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={saving}>Editar contexto</button>
+        <button className="context-action" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={busy}>Editar contexto</button>
       </div>
       <div>
         <h3>Sobre o projeto</h3>
         <p>{memory.projectNotes || 'Registre informações úteis para todos os contextos.'}</p>
-        <button className="context-action" onClick={() => setEditor({ kind: 'project', text: memory.projectNotes })} disabled={saving}>Editar projeto</button>
+        <button className="context-action" onClick={() => setEditor({ kind: 'project', text: memory.projectNotes })} disabled={busy}>Editar projeto</button>
       </div>
     </div>}
-    {editor && <form className="memory-editor" onSubmit={event => { event.preventDefault(); void save(); }}>
-      <label htmlFor={editorId}>{editor.kind === 'handoff' ? 'Repasse da sessão' : editor.kind === 'context' ? 'Memória do contexto' : 'Memória geral do projeto — revise e resuma antes de salvar'}</label>
-      <textarea id={editorId} autoFocus maxLength={editor.kind === 'handoff' ? 1500 : 8000} value={editor.text} disabled={saving} onChange={event => setEditor({ ...editor, text: event.target.value })}/>
-      <button className="context-action" disabled={saving}>{saving ? 'Salvando…' : editor.kind === 'handoff' ? 'Salvar repasse' : 'Salvar memória'}</button>
-      <button type="button" className="context-action" disabled={saving} onClick={() => { setEditor(null); setError(''); }}>Cancelar</button>
+    {editor?.kind === 'handoff' && <HandoffEditor key={editor.sessionId} project={project} contextId={memory.id} id={editor.sessionId}
+      initialText={editor.text} close={() => setEditor(null)}/>}
+    {editor && editor.kind !== 'handoff' && <form className="memory-editor" onSubmit={event => { event.preventDefault(); void save(); }}>
+      <label htmlFor={editorId}>{editor.kind === 'context' ? 'Memória do contexto' : 'Memória geral do projeto — revise e resuma antes de salvar'}</label>
+      <textarea id={editorId} autoFocus maxLength={8000} value={editor.text} disabled={busy} onChange={event => setEditor({ ...editor, text: event.target.value })}/>
+      <button className="context-action" disabled={busy}>{saving ? 'Salvando…' : 'Salvar memória'}</button>
+      <button type="button" className="context-action" disabled={busy} onClick={() => { setEditor(null); setError(''); }}>Cancelar</button>
       {error && <p role="alert">{error}</p>}
     </form>}
     <div className="context-runs">
@@ -298,8 +376,14 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
         {run.task && <p>{run.task}</p>}
         {run.parentId && <p>Orquestrador: {memory.agents.find(item => item.id === run.parentId)?.agent ?? run.parentId}</p>}
         <p className="run-handoff">{run.handoff || run.result || 'Nenhum repasse registrado por este agente.'}</p>
-        <button className="context-action" disabled={saving} onClick={() => setEditor({ kind: 'handoff', sessionId: run.id, text: (run.handoff || run.result).slice(0, 1500) })}>Editar repasse</button>
-        <button className="context-action" disabled={saving} onClick={() => setEditor({ kind: 'project', text: [memory.projectNotes, run.handoff || run.result || run.task].filter(Boolean).join('\n\n') })}>Preparar resumo para o projeto</button>
+        <button className="context-action" disabled={busy} onClick={() => {
+          setSummaryMessage(undefined);
+          setEditor({ kind: 'handoff', sessionId: run.id, text: run.handoff || run.result });
+        }}>Editar repasse</button>
+        <button className="context-action" disabled={busy} onClick={() => void prepareProjectSummary(run)}>
+          {preparing === run.id ? 'Preparando resumo…' : 'Preparar resumo para o projeto'}
+        </button>
+        {summaryMessage?.id === run.id && <p role="status">{summaryMessage.text}</p>}
       </details>)}
     </div>
     <MemoryManager project={project} memory={memory}/>

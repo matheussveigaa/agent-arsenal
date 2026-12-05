@@ -79,7 +79,7 @@ class ClaudeCodeDriver extends CLIDriver {
   }
   reportOnlyArgs(args) { return ['--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...args]; }
   workerEvent(event) {
-    if (event?.type === 'system' && event.subtype === 'init') return { nativeId: event.session_id };
+    if (event?.type === 'system' && event.subtype === 'init') return { nativeId: event.session_id, model: event.model };
     if (event?.type === 'result' && typeof event.result === 'string') {
       const result = { output: event.result, kind: event.is_error ? 'error' : 'assistant', final: true };
       const denied = Array.isArray(event.permission_denials) ? event.permission_denials : [];
@@ -122,7 +122,7 @@ class CodexDriver extends CLIDriver {
     return ['--disable', 'shell_tool', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', ...args];
   }
   workerEvent(event) {
-    if (event?.type === 'thread.started') return { nativeId: event.thread_id };
+    if (event?.type === 'thread.started') return { nativeId: event.thread_id, model: event.model, effort: event.effort };
     if (event?.type === 'item.completed') {
       if (event.item?.type === 'agent_message') return { kind: 'assistant', output: event.item.text, report: event.item.text };
       if (event.item?.type === 'command_execution') {

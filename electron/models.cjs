@@ -1,6 +1,10 @@
 const { spawn } = require('node:child_process');
 const { version } = require('../package.json');
 
+function codexInitializeRequest() {
+  return { id: 1, method: 'initialize', params: { clientInfo: { name: 'agent_arsenal', version } } };
+}
+
 const efforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const modelId = /^[\w][\w./:@+\[\]-]{0,159}$/;
 
@@ -103,9 +107,16 @@ async function modelCatalog(driver, binary, cwd) {
       }
     });
     send(codex
-      ? { id: 1, method: 'initialize', params: { clientInfo: { name: 'agent_arsenal', version } } }
+      ? codexInitializeRequest()
       : { type: 'control_request', request_id: 'models', request: { subtype: 'initialize', hooks: {} } });
   });
 }
 
-module.exports = { launchOptions, configuredArgs, modelCatalog };
+function reportedModel(model, effort) {
+  return {
+    model: typeof model === 'string' && modelId.test(model) ? model : undefined,
+    effort: efforts.has(effort) ? effort : undefined,
+  };
+}
+
+module.exports = { launchOptions, configuredArgs, modelCatalog, codexInitializeRequest, reportedModel };

@@ -30,7 +30,7 @@ async function rolloutId(file, directory, marker, heading) {
           : record?.type === 'response_item' && payload?.type === 'message' && payload.role === 'user' && Array.isArray(payload.content)
             ? payload.content.filter(item => item?.type === 'input_text').map(item => item.text).join('') : '';
         if (typeof text === 'string' && text.startsWith(heading)
-          && text.slice(heading.length).trimStart().startsWith('Papel: orquestrador.')
+          && /(?:^|\n\n)Papel: orquestrador\./.test(text.slice(heading.length).trimStart())
           && text.replaceAll('\\', '/').includes(marker)) return id;
       }
     }
