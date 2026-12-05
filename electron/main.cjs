@@ -6,6 +6,8 @@ const pty = require('node-pty');
 const chokidar = require('chokidar');
 const { ClaudeCodeDriver, CodexDriver } = require('./drivers.cjs');
 const { SkillRegistry, getWorkspaceSpecs } = require('./registry.cjs');
+const { importGithubSkills } = require('./github-skills.cjs');
+const { resolveSkills, buildSkillRequest } = require('./session-skills.cjs');
 const { findOpenSpec, initializeOpenSpec } = require('./openspec.cjs');
 const memory = require('./contexts.cjs');
 const { startWorker } = require('./worker-transport.cjs');
@@ -13,6 +15,7 @@ const { createProjectStore } = require('./projects.cjs');
 const { modelCatalog, launchOptions, configuredArgs } = require('./models.cjs');
 const { startOrchestrator } = require('./orchestrator-transport.cjs');
 const { findCodexConversation } = require('./codex-history.cjs');
+const { readProjectInstructions } = require('./project-instructions.cjs');
 
 let window; let project = null; let projectMemory = null; const sessions = new Map();
 let projects;
@@ -21,7 +24,7 @@ let quitReady = false;
 const projectStore = () => projects ??= createProjectStore(app.getPath('userData'));
 const drivers = { claude: new ClaudeCodeDriver(), codex: new CodexDriver() };
 const emit = event => { if (window && !window.isDestroyed()) window.webContents.send('arsenal:event', event); };
-const registry = new SkillRegistry(() => emit({ type: 'workspace-changed' }));
+const registry = new SkillRegistry(() => emit({ type: 'workspace-changed' }), path.join(app.getPath('userData'), 'github-skills'));
 const contextChanged = () => emit({ type: 'context-changed' });
 let contextWatcher;
 const activeMemoryRuns = new Map();
@@ -39,7 +42,7 @@ function watchContexts(directory) {
   void contextWatcher?.close();
   contextWatcher = chokidar.watch(directory, { ignoreInitial: true, followSymlinks: false });
   contextWatcher.on('all', (_, file) => {
-    if (!file.endsWith('.tmp') && !file.endsWith('.log')) contextChanged();
+    if (!file.endsWith('.tmp') && !file.endsWith('.log') && !file.endsWith('.chat.json')) contextChanged();
   }).on('error', error => console.warn('Context watcher:', error.message));
 }
 
@@ -69,6 +72,25 @@ function handoffPrompt({ task, result, agent }) {
     + JSON.stringify({ tarefa: task, subagente: agent, resultado: memory.archiveOutput(result) });
 }
 
+function conversationLog(previous = []) {
+  const entries = previous.filter(item => Number.isSafeInteger(item?.seq) && typeof item.kind === 'string' && typeof item.text === 'string')
+    .map(item => ({ entry: item, bytes: Buffer.byteLength(JSON.stringify(item)) + 1 }));
+  let bytes = entries.reduce((total, item) => total + item.bytes, 2);
+  let seq = entries.at(-1)?.entry.seq ?? 0;
+  return {
+    add({ kind, text, source }) {
+      if (typeof text !== 'string' || !text.trim()) return;
+      const entry = { seq: ++seq, kind, text: text.length > 12000 ? text.slice(0, 12000) + '\n…' : text, source };
+      const size = Buffer.byteLength(JSON.stringify(entry)) + 1;
+      entries.push({ entry, bytes: size });
+      bytes += size;
+      while (bytes >= memory.CONVERSATION_LIMIT || entries.length > 320) bytes -= entries.shift().bytes;
+    },
+    entries: () => entries.map(item => item.entry),
+    revision: () => seq,
+  };
+}
+
 function queueHandoffs(id, session) {
   return withMemory(session.contextStorage, async () => {
     if (sessions.get(id) !== session || session.exited || session.stopping || shuttingDown) return;
@@ -82,6 +104,8 @@ function queueHandoffs(id, session) {
       const accepted = session.pty.push({
         handoff: true,
         label: '[Repasse do subagente · ' + report.agent + ']',
+        message: report.task || 'Tarefa delegada concluída.',
+        source: report.agent,
         prompt: handoffPrompt(report),
         start: () => save('sending'),
         finish: async state => {
@@ -120,7 +144,7 @@ async function snapshot() {
   const selected = project;
   const harnesses = await Promise.all(Object.values(drivers).map(async d => ({ id: d.id, name: d.displayName, path: await d.detectBinaryPath() })));
   const openspecPath = await findOpenSpec(selected);
-  const skills = (await registry.load(selected)).map(({ instructions, ...skill }) => ({
+  const skills = (await registry.load(selected)).map(({ instructions, skillDirectory, ...skill }) => ({
     ...skill, usable: Boolean(instructions),
   }));
   const saved = await projectStore().load();
@@ -233,6 +257,11 @@ ipcMain.handle('project:remove', async (_, expected) => {
   return snapshot();
 });
 ipcMain.handle('workspace:snapshot', snapshot);
+ipcMain.handle('skills:import-github', async (_, repository) => {
+  const result = await importGithubSkills(repository, registry.githubRoot);
+  emit({ type: 'workspace-changed' });
+  return { ...result, snapshot: await snapshot() };
+});
 ipcMain.handle('openspec:workspace', async (_, expected) => {
   if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
   return getWorkspaceSpecs(expected, await findOpenSpec(expected));
@@ -279,6 +308,14 @@ ipcMain.handle('context:purge', async (_, expected, trashId) => {
 ipcMain.handle('agent:archive', async (_, expected, contextId, agentId) => {
   const { output, handoff, ...record } = await memory.readAgent(selectedMemory(expected), contextId, agentId);
   return { output: memory.archiveOutput(output), result: typeof record.result === 'string' ? record.result : '', handoff, record: JSON.stringify(record, null, 2) };
+});
+ipcMain.handle('agent:conversation', async (_, expected, contextId, id) => {
+  const storage = selectedMemory(expected);
+  const session = sessions.get(id);
+  if (session?.conversation && session.contextStorage === storage && session.contextId === contextId) {
+    return { entries: session.conversation.entries(), ...session.pty.state() };
+  }
+  return { entries: await memory.readConversation(storage, contextId, id), running: false, queued: 0 };
 });
 ipcMain.handle('agent:resume', async (_, options) => {
   const directory = project;
@@ -336,9 +373,37 @@ ipcMain.handle('session:prompt', async (_, id, text) => {
   if (typeof text !== 'string' || !text.trim() || text.length > 10000 || text.includes('\0')) throw new Error('Informe uma mensagem com até 10.000 caracteres.');
   const context = await memory.getContext(session.contextStorage, session.contextId);
   if (sessions.get(id) !== session || session.stopping || session.exited) throw new Error('O orquestrador integrado foi encerrado.');
-  const prompt = memory.buildContextPrompt(context, id, text.trim());
-  if (!session.pty.push({ prompt, label: '[Você] ' + memory.archiveOutput(text.trim()).replace(/\n/g, '\r\n') })) {
+  const instructions = await readProjectInstructions(session.directory);
+  let prompt = memory.buildContextPrompt(context, id, text.trim(), { instructions });
+  if (prompt.length > 16000) prompt = memory.buildContextPrompt(context, id, text.trim(), { instructions, includeSummary: false });
+  if (prompt.length > 16000 || prompt.includes('\0')) throw new Error('Reduza o tamanho da mensagem ou do AGENTS.md para continuar.');
+  if (sessions.get(id) !== session || session.stopping || session.exited) throw new Error('O orquestrador integrado foi encerrado.');
+  const message = memory.archiveOutput(text.trim());
+  if (!session.pty.push({ prompt, message, label: '[Você] ' + message.replace(/\n/g, '\r\n') })) {
     throw new Error('A fila de mensagens do orquestrador está cheia.');
+  }
+});
+ipcMain.handle('session:interrupt', (_, id) => {
+  const session = sessions.get(id);
+  if (!session?.handoffQueue || session.exited || session.stopping) throw new Error('O orquestrador integrado foi encerrado.');
+  session.pty.interrupt();
+});
+ipcMain.handle('session:remove-message', (_, id, messageId) => {
+  const session = sessions.get(id);
+  if (!session?.conversation || session.stopping || session.exited || !session.pty.removeMessage(messageId)) {
+    throw new Error('A mensagem já saiu da fila.');
+  }
+});
+ipcMain.handle('terminal:copy', (_, text) => {
+  if (typeof text === 'string') clipboard.writeText(text);
+});
+ipcMain.handle('terminal:paste', () => clipboard.readText());
+ipcMain.handle('session:approval', (_, expected, contextId, id, requestId, allowed) => {
+  const storage = selectedMemory(expected);
+  const session = sessions.get(id);
+  if (!session?.conversation || session.contextStorage !== storage || session.contextId !== contextId
+    || session.exited || session.stopping || !session.pty.decide(requestId, allowed)) {
+    throw new Error('Esta solicitação de permissão já não está disponível.');
   }
 });
 ipcMain.handle('openspec:initialize', async (_, expectedProject) => {
@@ -352,6 +417,10 @@ ipcMain.handle('session:launch', async (_, options) => {
   if (!directory || options?.project !== directory || !fs.existsSync(directory)) throw new Error('Selecione um projeto válido.');
   const contextStorage = selectedMemory(directory);
   return withMemory(contextStorage, () => launchSession(options, directory, contextStorage));
+});
+ipcMain.handle('harness:diagnostic', (_, id) => {
+  if (!Object.hasOwn(drivers, id)) throw new Error('Provedor não reconhecido.');
+  return drivers[id].diagnostic();
 });
 ipcMain.handle('harness:models', async (_, expected, id) => {
   selectedMemory(expected);
@@ -375,23 +444,21 @@ async function launchSession(options, directory, contextStorage, restore) {
   if (background && !parentAvailable()) throw new Error('Selecione um orquestrador ativo neste contexto para lançar o subagente.');
   const parentRecord = parent ? { id: options.parentId, name: parent.name, task: parent.task } : undefined;
   const task = typeof options.prompt === 'string' ? options.prompt.trim() : '';
-  let skill = null;
-  if (options.skillId) {
-    skill = (await registry.load(directory)).find(item => item.id === options.skillId && item.scope === options.skillScope);
-    if (!skill?.instructions) throw new Error('A skill selecionada foi alterada ou está sem instruções. Selecione-a novamente na biblioteca.');
-  }
-  if ((background || skill) && !task) throw new Error('Informe uma tarefa para a sessão.');
+  const selections = options.skills ?? (options.skillId ? [{ id: options.skillId, scope: options.skillScope }] : background && restore ? restore.previous.skills ?? [] : []);
+  const skills = resolveSkills(selections.length ? await registry.load(directory) : [], selections);
+  if ((background || skills.length) && !task) throw new Error('Informe uma tarefa para a sessão.');
   const id = restore && !background ? restore.previous.id : crypto.randomUUID();
   const mode = background ? 'background-subagent' : 'interactive';
   const context = await memory.getContext(contextStorage, contextId);
   const previousTask = restore?.previous.task;
   const request = restore?.fresh && previousTask && !background
     ? 'Esta sessão reabre a memória da tarefa anterior: ' + previousTask + '. Aguarde a próxima instrução.'
-    : restore && background ? 'Retome a tarefa a seguir. Confira o trabalho já registrado e o estado atual dos arquivos antes de repetir ações.\n' + task
-    : skill ? `Tarefa do usuário:\n${task}\n\nSkill selecionada: ${skill.name}\n\n${skill.instructions}` : task;
-  let prompt = memory.buildContextPrompt(context, id, request, { parent: parentRecord });
-  if (prompt.length > 16000) prompt = memory.buildContextPrompt(context, id, request, { parent: parentRecord, includeSummary: false });
-  if (prompt.length > 16000 || prompt.includes('\0')) throw new Error('Reduza o tamanho da tarefa ou da skill para iniciar a sessão.');
+    : restore && background ? 'Retome a tarefa a seguir. Confira o trabalho já registrado e o estado atual dos arquivos antes de repetir ações.\n' + buildSkillRequest(task, skills)
+    : buildSkillRequest(task, skills);
+  const instructions = await readProjectInstructions(directory);
+  let prompt = memory.buildContextPrompt(context, id, request, { parent: parentRecord, instructions });
+  if (prompt.length > 16000) prompt = memory.buildContextPrompt(context, id, request, { parent: parentRecord, instructions, includeSummary: false });
+  if (prompt.length > 16000 || prompt.includes('\0')) throw new Error('Reduza o tamanho da tarefa, da skill ou do AGENTS.md para iniciar a sessão.');
   const savedIdentity = restore?.previous.nativeId;
   const nativeResume = restore && !restore.fresh && (savedIdentity || (!background && !integrated && driver.id === 'codex'));
   const newIdentity = driver.id === 'claude' && !nativeResume ? (restore ? crypto.randomUUID() : id) : undefined;
@@ -412,9 +479,15 @@ async function launchSession(options, directory, contextStorage, restore) {
     ...configuration,
     integrated, nativeId: nativeResume ? savedIdentity : integrated ? undefined : newIdentity, parentId: parentRecord?.id,
     parentName: parentRecord?.name,
-    skillName: skill?.name ?? restore?.previous.skillName,
+    skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName,
+    skills: skills.length ? skills.map(({ id, scope }) => ({ id, scope })) : restore?.previous.skills,
     startedAt: restore && !background ? restore.previous.startedAt : undefined,
   });
+  const previousConversation = integrated && restore
+    ? await memory.readConversation(contextStorage, context.id, id).catch(error => {
+      console.warn('Conversation history:', error.message);
+      return [];
+    }) : [];
   activeMemoryRuns.set(id, { storage: contextStorage, contextId: context.id, directory });
   const complete = async (code, report) => {
     try {
@@ -450,13 +523,25 @@ async function launchSession(options, directory, contextStorage, restore) {
       : '\r\n[Modo integrado · nova conversa com a memória e os repasses deste contexto]\r\n'
     : '';
   let resolveFinished;
-  record = { pty: terminal, output: recoveryNote, log: (restoredOutput + recoveryNote).slice(-memory.LOG_LIMIT), attached: false, exited: false, contextStorage, contextId: context.id, mode,
+  let savedConversationRevision = 0;
+  record = { pty: terminal, output: recoveryNote, log: (restoredOutput + recoveryNote).slice(-memory.LOG_LIMIT), attached: false, exited: false, contextStorage, contextId: context.id, mode, directory,
     handoffQueue: integrated ? new Set() : undefined,
+    conversation: integrated ? conversationLog(previousConversation) : undefined,
     name: driver.displayName, task: (task || previousTask || '').slice(0, 500), finished: new Promise(resolve => { resolveFinished = resolve; }),
     saveOutput() {
       clearTimeout(this.logTimer);
       this.logTimer = null;
-      return this.log ? run.log(this.log).catch(error => console.warn('Session output:', error.message)) : Promise.resolve();
+      const writes = [];
+      if (this.log) writes.push(run.log(this.log).catch(error => console.warn('Session output:', error.message)));
+      const revision = this.conversation?.revision();
+      if (revision && revision !== savedConversationRevision) {
+        savedConversationRevision = revision;
+        writes.push(run.conversation(this.conversation.entries()).catch(error => {
+          if (savedConversationRevision === revision) savedConversationRevision = 0;
+          console.warn('Conversation output:', error.message);
+        }));
+      }
+      return Promise.all(writes);
     },
   };
   sessions.set(id, record);
@@ -480,7 +565,7 @@ async function launchSession(options, directory, contextStorage, restore) {
       flushTerminal(id, record);
     }
     else record.flushTimer ??= setTimeout(() => flushTerminal(id, record), 16);
-    if (!background && !record.notified && driver.parseGuardrailTrigger(data)) {
+    if (!background && !integrated && !record.notified && driver.parseGuardrailTrigger(data)) {
       record.notified = true;
       emit({ type: 'notice', id });
     }
@@ -492,14 +577,31 @@ async function launchSession(options, directory, contextStorage, restore) {
     flushTerminal(id, record);
   });
   if (integrated) {
-    if (task) terminal.push({ prompt, label: '[Você] ' + memory.archiveOutput(task).replace(/\n/g, '\r\n') });
+    const updated = () => emit({ type: 'conversation-changed', id });
+    const append = entry => {
+      record.conversation.add(entry);
+      record.logTimer ??= setTimeout(() => void record.saveOutput(), 750);
+      updated();
+    };
+    terminal.onActivity(append);
+    terminal.onState(() => {
+      const { running, queued, approvals } = terminal.state();
+      emit({ type: 'session-activity', id, activity: { running, queued, approvals: approvals.length } });
+      updated();
+    });
+    if (recoveryNote) append({ kind: 'notice', text: recoveryNote.trim().slice(1, -1) });
+    if (task) {
+      const message = memory.archiveOutput(task);
+      terminal.push({ prompt, message, label: '[Você] ' + message.replace(/\n/g, '\r\n') });
+    }
     void queueHandoffs(id, record).catch(error => console.warn('Handoff queue:', error.message));
   }
   contextChanged();
   return { id, driver: driver.id, name: driver.displayName, mode, integrated, project: directory, contextId: context.id,
     ...configuration,
+    nativeResume: Boolean(nativeResume ? savedIdentity : !integrated && newIdentity),
     task: record.task, parentId: parentRecord?.id, parentName: parentRecord?.name,
-    skillName: skill?.name ?? restore?.previous.skillName, terminalKey: crypto.randomUUID() };
+    skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName, terminalKey: crypto.randomUUID() };
 }
 ipcMain.on('session:attach', (_, id) => {
   const session = sessions.get(id);

@@ -1,5 +1,6 @@
 import { GitBranch, Network, Plus, TerminalSquare } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { TerminalSearch, textMatches } from './terminal-search';
 import type { Delivery } from './orchestrator';
 import './agents.css';
 
@@ -96,6 +97,20 @@ export function AgentTree({ groups, currentId, select, delegate }: {
 export function ArchivedOutput({ session }: { session: AgentSession }) {
   const [output, setOutput] = useState<{ output: string; result: string }>();
   const [error, setError] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [selection, setSelection] = useState<{ start: number; length: number }>();
+  const index = useRef(0);
+  const mark = useRef<HTMLElement>(null);
+  const findButton = useRef<HTMLButtonElement>(null);
+  const text = output ? [output.result, output.output].filter(Boolean).join('\n\n') : '';
+
+  function search(query: string, step: number) {
+    const matches = textMatches(text, query);
+    index.current = !step || !matches.length ? 0 : (index.current + step + matches.length) % matches.length;
+    setSelection(matches.length ? { start: matches[index.current], length: query.length } : undefined);
+    return { index: index.current, count: matches.length };
+  }
+  useEffect(() => { mark.current?.scrollIntoView({ block: 'nearest' }); }, [selection]);
   useEffect(() => {
     let mounted = true;
     window.arsenal.readAgentArchive(session.project, session.contextId, session.id)
@@ -103,10 +118,21 @@ export function ArchivedOutput({ session }: { session: AgentSession }) {
       .catch(failure => { if (mounted) setError(failure instanceof Error ? failure.message : String(failure)); });
     return () => { mounted = false; };
   }, [session.project, session.contextId, session.id]);
-  return <div className="archived-output">
+  return <div className="archived-output" onKeyDown={event => {
+    if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f' && text) {
+      event.preventDefault();
+      setSearching(true);
+    }
+  }} tabIndex={0}>
     {error ? <p role="alert">{error}</p> : !output ? <p>Carregando histórico…</p> : <>
-      {output.result && <pre>{output.result}</pre>}
-      {output.output ? <pre>{output.output}</pre> : !output.result && <p>Não há saída de terminal arquivada para esta sessão.</p>}
+      {text && (searching
+        ? <TerminalSearch search={search} close={() => { setSearching(false); setSelection(undefined); requestAnimationFrame(() => findButton.current?.focus()); }}/>
+        : <button ref={findButton} className="terminal-find" type="button" title="Ctrl+F" onClick={() => setSearching(true)}>Buscar na saída</button>)}
+      {text ? <pre>{selection ? <>
+        {text.slice(0, selection.start)}
+        <mark ref={mark}>{text.slice(selection.start, selection.start + selection.length)}</mark>
+        {text.slice(selection.start + selection.length)}
+      </> : text}</pre> : <p>Não há saída de terminal arquivada para esta sessão.</p>}
     </>}
   </div>;
 }

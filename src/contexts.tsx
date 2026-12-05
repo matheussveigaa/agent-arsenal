@@ -281,7 +281,7 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
       </div>
     </div>}
     {editor && <form className="memory-editor" onSubmit={event => { event.preventDefault(); void save(); }}>
-      <label htmlFor={editorId}>{editor.kind === 'handoff' ? 'Repasse da sessão' : editor.kind === 'context' ? 'Memória do contexto' : 'Memória do projeto'}</label>
+      <label htmlFor={editorId}>{editor.kind === 'handoff' ? 'Repasse da sessão' : editor.kind === 'context' ? 'Memória do contexto' : 'Memória geral do projeto — revise e resuma antes de salvar'}</label>
       <textarea id={editorId} autoFocus maxLength={editor.kind === 'handoff' ? 1500 : 8000} value={editor.text} disabled={saving} onChange={event => setEditor({ ...editor, text: event.target.value })}/>
       <button className="context-action" disabled={saving}>{saving ? 'Salvando…' : editor.kind === 'handoff' ? 'Salvar repasse' : 'Salvar memória'}</button>
       <button type="button" className="context-action" disabled={saving} onClick={() => { setEditor(null); setError(''); }}>Cancelar</button>
@@ -299,6 +299,7 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
         {run.parentId && <p>Orquestrador: {memory.agents.find(item => item.id === run.parentId)?.agent ?? run.parentId}</p>}
         <p className="run-handoff">{run.handoff || run.result || 'Nenhum repasse registrado por este agente.'}</p>
         <button className="context-action" disabled={saving} onClick={() => setEditor({ kind: 'handoff', sessionId: run.id, text: (run.handoff || run.result).slice(0, 1500) })}>Editar repasse</button>
+        <button className="context-action" disabled={saving} onClick={() => setEditor({ kind: 'project', text: [memory.projectNotes, run.handoff || run.result || run.task].filter(Boolean).join('\n\n') })}>Preparar resumo para o projeto</button>
       </details>)}
     </div>
     <MemoryManager project={project} memory={memory}/>

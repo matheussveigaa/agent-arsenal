@@ -53,8 +53,21 @@ nav button:hover, .tabs button:hover { background-color: #273129; color: #e0eadc
 }
 .skill-apply, .skill p.skill-unavailable { margin-top: 12px; }
 .skill-apply:enabled:hover { background: #354834; }
+.github-skills-import { padding: 16px; margin-bottom: 16px; }
+.github-skills-import label { margin: 0 0 6px; }
+.github-skills-import > div { display: flex; gap: 8px; margin: 10px 0 0; }
+.github-skills-import input { min-width: 0; flex: 1; font: inherit; font-size: 13px; padding: 8px; color: #e7ebe8; background: #111614; border: 1px solid #38423a; border-radius: 6px; }
+.github-skills-import .skill-apply { margin: 0; }
+.github-skills-import [role="alert"] { color: #f1c1bd; }
 .session-skill { width: 100%; color-scheme: dark; }
 .session-skill:focus-visible { outline: 2px solid #c5f477; outline-offset: 3px; }
+.session-skills { border: 0; padding: 0; margin: 18px 0 0; min-width: 0; }
+.session-skills legend { font-size: 9px; letter-spacing: 1.4px; font-weight: 700; color: #7d8880; }
+.session-skills p { font-size: 11px; margin: 7px 0; }
+.session-skills-list { max-height: 150px; overflow-y: auto; border: 1px solid #38423a; border-radius: 7px; padding: 4px 9px; }
+.session-skills-list label { display: flex; align-items: center; gap: 8px; margin: 0; padding: 7px 0; font-size: 11px; letter-spacing: 0; font-weight: 400; color: #d7ded8; }
+.session-skills-list input { accent-color: #b9e878; }
+.session-skills-list small { margin-left: auto; color: #b9e878; }
 .launch textarea#session-task { margin-top: 0; }
 
 @keyframes appear {

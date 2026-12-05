@@ -17,6 +17,24 @@ class CLIDriver {
   }
   getInteractiveArgs(prompt) { return prompt ? ['--', prompt] : []; }
 
+  async diagnostic() {
+    const binary = await this.detectBinaryPath();
+    if (!binary) return { path: null, version: null, auth: 'unknown' };
+    const invoke = async args => {
+      const { command, commandArgs } = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)
+        ? await this.getNpmShimInvocation(binary, args) : { command: binary, commandArgs: args };
+      return exec(command, commandArgs, { timeout: 5000, maxBuffer: 128 * 1024, windowsHide: true });
+    };
+    const [version, auth] = await Promise.allSettled([invoke(['--version']), invoke(this.authStatusArgs)]);
+    const authState = auth.status === 'fulfilled' ? this.authStatus(auth.value, true)
+      : auth.reason?.code === 1 ? this.authStatus(auth.reason, false) : 'unknown';
+    return {
+      path: binary,
+      version: version.status === 'fulfilled' ? version.value.stdout.trim().split(/\r?\n/)[0].slice(0, 120) || null : null,
+      auth: authState,
+    };
+  }
+
   async getNpmShimInvocation(binary, args) {
     const directory = path.dirname(binary);
     const entry = path.join(directory, 'node_modules', ...this.npmEntry);
@@ -44,6 +62,13 @@ class ClaudeCodeDriver extends CLIDriver {
   constructor() {
     super('claude', 'Claude Code');
     this.npmEntry = ['@anthropic-ai', 'claude-code', 'cli.js'];
+    this.authStatusArgs = ['auth', 'status'];
+  }
+  authStatus({ stdout }) {
+    try {
+      const { loggedIn } = JSON.parse(stdout);
+      return loggedIn === true ? 'authenticated' : loggedIn === false ? 'unauthenticated' : 'unknown';
+    } catch { return 'unknown'; }
   }
   getInteractiveArgs(prompt, id) { return ['--session-id', id, ...super.getInteractiveArgs(prompt)]; }
   getPromptArgs(prompt, id) { return ['-p', '--output-format', 'stream-json', '--verbose', '--session-id', id, '--', prompt]; }
@@ -56,17 +81,24 @@ class ClaudeCodeDriver extends CLIDriver {
   workerEvent(event) {
     if (event?.type === 'system' && event.subtype === 'init') return { nativeId: event.session_id };
     if (event?.type === 'result' && typeof event.result === 'string') {
-      return { output: event.result, report: event.is_error ? '' : event.result };
+      const result = { output: event.result, kind: event.is_error ? 'error' : 'assistant', final: true };
+      const denied = Array.isArray(event.permission_denials) ? event.permission_denials : [];
+      return { ...result, report: event.is_error ? '' : event.result, parts: denied.length ? [result, {
+        kind: 'notice', output: 'O Claude recusou ' + denied.length + (denied.length === 1 ? ' solicitação de ferramenta' : ' solicitações de ferramentas') + ' por falta de permissão.',
+      }] : [result] };
     }
     if (event?.type === 'assistant' && Array.isArray(event.message?.content)) {
-      return { output: event.message.content.map(block => {
-        if (block.type === 'text') return block.text;
-        if (block.type !== 'tool_use') return '';
-        if ((block.name === 'Bash' || block.name === 'PowerShell') && typeof block.input?.command === 'string' && block.input.command.trim()) {
-          return '[Comando · ' + block.name + '] ' + block.input.command;
-        }
-        return '[Ferramenta: ' + block.name + ']';
-      }).filter(Boolean).join('\n') };
+      const parts = [];
+      for (const block of event.message.content) {
+        if (block?.type === 'text') parts.push({ kind: 'assistant', output: block.text });
+        if (block?.type !== 'tool_use') continue;
+        const command = block.input?.command;
+        const output = (block.name === 'Bash' || block.name === 'PowerShell') && typeof command === 'string' && command.trim()
+          ? '[Comando · ' + block.name + '] ' + command
+          : '[Ferramenta: ' + block.name + ']';
+        parts.push({ kind: 'tool', output });
+      }
+      return { parts };
     }
     return null;
   }
@@ -75,6 +107,10 @@ class CodexDriver extends CLIDriver {
   constructor() {
     super('codex', 'OpenAI Codex');
     this.npmEntry = ['@openai', 'codex', 'bin', 'codex.js'];
+    this.authStatusArgs = ['login', 'status'];
+  }
+  authStatus({ stdout, stderr }, success) {
+    return success ? 'authenticated' : /not logged in|not authenticated/i.test(stdout + '\n' + stderr) ? 'unauthenticated' : 'unknown';
   }
   getInteractiveArgs(prompt) { return ['--no-alt-screen', ...super.getInteractiveArgs(prompt)]; }
   getPromptArgs(prompt) { return ['exec', '--json', '--', prompt]; }
@@ -88,16 +124,17 @@ class CodexDriver extends CLIDriver {
   workerEvent(event) {
     if (event?.type === 'thread.started') return { nativeId: event.thread_id };
     if (event?.type === 'item.completed') {
-      if (event.item?.type === 'agent_message') return { output: event.item.text, report: event.item.text };
+      if (event.item?.type === 'agent_message') return { kind: 'assistant', output: event.item.text, report: event.item.text };
       if (event.item?.type === 'command_execution') {
         const { command, exit_code, status } = event.item;
+        if (status === 'declined') return { kind: 'notice', output: 'O Codex recusou a execução de um comando.' };
         const result = Number.isInteger(exit_code) ? 'saída ' + exit_code : status === 'failed' ? 'falhou' : 'sem código de saída';
         const description = typeof command === 'string' && command.trim() ? command : 'comando não informado pelo CLI';
-        return { output: '[Comando · ' + result + '] ' + description };
+        return { kind: 'tool', output: '[Comando · ' + result + '] ' + description };
       }
     }
-    if (event?.type === 'error') return { output: event.message };
-    if (event?.type === 'turn.failed') return { output: event.error?.message };
+    if (event?.type === 'error') return { kind: 'error', output: event.message };
+    if (event?.type === 'turn.failed') return { kind: 'error', output: event.error?.message };
     return null;
   }
 

@@ -5,30 +5,39 @@ const yaml = require('js-yaml');
 const chokidar = require('chokidar');
 const builtin = require('../resources/skills/catalog.json');
 
-async function listSkills(dir, scope) {
-  let entries; try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return []; }
-  const result = [];
-  for (const entry of entries) {
-    const candidates = entry.isDirectory() ? ['SKILL.md', 'skill.yaml', 'skill.yml'].map(f => path.join(dir, entry.name, f)) : /\.(md|ya?ml)$/i.test(entry.name) ? [path.join(dir, entry.name)] : [];
-    for (const file of candidates) {
+const skillManifestNames = ['SKILL.md', 'skill.yaml', 'skill.yml'];
+
+async function readSkill(file, scope, fallback) {
       try {
-        if (!(await fs.lstat(file)).isFile()) continue;
+        const stat = await fs.lstat(file);
+        if (!stat.isFile() || stat.size > 1024 * 1024) return null;
         const raw = await fs.readFile(file, 'utf8');
         const markdown = file.toLowerCase().endsWith('.md');
         const match = raw.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
         const data = (markdown ? (match ? yaml.load(match[1]) : {}) : yaml.load(raw)) || {};
-        if (typeof data !== 'object') continue;
+        if (typeof data !== 'object' || Array.isArray(data)) return null;
         const instructions = markdown ? raw.slice(match?.[0].length ?? 0) : data.instructions ?? data.prompt;
-        result.push({
-          id: String(data.id || data.name || entry.name.replace(/\.(md|ya?ml)$/i, '')),
-          name: String(data.name || entry.name),
+        return {
+          id: String(data.id || data.name || fallback.replace(/\.(md|ya?ml)$/i, '')),
+          name: String(data.name || fallback),
           description: String(data.description || ''),
           category: String(data.category || 'Personalizada'),
           scope,
           instructions: typeof instructions === 'string' ? instructions.trim() : '',
-        });
+        };
+      } catch { return null; }
+}
+
+async function listSkills(dir, scope) {
+  const result = [];
+  for (const entry of await directoryEntries(dir)) {
+    const candidates = entry.isDirectory() ? skillManifestNames.map(f => path.join(dir, entry.name, f)) : /\.(md|ya?ml)$/i.test(entry.name) ? [path.join(dir, entry.name)] : [];
+    for (const file of candidates) {
+      const skill = await readSkill(file, scope, entry.name);
+      if (skill) {
+        result.push(skill);
         break;
-      } catch { /* Ignore invalid or incomplete manifests while editing. */ }
+      }
     }
   }
   return result;
@@ -105,13 +114,33 @@ async function getWorkspaceSpecs(workspace, inherited) {
   return groups;
 }
 class SkillRegistry {
-  constructor(onChange) { this.onChange = onChange; this.watcher = null; }
+  constructor(onChange, githubRoot = path.join(os.homedir(), '.agent-arsenal', 'github-skills')) {
+    this.onChange = onChange;
+    this.githubRoot = githubRoot;
+    this.watcher = null;
+  }
   async load(project) {
     const global = await listSkills(path.join(os.homedir(), '.agent-arsenal', 'skills'), 'global');
     const local = project ? await listSkills(path.join(project, '.arsenal', 'skills'), 'project') : [];
     const merged = new Map(builtin.map(s => [s.id, { ...s, scope: 'built-in' }]));
     for (const skill of await listSkills(path.join(__dirname, '../resources/skills'), 'built-in')) {
       if (skill.id === 'openspec-brownfield') merged.set(skill.id, { ...skill, name: 'OpenSpec Brownfield', category: 'Spec-Driven Development' });
+    }
+    for (const repo of await directoryEntries(this.githubRoot)) {
+      if (!repo.isDirectory() || repo.name.startsWith('.')) continue;
+      const directory = path.join(this.githubRoot, repo.name);
+      for (const item of await directoryEntries(directory)) {
+        if (!item.isDirectory()) continue;
+        const skillDirectory = path.join(directory, item.name);
+        try {
+          const { name, repository, manifest } = JSON.parse(await fs.readFile(path.join(skillDirectory, '.arsenal-import.json'), 'utf8'));
+          if (!skillManifestNames.includes(manifest) || typeof name !== 'string' || typeof repository !== 'string') continue;
+          const skill = await readSkill(path.join(skillDirectory, manifest), 'global', name);
+          if (!skill?.instructions) continue;
+          const id = `github:${repo.name}:${item.name}`;
+          merged.set(id, { ...skill, id, skillDirectory, repository });
+        } catch { /* Ignore incomplete imports. */ }
+      }
     }
     for (const skill of [...global, ...local]) merged.set(skill.id, skill);
     return [...merged.values()];
@@ -123,4 +152,4 @@ class SkillRegistry {
     this.watcher = chokidar.watch(paths, { ignoreInitial: true, awaitWriteFinish: { stabilityThreshold: 250 } }).on('all', () => this.onChange());
   }
 }
-module.exports = { SkillRegistry, getWorkspaceSpecs };
+module.exports = { SkillRegistry, getWorkspaceSpecs, readSkill, skillManifestNames };
