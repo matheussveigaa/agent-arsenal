@@ -96,6 +96,23 @@
 .terminal-delegate svg { flex: none; }
 .terminal-output-pane { flex-direction: column; min-height: 0; position: relative; }
 .terminal-screen { flex: 1; min-height: 0; }
+.terminal-jump {
+  position: absolute;
+  z-index: 1;
+  right: 24px;
+  bottom: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border: 1px solid #617b58;
+  border-radius: 6px;
+  background: #263a29;
+  color: #e0f2d7;
+  box-shadow: 0 4px 14px #0008;
+  font-size: 12px;
+}
+.terminal-jump:hover { background: #355037; border-color: #91bd7c; }
 .terminal-search, .terminal-clipboard, .terminal-confirm {
   display: flex;
   align-items: center;

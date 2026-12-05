@@ -17,13 +17,26 @@
   pointer-events: none;
   content: '';
 }
-.live span, .tab-dot:not(.stopped) { animation: signal 2.6s ease-in-out infinite; }
+.live span, .tab-dot.working { animation: signal 2.6s ease-in-out infinite; }
 .tab-dot.stopped { opacity: .6; }
 
 button { transition: background-color 160ms, border-color 160ms, color 160ms, box-shadow 160ms, transform 160ms; }
 button:focus-visible { outline: 2px solid #c5f477; outline-offset: 3px; }
 button:enabled:active { transform: translateY(1px); }
-nav button:hover, .tabs button:hover { background-color: #273129; color: #e0eadc; }
+nav button { position: relative; }
+nav button::before {
+  position: absolute;
+  inset: 27% auto 27% 0;
+  width: 2px;
+  border-radius: 2px;
+  background: #c5f477;
+  opacity: 0;
+  transform: scaleY(.4);
+  transition: opacity 160ms, transform 200ms ease-out;
+  content: '';
+}
+nav button.selected::before { opacity: 1; transform: scaleY(1); }
+nav button:not(.selected):hover, .tabs button:hover { background-color: #273129; color: #e0eadc; }
 .harness:hover, .project-button:hover { border-color: #889e76; }
 .primary:enabled:hover { box-shadow: 0 0 24px #c5f47738; background: #d3ff8a; }
 .launch textarea { animation: appear 200ms ease-out both; }
@@ -70,10 +83,18 @@ nav button:hover, .tabs button:hover { background-color: #273129; color: #e0eadc
 .session-skills-list small { margin-left: auto; color: #b9e878; }
 .launch textarea#session-task { margin-top: 0; }
 
+.terminal-mount.overlay, .terminal-empty .empty-icon, .terminal-search, .terminal-clipboard,
+.terminal-jump, .delegate-dialog { animation: appear 180ms ease-out both; }
+.terminal-output-pane, .archived-output, .orchestrator-pane, .delegate-backdrop {
+  animation: fade-in 160ms ease-out both;
+}
+.terminal-tab { transition: background-color 160ms, border-color 180ms ease-out; }
+
 @keyframes appear {
   from { opacity: 0; transform: translateY(7px); }
   to { opacity: 1; transform: translateY(0); }
 }
+@keyframes fade-in { from { opacity: .65; } to { opacity: 1; } }
 @keyframes signal {
   0%, 100% { box-shadow: 0 0 0 0 #b9e87800; }
   45% { box-shadow: 0 0 0 4px #b9e87835; }

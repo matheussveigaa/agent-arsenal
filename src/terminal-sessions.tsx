@@ -1,10 +1,12 @@
 import { GitBranch, Plus, X } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import type { AgentSession, SessionGroup } from './agents';
 import type { SessionActivity } from './orchestrator';
 
-function SessionDot({ session }: { session?: AgentSession }) {
-  return <span className={session && !session.archived && session.exitCode === undefined ? 'tab-dot' : 'tab-dot stopped'}/>;
+function SessionDot({ session, running }: { session?: AgentSession; running?: boolean }) {
+  const live = session && !session.archived && session.exitCode === undefined;
+  const status = !live ? ' stopped' : running ? ' working' : '';
+  return <span className={'tab-dot' + status} aria-hidden="true"/>;
 }
 
 function TerminalTab({ children, active, title, select, close, closing }: {
@@ -31,11 +33,42 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
   delegate(id: string): void;
   activity: Record<string, SessionActivity>;
 }) {
-  if (!groups.length) return null;
+  const navigation = useRef<HTMLDivElement>(null);
   const activeId = current?.mode === 'background-subagent' ? current.parentId ?? '' : current?.id;
   const activeGroup = groups.find(group => group.id === activeId);
+  const groupId = activeGroup?.id;
+  const sessionId = current?.id;
+  const groupCount = groups.length;
+  const memberCount = activeGroup?.children.length;
 
-  return <div className="terminal-session-navigation">
+  useLayoutEffect(() => {
+    const container = navigation.current;
+    if (!container) return;
+    const rows = container.querySelectorAll<HTMLDivElement>('.tabs');
+    if (!rows.length) return;
+    const owner = rows[0].ownerDocument.defaultView ?? window;
+    function reveal() {
+      for (const row of rows) {
+        const selected = row.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+        if (!selected) continue;
+        const tab = selected.closest('.terminal-tab') ?? selected;
+        const bounds = row.getBoundingClientRect();
+        const target = tab.getBoundingClientRect();
+        let offset = 0;
+        if (target.width >= row.clientWidth || target.left < bounds.left) offset = target.left - bounds.left;
+        else if (target.right > bounds.left + row.clientWidth) offset = target.right - bounds.left - row.clientWidth;
+        if (offset) row.scrollBy({ left: offset, behavior: 'instant' });
+      }
+    }
+    const observer = new owner.ResizeObserver(reveal);
+    rows.forEach(row => observer.observe(row));
+    reveal();
+    return () => observer.disconnect();
+  }, [groupId, sessionId, groupCount, memberCount]);
+
+  if (!groups.length) return null;
+
+  return <div className="terminal-session-navigation" ref={navigation}>
     <div className="terminal-session-row">
     <div className="tabs terminal-session-groups" role="group" aria-label="Sessões de orquestração">
       {groups.map(group => {
@@ -44,7 +77,7 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
         const state = root && !root.archived && root.exitCode === undefined ? activity[root.id] : undefined;
         return <TerminalTab active={group === activeGroup} key={group.id} select={() => select(target.id)}
           title={root?.task || group.name} close={root ? () => close(root) : undefined} closing={closing.includes(target.id)}>
-          <SessionDot session={root}/>
+          <SessionDot session={root} running={state?.running}/>
           {group.name}
           <small>{group.root ? group.root.task || group.id.slice(0, 8) : group.id ? 'terminal indisponível' : ''}</small>
           {state && (state.approvals > 0 || state.running || state.queued > 0) && <span className="terminal-branch-count">
@@ -65,7 +98,7 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
         aria-pressed={current?.id === activeGroup.root.id} onClick={() => select(activeGroup.root!.id)}>Orquestrador</button>}
       {activeGroup.children.map(child => <TerminalTab active={current?.id === child.id} key={child.id}
         select={() => select(child.id)} title={child.task || child.name} close={() => close(child)} closing={closing.includes(child.id)}>
-        <GitBranch size={13}/><SessionDot session={child}/>
+        <GitBranch size={13}/><SessionDot session={child} running/>
         <span className="terminal-session-task">{child.task || child.name}</span>
         {child.interrupted ? <small>Interrompido</small> : child.exitCode !== undefined && child.exitCode !== 0 ? <small>Saída {child.exitCode}</small> : null}
       </TerminalTab>)}

@@ -22,19 +22,20 @@ async function client(url) {
   let counter = 0;
   return {
     close: () => ws.close(),
-    run(expression) {
+    run(expression) { return this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); },
+    send(method, params) {
       const id = ++counter;
       return new Promise((resolve, reject) => {
         const listener = message => {
           const reply = JSON.parse(message.data);
           if (reply.id !== id) return;
           ws.removeEventListener('message', listener);
-          const error = reply.error || reply.result.exceptionDetails;
-          if (error) reject(new Error(expression + '\n' + JSON.stringify(error)));
-          else resolve(reply.result.result.value);
+          const error = reply.error || reply.result?.exceptionDetails;
+          if (error) reject(new Error((params.expression || method) + '\n' + JSON.stringify(error)));
+          else resolve(reply.result.result?.value);
         };
         ws.addEventListener('message', listener);
-        ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
+        ws.send(JSON.stringify({ id, method, params }));
       });
     },
   };
@@ -75,6 +76,7 @@ async function client(url) {
     }
   }
   let running;
+  let activeConnection;
   async function open() {
     await fs.rm(path.join(profile, 'DevToolsActivePort'), { force: true });
     const logPath = path.join(temporary, 'app.log');
@@ -96,7 +98,8 @@ async function client(url) {
     const target = await waitFor(async () => (await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()).find(item => item.url.includes('dist/index.html')));
     const app = await client(target.webSocketDebuggerUrl);
     await waitFor(() => app.run('Boolean(document.querySelector(".projects"))'));
-    return { app, main, processHandle };
+    activeConnection = { app, main, processHandle };
+    return activeConnection;
   }
 
   async function shutdown({ app, main, processHandle }) {
@@ -106,6 +109,7 @@ async function client(url) {
     main.close();
     await ended;
     running = undefined;
+    activeConnection = undefined;
   }
 
   try {
@@ -240,11 +244,41 @@ async function client(url) {
     await app.run('document.querySelector(".switch button").click()');
     await waitFor(() => app.run('Boolean(document.querySelector(".orchestrator-mode input"))'));
     await app.run('document.querySelector(".orchestrator-mode input").click()');
+    await app.run('document.querySelector(".terminal-session-groups").style.maxWidth = "125px"');
     for (const provider of ['claude', 'codex']) {
       await chooseHarness(provider);
       await waitFor(() => app.run('!document.querySelector(".launch .primary")?.disabled'));
       await app.run('document.querySelector(".launch .primary").click()');
       await waitFor(() => app.run('Array.from(document.querySelectorAll(".terminal-actions button")).some(button => button.textContent.includes("Abrir no modo integrado"))'));
+      await waitFor(() => app.run(`(() => {
+        const pane = document.querySelector('.terminal-output-pane[style*="flex"]');
+        const viewport = pane?.querySelector('.xterm-viewport');
+        return viewport?.scrollTop > 0 && pane.querySelector('.xterm-rows')?.textContent.includes(${JSON.stringify('Fim da saída de ' + provider)});
+      })()`));
+      assert(await app.run(`(() => {
+        const row = document.querySelector('.terminal-session-groups');
+        const tab = row.querySelector('.terminal-tab.active');
+        return row.scrollLeft > 0 && Math.abs(tab.getBoundingClientRect().left - row.getBoundingClientRect().left) < 2;
+      })()`));
+      assert.equal(await app.run('document.querySelector(".terminal-jump")'), null);
+      const terminalPoint = await app.run(`(() => {
+        const rect = document.querySelector('.terminal-output-pane[style*=flex] .terminal-screen').getBoundingClientRect();
+        return { x: Math.floor(rect.left + rect.width / 2), y: Math.floor(rect.top + rect.height / 2) };
+      })()`);
+      await app.send('Input.dispatchMouseEvent', { type: 'mouseWheel', deltaX: 0, deltaY: -1200, ...terminalPoint });
+      await waitFor(() => app.run('document.querySelector(".terminal-jump")?.textContent.includes("Ir para o fim")'));
+      assert(await app.run('parseFloat(getComputedStyle(document.querySelector(".terminal-jump")).animationDuration) > .1'));
+      await app.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      await waitFor(() => app.run('parseFloat(getComputedStyle(document.querySelector(".terminal-jump")).animationDuration) < .001'));
+      await app.run('document.querySelector(".terminal-jump").click()');
+      await waitFor(() => app.run(`(() => {
+        const pane = document.querySelector('.terminal-output-pane[style="display: flex;"]');
+        const viewport = pane.querySelector('.xterm-viewport');
+        return !pane.querySelector('.terminal-jump') && viewport.scrollTop > 0 &&
+          pane.querySelector('.xterm-rows').textContent.includes(${JSON.stringify('Fim da saída de ' + provider)}) &&
+          pane.contains(document.activeElement);
+      })()`));
+      await app.send('Emulation.setEmulatedMedia', { features: [] });
       await app.run('Array.from(document.querySelectorAll(".terminal-actions button")).find(button => button.textContent.includes("Abrir no modo integrado")).click()');
       assert(await app.run('document.querySelector(".terminal-confirm").textContent.includes('
         + JSON.stringify(provider === 'claude' ? 'tentará continuar a conversa original' : 'buscará a conversa original') + ')'));
@@ -253,9 +287,13 @@ async function client(url) {
         + JSON.stringify(provider === 'claude' ? 'conversa retomada' : 'nova conversa com a memória') + ')'));
     }
     await shutdown(first);
-    console.log('Claude e Codex: diagnóstico, abas, rascunho, aprovação, fila, busca, repasse e transição para o modo integrado verificados.');
+    console.log('Claude e Codex: diagnóstico, abas, rascunho, aprovação, fila, busca, repasse, rolagem, movimento reduzido e migração verificados.');
   } finally {
-    running?.kill();
-    await fs.rm(temporary, { recursive: true, force: true });
+    try {
+      if (activeConnection && running?.exitCode === null) await shutdown(activeConnection);
+      else running?.kill();
+    } finally {
+      await fs.rm(temporary, { recursive: true, force: true, maxRetries: 5 });
+    }
   }
 })().then(() => process.exit(0)).catch(error => { console.error(error); process.exit(1); });

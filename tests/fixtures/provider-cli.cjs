@@ -26,6 +26,8 @@ if (args.join(' ') === (codex ? 'login status' : 'auth status')) {
 }
 if (!rpc && !stream && !args.includes('-p') && !args.includes('exec')) {
   console.log('Terminal nativo de ' + name);
+  for (let line = 0; line < 100; line++) console.log('Linha ' + line);
+  console.log('Fim da saída de ' + name);
   process.stdin.resume();
   return;
 }

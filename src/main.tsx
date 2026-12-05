@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import { Terminal as XTerminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SerializeAddon } from '@xterm/addon-serialize';
-import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, Command, FileText, FolderOpen, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
+import { Activity, ArrowDownToLine, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, Command, FileText, FolderOpen, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import './motion.css';
@@ -42,6 +42,7 @@ function Terminal({ session, active, host }: { session: Session; active: boolean
   const [searching, setSearching] = useState(false);
   const [menu, setMenu] = useState(false);
   const [clipboardError, setClipboardError] = useState('');
+  const [scrolledBack, setScrolledBack] = useState(false);
   const writable = session.exitCode === undefined && !session.integrated && session.mode === 'interactive';
 
   function search(query: string, step: number) {
@@ -78,13 +79,37 @@ function Terminal({ session, active, host }: { session: Session; active: boolean
   useLayoutEffect(() => {
     const element = root.current!;
     const owner = element.ownerDocument.defaultView ?? window;
-    const term = new XTerminal({ cursorBlink: true, fontFamily: 'Cascadia Code, Consolas, monospace', fontSize: 13, lineHeight: 1.35, scrollback: 5000, theme: { background: '#111419', foreground: '#d6dbe1', cursor: '#c4f06b', selectionBackground: '#56673a' } });
+    const reducedMotion = owner.matchMedia('(prefers-reduced-motion: reduce)');
+    const term = new XTerminal({ cursorBlink: !reducedMotion.matches, fontFamily: 'Cascadia Code, Consolas, monospace', fontSize: 13, lineHeight: 1.35, scrollback: 5000, theme: { background: '#111419', foreground: '#d6dbe1', cursor: '#c4f06b', selectionBackground: '#56673a' } });
     const addon = new FitAddon();
     const serialize = new SerializeAddon();
     term.loadAddon(addon);
     term.loadAddon(serialize);
     term.open(element);
     terminal.current = term;
+    const updateCursor = () => { term.options.cursorBlink = !reducedMotion.matches; };
+    reducedMotion.addEventListener('change', updateCursor);
+    let wasScrolledBack = false;
+    let scrollFrame: number | undefined;
+    const updateScroll = () => {
+      const { baseY, viewportY } = term.buffer.active;
+      const next = viewportY < baseY;
+      if (wasScrolledBack === next) return;
+      wasScrolledBack = next;
+      setScrolledBack(next);
+    };
+    const scheduleScrollUpdate = () => {
+      if (scrollFrame !== undefined) return;
+      scrollFrame = owner.requestAnimationFrame(() => {
+        scrollFrame = undefined;
+        updateScroll();
+      });
+    };
+    setScrolledBack(false);
+    // The viewport can scroll without a buffer scroll notification from xterm.
+    element.addEventListener('scroll', scheduleScrollUpdate, true);
+    const scroll = term.onScroll(scheduleScrollUpdate);
+    const output = term.onWriteParsed(scheduleScrollUpdate);
     term.attachCustomKeyEventHandler(event => {
       if (event.type !== 'keydown' || !event.ctrlKey || event.altKey || event.metaKey) return true;
       const key = event.key.toLowerCase();
@@ -130,6 +155,7 @@ function Terminal({ session, active, host }: { session: Session; active: boolean
       frame = owner.requestAnimationFrame(() => {
         if (!element.clientWidth || !element.clientHeight) return;
         addon.fit();
+        updateScroll();
         const size = term.cols + ':' + term.rows;
         if (size !== lastSize) {
           lastSize = size;
@@ -143,6 +169,11 @@ function Terminal({ session, active, host }: { session: Session; active: boolean
       observer.disconnect();
       off();
       input.dispose();
+      scroll.dispose();
+      output.dispose();
+      element.removeEventListener('scroll', scheduleScrollUpdate, true);
+      if (scrollFrame !== undefined) owner.cancelAnimationFrame(scrollFrame);
+      reducedMotion.removeEventListener('change', updateCursor);
       terminal.current = undefined;
       screen.current = serialize.serialize();
       term.dispose();
@@ -162,6 +193,10 @@ function Terminal({ session, active, host }: { session: Session; active: boolean
       ? <TerminalSearch search={search} close={() => { setSearching(false); terminal.current?.clearSelection(); terminal.current?.focus(); }}/>
       : <button className="terminal-find" type="button" title="Ctrl+F" onClick={() => setSearching(true)}>Buscar na saída</button>)}
     <div className="terminal-screen" ref={root} onContextMenu={event => { event.preventDefault(); setMenu(true); }}/>
+    {active && scrolledBack && !searching && !menu && <button type="button" className="terminal-jump"
+      onClick={() => { terminal.current?.scrollToBottom(); terminal.current?.focus(); }}>
+      <ArrowDownToLine size={15} aria-hidden="true"/> Ir para o fim
+    </button>}
     {active && menu && <div className="terminal-clipboard" onBlur={event => {
       if (!event.currentTarget.contains(event.relatedTarget)) setMenu(false);
     }} onKeyDown={event => { if (event.key === 'Escape') { setMenu(false); terminal.current?.focus(); } }}>
