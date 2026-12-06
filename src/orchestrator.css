@@ -30,25 +30,11 @@
   flex-wrap: wrap;
   border-top: 1px solid #2d3b32;
 }
-.conversation-views, .conversation-status {
+.conversation-status {
   display: flex;
   gap: 6px;
   align-items: center;
 }
-.conversation-views button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: #a4b3a9;
-  padding: 4px 7px;
-  font-size: 11px;
-  white-space: nowrap;
-}
-.conversation-views button[aria-pressed=true] { background: #2b392d; color: #d8efc0; }
-.conversation-views button:hover { color: #edf7e8; }
 .conversation-status { color: #bdd8a8; font-size: 11px; min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .conversation-status > svg { flex: none; }
 .conversation-status span { border: 1px solid #3e553d; border-radius: 9px; padding: 1px 6px; }

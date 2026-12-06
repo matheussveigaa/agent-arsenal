@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { ErrorAlert } from './ui';
 
 export function GithubSkillsImport({ disabled, onImport }: {
   disabled: boolean;
@@ -36,6 +37,6 @@ export function GithubSkillsImport({ disabled, onImport }: {
       </button>
     </div>
     {status && <p role="status">{status}</p>}
-    {error && <p role="alert">{error}</p>}
+    {error && <ErrorAlert>{error}</ErrorAlert>}
   </form>;
 }

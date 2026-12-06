@@ -44,12 +44,99 @@ test('persiste o catálogo, serializa edições e rejeita grafos inválidos', as
   assert.throws(() => store.save(definition(stage('a', 'a'), stage('b', 'b'))), /Conecte/);
   assert.throws(() => store.save(definition(stage('a', 'a', [link('completed', 'x')]))), /inexistente/);
   assert.throws(() => store.save(definition(stage('a', 'a', [link('completed', null), link('custom', null)]))), /saídas de sucesso/);
+  assert.throws(() => store.save(definition(stage('a', 'a', [{ ...link('completed', ':finish'), parallel: ['b'] }]), stage('b', 'b'))), /destino paralelo/);
+  assert.throws(() => store.save(definition({ ...stage('a', 'a'), execution: 'subagent', models: { claude: { effort: 'minimal' } } })), /esforço inválido/);
   assert.throws(() => prepareWorkflow(saved, [], { request: 'task', buildPrompt: String }), /skill selecionada/);
   await reopened.remove(flow.id);
   assert.deepEqual(await reopened.list(), [other]);
 });
 
 for (const driver of [new ClaudeCodeDriver(), new CodexDriver()]) {
+  test(`executa subagentes em paralelo, preserva etapas concluídas e reúne os resultados (${driver.id})`, { timeout: 20000 }, async t => {
+    const cwd = await temp(t);
+    const provider = path.join(cwd, driver.id);
+    await fs.copyFile(path.join(__dirname, 'fixtures', 'provider-cli.cjs'), provider);
+    const override = driver.id === 'claude' ? 'claude-worker' : 'codex-worker';
+    const store = createWorkflowStore(path.join(cwd, 'profile'));
+    const [flow] = await store.save(definition(
+      stage('start', 'start', [{ ...link('completed', 'main'), parallel: ['child', 'inherited'] }]),
+      stage('main', 'parallel-main', [link('completed', 'join')]),
+      { ...stage('child', 'parallel-child', [link('completed', 'child-next')]), execution: 'subagent',
+        models: { claude: { model: 'claude-worker' }, codex: { model: 'codex-worker', effort: 'low' } } },
+      { ...stage('inherited', 'parallel-inherited', [link('completed', 'join')]), execution: 'subagent' },
+      stage('child-next', 'parallel-next', [link('completed', 'join')]),
+      stage('join', 'parallel-join'),
+    ));
+    const states = [];
+    const activity = [];
+    const configuration = { model: `${driver.id}-parent`, effort: 'high' };
+    const terminal = startOrchestrator({ command: process.execPath, prefix: [provider], cwd, driver, configuration,
+      newIdentity: driver.id === 'claude' ? '87654321-1234-1234-1234-123456789abc' : undefined,
+      saveWorkflow: async state => states.push(state) });
+    t.after(() => terminal.kill());
+    terminal.onActivity(entry => activity.push(entry));
+    const waitForIdle = () => new Promise(resolve => {
+      const listener = terminal.onState(() => {
+        if (terminal.state().running) return;
+        listener.dispose();
+        resolve(terminal.state().workflow);
+      });
+    });
+    const log = async () => (await fs.readFile(path.join(cwd, 'events.log'), 'utf8')).trim().split('\n').map(line => JSON.parse(line).value);
+    const snapshot = prepare(flow, [image]);
+    const stopped = waitForIdle();
+    terminal.startWorkflow(snapshot);
+    for (let attempt = 0; attempt < 160 && !activity.some(entry => entry.text.includes('Workflow stage: parallel-inherited')); attempt++) await delay(25);
+    assert.ok(activity.some(entry => entry.text.includes('Workflow stage: parallel-inherited')));
+    for (let attempt = 0; attempt < 160; attempt++) {
+      if (activity.some(entry => entry.text.includes('main · Turno concluído')) && (await log()).some(entry => entry.workflowAction === 'parallel-child')) break;
+      await delay(25);
+    }
+    assert.ok(activity.some(entry => entry.text.includes('main · Turno concluído')));
+    assert.deepEqual(terminal.state().workflow.activeSteps, ['main', 'child', 'inherited']);
+    const inFlight = await log();
+    assert.ok(inFlight.some(entry => entry.workflowAction === 'parallel-child'));
+    assert.ok(!inFlight.some(entry => entry.workflowAction === 'parallel-join'));
+    const child = inFlight.find(entry => entry.workflowAction === 'parallel-child');
+    assert.deepEqual([child.resumed, child.model, child.effort, child.images], [false, override, driver.id === 'claude' ? 'high' : 'low', 1]);
+    const inherited = inFlight.find(entry => entry.workflowAction === 'parallel-inherited');
+    assert.deepEqual([inherited.resumed, inherited.model, inherited.effort], [false, configuration.model, 'high']);
+    terminal.interrupt();
+    assert.equal((await stopped).status, 'interrupted');
+    assert.deepEqual(states.at(-1).completed.map(step => step.id), ['start', 'main', 'inherited']);
+    assert.throws(() => terminal.controlWorkflow(snapshot.id, 'resume'), /Confirme/);
+    await fs.writeFile(path.join(cwd, 'allow-parallel'), '');
+    const finished = waitForIdle();
+    terminal.controlWorkflow(snapshot.id, 'resume', true);
+    assert.equal((await finished).status, 'completed');
+    const calls = await log();
+    assert.equal(calls.filter(entry => entry.workflowAction === 'parallel-main').length, 1);
+    assert.equal(calls.filter(entry => entry.workflowAction === 'parallel-child').length, 2);
+    assert.deepEqual(calls.slice(-2).map(entry => [entry.workflowAction, entry.resumed]), [['parallel-next', true], ['parallel-join', true]]);
+    assert.equal(calls.filter(entry => entry.workflowAction === 'parallel-join').length, 1);
+    assert.match(calls.at(-2).prompt, /Workflow stage: parallel-child/);
+    assert.match(calls.at(-1).prompt, /Workflow stage: parallel-inherited/);
+    assert.match(calls.at(-1).prompt, /Workflow stage: parallel-next/);
+
+    const approval = (id, execution) => ({ id, name: id, kind: 'text', execution, transitions: [],
+      text: `approval-test ${JSON.stringify({ command: 'echo ' + id, variant: 'basic' })}` });
+    const approvalRun = prepare(definition(
+      stage('start', 'start-approvals', [{ ...link('completed', 'main'), parallel: ['child'] }]),
+      approval('main', 'orchestrator'), approval('child', 'subagent'),
+    ));
+    const approvedRun = waitForIdle();
+    terminal.startWorkflow(approvalRun);
+    for (let attempt = 0; attempt < 160 && terminal.state().approvals.length !== 2; attempt++) await delay(25);
+    const approvals = terminal.state().approvals;
+    assert.equal(approvals.length, 2);
+    assert.notEqual(approvals[0].id, approvals[1].id);
+    assert.equal(terminal.decide(approvals[0].id, false), true);
+    assert.equal(terminal.decide(approvals[1].id, true), true);
+    assert.equal((await approvedRun).status, 'completed');
+    assert.ok(activity.some(entry => entry.text === 'Permission denied'));
+    assert.ok(activity.some(entry => entry.text === 'Permission granted'));
+  });
+
   test(`encadeia eventos e skills na mesma conversa (${driver.id})`, { timeout: 20000 }, async t => {
     const directory = await temp(t);
     const cwd = path.join(directory, 'project');

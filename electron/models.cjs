@@ -1,5 +1,6 @@
 const { spawn } = require('node:child_process');
 const { version } = require('../package.json');
+const antigravity = require('./antigravity-acp.cjs');
 
 function codexInitializeRequest() {
   return { id: 1, method: 'initialize', params: { clientInfo: { name: 'agent_arsenal', version } } };
@@ -11,7 +12,7 @@ const modelId = /^[\w][\w./:@+\[\]-]{0,159}$/;
 function launchOptions(value, driver) {
   const { model, effort } = value ?? {};
   if (model != null && (typeof model !== 'string' || !modelId.test(model))) throw new Error('Identificador de modelo inválido.');
-  if (effort != null && (!efforts.has(effort) || (driver === 'claude' && ['none', 'minimal', 'ultra'].includes(effort)))) {
+  if (effort != null && (!efforts.has(effort) || (driver !== 'codex' && ['none', 'minimal', 'ultra'].includes(effort)))) {
     throw new Error('Nível de esforço inválido para este harness.');
   }
   return { model: model ?? undefined, effort: effort ?? undefined };
@@ -36,7 +37,8 @@ function item(id, label, levels, isDefault, resolvedId, defaultEffort) {
 
 async function modelCatalog(driver, binary, cwd) {
   const codex = driver.id === 'codex';
-  const args = codex ? ['app-server'] : ['-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
+  const agy = driver.id === 'antigravity';
+  const args = codex ? ['app-server'] : agy ? ['acp'] : ['-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--settings', '{"disableAllHooks":true}'];
   const { command, commandArgs } = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)
     ? await driver.getNpmShimInvocation(binary, args) : { command: binary, commandArgs: args };
@@ -65,7 +67,15 @@ async function modelCatalog(driver, binary, cwd) {
       if (model && !models.has(model.id)) models.set(model.id, model);
     }
     function receive(reply) {
-      if (codex) {
+      if (agy) {
+        if (reply.error) return unavailable();
+        if (reply.id === 1 && reply.result?.protocolVersion === 1) {
+          send(antigravity.rpc(2, 'session/new', { cwd, mcpServers: [] }));
+        } else if (reply.id === 2 && reply.result?.sessionId) {
+          for (const model of antigravity.antigravityModels(reply.result, item)) add(model);
+          send(antigravity.rpc(3, 'session/close', { sessionId: reply.result.sessionId }));
+        } else if (reply.id === 3) finish();
+      } else if (codex) {
         if (reply.id === 1) {
           if (!reply.result) return unavailable();
           send({ method: 'initialized' });
@@ -106,7 +116,7 @@ async function modelCatalog(driver, binary, cwd) {
         if (reply && typeof reply === 'object') receive(reply);
       }
     });
-    send(codex
+    send(agy ? antigravity.initialize() : codex
       ? codexInitializeRequest()
       : { type: 'control_request', request_id: 'models', request: { subtype: 'initialize', hooks: {} } });
   });

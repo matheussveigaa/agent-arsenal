@@ -18,7 +18,10 @@ async function waitFor(get) {
 
 async function client(url) {
   const ws = new WebSocket(url);
-  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = event => reject(new Error(`DevTools ${url}: ${event.message ?? event.error?.message ?? 'falha de conexão'}`, { cause: event.error }));
+  });
   let counter = 0;
   return {
     close: () => ws.close(),
@@ -48,6 +51,27 @@ async function verifySessionTitle(app, row, provider, title, active = true) {
       && button.querySelector('.terminal-session-task')?.textContent === ${JSON.stringify(title)}
       && button.querySelector(${JSON.stringify('.session-provider-icon.' + provider)})?.getAttribute('aria-label') === ${JSON.stringify(name)}
       && !button.textContent.includes(${JSON.stringify(name)}))`));
+}
+
+async function verifyCancelDialog(app, trigger, title) {
+  await app.run(`(() => {
+    const button = document.querySelector(${JSON.stringify(trigger)});
+    button.focus();
+    button.click();
+  })()`);
+  assert.deepEqual(await app.run(`(() => {
+    const dialog = document.querySelector('dialog[open]');
+    return {
+      title: document.getElementById(dialog.getAttribute('aria-labelledby')).textContent,
+      description: Boolean(document.getElementById(dialog.getAttribute('aria-describedby')).textContent.trim()),
+      focus: document.activeElement.textContent,
+      modal: dialog.matches(':modal'),
+      destructive: Boolean(dialog.querySelector('.ui-danger')),
+    };
+  })()`), { title, description: true, focus: 'Cancelar', modal: true, destructive: true });
+  await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await app.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await waitFor(() => app.run(`!document.querySelector('dialog[open]') && document.activeElement.matches(${JSON.stringify(trigger)})`));
 }
 
 async function verifyScrollbars(app, provider, selectors) {
@@ -236,10 +260,15 @@ async function verifyChatHistory(app, task) {
     const inspect = await waitFor(async () => (await fs.readFile(logPath, 'utf8')).match(/ws:\/\/127\.0\.0\.1:\d+\/[^\s]+/)?.[0]).catch(async error => {
       throw new Error(error.message + '\n' + (await fs.readFile(logPath, 'utf8')));
     });
-    const main = await client(inspect);
+    const main = await waitFor(() => client(inspect)).catch(async error => {
+      throw new Error(error.message + '\n' + (await fs.readFile(logPath, 'utf8')));
+    });
     const port = await waitFor(async () => (await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]);
     const target = await waitFor(async () => (await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()).find(item => item.url.includes('dist/index.html')));
     const app = await client(target.webSocketDebuggerUrl);
+    // Hidden Windows test windows still need to paint the xterm viewport.
+    if (windows) await main.run(`process.mainModule.require('electron').BrowserWindow.getAllWindows()
+      .forEach(window => window.webContents.setBackgroundThrottling(false)); true`);
     await waitFor(() => app.run('Boolean(document.querySelector(".projects"))'));
     assert.deepEqual(await app.run(`(() => {
       const icon = document.querySelector('.brand-icon');
@@ -262,6 +291,17 @@ async function verifyChatHistory(app, task) {
   try {
     const first = await open();
     const { app, main } = first;
+    const clickPage = index => app.run(`document.querySelectorAll('.sidebar nav button')[${index}].click()`);
+    for (const [index, label] of ['Central de agentes', 'Memórias', 'Especificações', 'Skills', 'Workflows'].entries()) {
+      await clickPage(index);
+      assert.deepEqual(await app.run(`Array.from(document.querySelectorAll('.sidebar nav [aria-current="page"]'))
+        .map(button => button.textContent.replace(/[0-9]+$/, '').trim())`), [label]);
+      if (index < 3) {
+        assert.equal(await app.run("document.querySelector('.content .ui-empty h2').textContent"), 'Selecione um projeto');
+      }
+    }
+    assert.equal(await app.run("document.querySelector('.workflow-editor .ui-empty h2').textContent"), 'Nenhum workflow salvo');
+    await clickPage(0);
     if (!windows) {
     await app.run('Array.from(document.querySelectorAll("nav button")).find(button => button.textContent.includes("Skills")).click()');
     await app.run(`(() => {
@@ -280,6 +320,8 @@ async function verifyChatHistory(app, task) {
       ipc.handle('harness:models', (_, project, driver) => driver === 'codex' ? [
         {id:'gpt-6.2-sol',label:'Sol',isDefault:true,efforts:['low','high']},
         {id:'gpt-6-luna',label:'Luna',efforts:['low','medium']},
+      ] : driver === 'antigravity' ? [
+        {id:'gemini-workflow-test',label:'Gemini Test',isDefault:true,efforts:['low','xhigh']},
       ] : [
         {id:'default',label:'Padrão',isDefault:true,efforts:['low','high']},
         {id:'claude-sonnet-test',label:'Sonnet',efforts:['low','high']},
@@ -299,13 +341,111 @@ async function verifyChatHistory(app, task) {
       if (status.error) throw new Error(status.error);
       return status.selected.includes('Alpha');
     });
+    const loadedIcon = (connection, selector, width) => waitFor(() => connection.run(`(() => {
+      const icon = document.querySelector(${JSON.stringify(selector)});
+      if (icon?.complete && icon.naturalWidth === ${width} && icon.getBoundingClientRect().width > 0) return icon.src;
+    })()`));
+    await loadedIcon(app, '.harness-logo.antigravity img', 180);
+    const codexIcon = await loadedIcon(app, '.harness-logo.codex img', 96);
+    assert.equal(await app.run("document.querySelector('.harness-logo.claude')?.textContent"), '✳');
     const chooseHarness = (name, connection = app) => connection.run('document.querySelector(".harness-logo.' + name + '").closest("button").click()');
     const fill = (selector, value, event = 'input') => app.run('(() => { const node = document.querySelector(' + JSON.stringify(selector) + '); Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node),"value").set.call(node,' + JSON.stringify(value) + '); node.dispatchEvent(new Event(' + JSON.stringify(event) + ',{bubbles:true})); })()');
-    async function verifyWorkflowUi(workflowUi) {
+    if (process.argv.includes('--ui-consistency-only')) {
+      const documents = path.join(alpha, 'openspec', 'changes', 'ui');
+      await fs.mkdir(documents, { recursive: true });
+      await Promise.all(['design.md', 'proposal.md'].map(name => fs.writeFile(path.join(documents, name), name)));
+      const selectorStyle = (parent, active) => app.run(`(() => {
+        const button = document.querySelector(${JSON.stringify(parent + ' button[aria-pressed="' + active + '"]')});
+        const style = getComputedStyle(button);
+        return [style.backgroundColor, style.borderColor, style.borderRadius, style.padding];
+      })()`);
+      await clickPage(2);
+      await waitFor(() => app.run("Boolean(document.querySelector('.specs .ui-selector'))"));
+      const pressedStyle = await selectorStyle('.specs .ui-selector', true);
+      const unpressedStyle = await selectorStyle('.specs .ui-selector', false);
+      assert.notDeepEqual(pressedStyle, unpressedStyle);
+      await app.run("document.querySelector('.specs .ui-selector button[aria-pressed=false]').click()");
+      assert.equal(await app.run("document.querySelector('.spec pre').textContent"), 'proposal.md');
+      await clickPage(1);
+      await waitFor(() => app.run("Boolean(document.querySelector('.memory-content .ui-selector'))"));
+      assert.deepEqual(await selectorStyle('.memory-content .ui-selector', true), pressedStyle);
+      assert.deepEqual(await selectorStyle('.memory-content .ui-selector', false), unpressedStyle);
+      await app.run("document.querySelector('.detailed-memory .memory-content-tabs:not(.ui-selector) button').click()");
+      assert.equal(await app.run("document.querySelector('.memory-editor .primary.ui-compact').textContent"), 'Salvar memória');
+      await fill('.memory-editor textarea', 'Memória de teste');
+      await app.run("document.querySelector('.memory-editor button[type=submit]').click()");
+      await waitFor(() => app.run("document.querySelector('.memory-document pre')?.textContent === 'Memória de teste'"));
+      await app.run("document.querySelector('.memory-manager summary').click()");
+      await verifyCancelDialog(app, '.memory-actions button:first-child', 'Zerar este contexto?');
+      await app.run("document.querySelector('.memory-actions button:first-child').click()");
+      await app.run("document.querySelector('dialog[open] .ui-danger').click()");
+      await waitFor(() => app.run("Boolean(document.querySelector('.trash-actions button:last-child'))"));
+      await verifyCancelDialog(app, '.trash-actions button:last-child', 'Excluir memória definitivamente?');
+      await app.run("document.querySelector('.trash-actions button:last-child').click()");
+      await app.run("document.querySelector('dialog[open] .ui-danger').click()");
+      await waitFor(() => app.run("document.querySelector('.memory-manager .ui-empty h2')?.textContent === 'Lixeira vazia'"));
+
+      await clickPage(3);
+      await fill('#github-skills-repo', 'invalid');
+      await app.run("document.querySelector('.github-skills-import button[type=submit]').click()");
+      await waitFor(() => app.run("Boolean(document.querySelector('.github-skills-import .ui-error [role=alert]'))"));
+      await main.run("process.mainModule.require('electron').dialog.showOpenDialog = async () => { throw Error('Falha de teste ao abrir pasta'); }; true");
+      await app.run("document.querySelector('.projects summary').click()");
+      await app.run("document.querySelector('.projects-menu > button').click()");
+      await waitFor(() => app.run("document.querySelector('.content .ui-error [role=alert]')?.textContent.includes('Falha de teste ao abrir pasta')"));
+      await app.run("document.querySelector('.content .ui-error button[aria-label=\"Fechar aviso\"]').click()");
+      assert(await app.run("!document.querySelector('.content > .ui-error')"));
+
+      await clickPage(4);
+      await app.run("document.querySelector('.workflow-editor .ui-empty button').click()");
+      await fill('.workflow-editor input', 'Workflow de teste');
+      await fill('.workflow-inspector input', 'Etapa de teste');
+      await fill('.workflow-inspector textarea', 'Instrução de teste');
+      await app.run("document.querySelector('.workflow-save .primary.ui-compact').click()");
+      await waitFor(() => app.run("Boolean(document.querySelector('.workflow-save .context-action'))"));
+      await verifyCancelDialog(app, '.workflow-save .context-action', 'Excluir workflow?');
+      await app.run("document.querySelector('.workflow-save .context-action').click()");
+      await app.run("document.querySelector('dialog[open] .ui-danger').click()");
+      await waitFor(() => app.run("document.querySelector('.workflow-editor .ui-empty h2')?.textContent === 'Nenhum workflow salvo'"));
+
+      await clickPage(0);
+      for (const provider of ['claude', 'codex']) {
+        await chooseHarness(provider);
+        await fill('#session-task', 'Teste de interface ' + provider);
+        await waitFor(() => app.run("document.querySelector('.launch .primary')?.disabled === false"));
+        await app.run("document.querySelector('.launch .primary').click()");
+        await verifySessionTitle(app, '.terminal-session-groups', provider, 'Teste de interface ' + provider);
+        assert.deepEqual(await selectorStyle('.conversation-views', true), pressedStyle);
+        assert.deepEqual(await selectorStyle('.conversation-views', false), unpressedStyle);
+        await app.run("document.querySelector('.conversation-views button[aria-pressed=false]').click()");
+        assert.equal(await app.run("document.querySelector('.conversation-views button[aria-pressed=true]').textContent.trim()"), 'Saída do CLI');
+        const remove = '.agent-tree .session-delete';
+        await verifyCancelDialog(app, remove, 'Excluir sessão permanentemente?');
+        await app.run(`document.querySelector(${JSON.stringify(remove)}).click()`);
+        await app.run("document.querySelector('dialog[open] .ui-danger').click()");
+        await waitFor(() => app.run(`!document.querySelector('dialog[open]') && !document.querySelector(${JSON.stringify(remove)})`));
+      }
+      await shutdown(first);
+      console.log('Claude e Codex: navegação, estados vazios, botões, alertas e confirmações padronizados.');
+      return;
+    }
+    async function verifyWorkflowUi(workflowUi, workflowMain) {
+      await workflowMain.run(`(() => {
+        const { ClaudeCodeDriver, CodexDriver, AntigravityDriver } = process.mainModule.require('./drivers.cjs');
+        for (const { prototype } of [ClaudeCodeDriver, CodexDriver, AntigravityDriver]) {
+          const detect = prototype.detectBinaryPath;
+          prototype.detectBinaryPath = function () {
+            if (globalThis.availableWorkflowProviders?.includes(this.id) === false) return null;
+            return this.id === 'antigravity' ? 'agy-fixture' : detect.call(this);
+          };
+        }
+      })()`);
+      await workflowUi.run("window.dispatchEvent(new Event('focus'))");
       const clickLabel = (selector, label) => workflowUi.run(`Array.from(document.querySelectorAll(${JSON.stringify(selector)}))
         .find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
       const fillWorkflowField = (selector, label, value, event = 'input') => workflowUi.run(`(() => {
-        const container = Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(label => label.firstChild.textContent === ${JSON.stringify(label)});
+        const container = Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(label =>
+          Array.from(label.childNodes).filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join('') === ${JSON.stringify(label)});
         const input = container.querySelector('input, select, textarea');
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)});
         input.dispatchEvent(new Event(${JSON.stringify(event)}, { bubbles: true }));
@@ -318,9 +458,80 @@ async function verifyChatHistory(app, task) {
       await clickLabel('.workflow-editor button', 'Adicionar etapa');
       await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Conferir');
       await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-check');
+      await clickLabel('.workflow-editor button', 'Adicionar etapa');
+      await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Revisar');
+      await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-review');
+      await fillWorkflowField('.workflow-editor label', 'Executar como', 'subagent', 'change');
+      const modelFields = '.workflow-model-fields';
+      const providerOptions = () => workflowUi.run(`Array.from(document.querySelector('${modelFields} select')?.options ?? [], option => option.value)`);
+      const selectProvider = provider => fillWorkflowField(`${modelFields} label`, 'Provedor', provider, 'change');
+      const modelSettings = () => workflowUi.run(`({
+        model: document.querySelector('${modelFields} input').value,
+        effort: document.querySelector('${modelFields} label:last-child select').value,
+      })`);
+      const providerSettings = {
+        claude: { model: 'claude-workflow-test', effort: 'low' },
+        codex: { model: 'codex-workflow-test', effort: 'high' },
+        antigravity: { model: 'gemini-workflow-test', effort: 'xhigh' },
+      };
+      await waitFor(async () => (await providerOptions()).join() === 'claude,codex,antigravity');
+      for (const [provider, catalogModel, otherModel, efforts] of [
+        ['claude', 'claude-haiku-test', 'gpt-6.2-sol', ['', 'low', 'medium']],
+        ['codex', 'gpt-6.2-sol', 'claude-haiku-test', ['', 'low', 'high']],
+        ['antigravity', 'gemini-workflow-test', 'gpt-6.2-sol', ['', 'low', 'xhigh']],
+      ]) {
+        await selectProvider(provider);
+        assert.equal(await workflowUi.run(`document.querySelectorAll('${modelFields} input').length`), 1);
+        assert.equal(await workflowUi.run(`document.querySelectorAll('${modelFields} select').length`), 2);
+        assert.deepEqual(await modelSettings(), { model: '', effort: '' });
+        const catalogHas = model => workflowUi.run(`Array.from(document.querySelector('${modelFields} input').list.options)
+          .some(option => option.value === ${JSON.stringify(model)})`);
+        await waitFor(() => catalogHas(catalogModel));
+        assert.equal(await catalogHas(otherModel), false);
+        await fillWorkflowField(`${modelFields} label`, 'Modelo', catalogModel);
+        assert.deepEqual(await workflowUi.run(`Array.from(document.querySelectorAll('${modelFields} select')[1].options, option => option.value)`), efforts);
+        await fillWorkflowField(`${modelFields} label`, 'Modelo', providerSettings[provider].model);
+        await fillWorkflowField(`${modelFields} label`, 'Esforço', providerSettings[provider].effort, 'change');
+      }
+      await selectProvider('claude');
+      assert.deepEqual(await modelSettings(), providerSettings.claude);
+      const refreshProviders = () => workflowUi.run("window.dispatchEvent(new Event('focus'))");
+      try {
+        for (const provider of ['codex', 'claude', 'antigravity']) {
+          await workflowMain.run(`globalThis.availableWorkflowProviders = [${JSON.stringify(provider)}]; true`);
+          await refreshProviders();
+          await waitFor(async () => (await providerOptions()).join() === provider);
+          assert.deepEqual(await modelSettings(), providerSettings[provider]);
+        }
+        await workflowMain.run('globalThis.availableWorkflowProviders = []; true');
+        await refreshProviders();
+        await waitFor(() => workflowUi.run("document.querySelector('.workflow-inspector .hint')?.textContent.includes('Nenhum provedor disponível')"));
+        assert.deepEqual(await providerOptions(), []);
+      } finally {
+        await workflowMain.run('delete globalThis.availableWorkflowProviders; true');
+      }
+      await refreshProviders();
+      await waitFor(async () => (await providerOptions()).join() === 'claude,codex,antigravity');
+      await clickLabel('.workflow-editor button', 'Adicionar etapa');
+      await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Consolidar');
+      await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-join');
+      const stepId = name => workflowUi.run(`Array.from(document.querySelectorAll('[data-step]'))
+        .find(item => item.querySelector('strong').textContent === ${JSON.stringify(name)}).dataset.step`);
+      const selectStep = name => workflowUi.run(`Array.from(document.querySelectorAll('[data-step] button'))
+        .find(item => item.querySelector('strong').textContent === ${JSON.stringify(name)}).click()`);
+      await selectStep('Conferir');
+      await fillWorkflowField('.workflow-editor label', 'Destino', await stepId('Consolidar'), 'change');
+      await selectStep('Preparar');
+      await fillWorkflowField('.workflow-editor label', 'Subagentes em paralelo', await stepId('Revisar'), 'change');
       assert.ok(await workflowUi.run('document.querySelector("[aria-label=\\"Diagrama do workflow\\"]").textContent.includes("Turno concluído")'));
+      assert.ok(await workflowUi.run('document.querySelector("[aria-label=\\"Diagrama do workflow\\"]").textContent.includes("Em paralelo")'));
       await clickLabel('.workflow-editor button', 'Salvar workflow');
       await waitFor(() => workflowUi.run('document.querySelector(".workflow-editor [role=status]")?.textContent === "Workflow salvo."'));
+      await selectStep('Revisar');
+      for (const provider of ['codex', 'claude', 'antigravity']) {
+        await selectProvider(provider);
+        assert.deepEqual(await modelSettings(), providerSettings[provider]);
+      }
       const workflowId = await workflowUi.run('window.arsenal.listWorkflows().then(items => items[0].id)');
       await clickLabel('.sidebar nav button', 'Central de agentes');
       for (const provider of ['claude', 'codex']) {
@@ -333,6 +544,11 @@ async function verifyChatHistory(app, task) {
         await waitFor(() => workflowUi.run('!document.querySelector(".launch .primary")?.disabled'));
         await workflowUi.run('document.querySelector(".launch .primary").click()');
         await waitFor(() => workflowUi.run(`document.querySelector('.conversation-history')?.textContent.includes(${JSON.stringify('Workflow stage: ui-start-' + provider)})`));
+        if (provider === 'codex') {
+          assert.equal(await loadedIcon(workflowUi, '.session-provider-icon.codex img', 96), codexIcon);
+        } else {
+          assert.equal(await workflowUi.run("document.querySelector('.session-provider-icon.claude')?.textContent"), '✳');
+        }
         await waitFor(() => workflowUi.run('!document.querySelector(".orchestrator-stop")'));
         await fillWorkflowField('.orchestrator-composer label', 'Workflow da próxima tarefa', workflowId, 'change');
         await workflowUi.run(`(() => {
@@ -342,17 +558,25 @@ async function verifyChatHistory(app, task) {
         })()`);
         await workflowUi.run('document.querySelector(".orchestrator-composer button[type=submit]").click()');
         await waitFor(() => workflowUi.run(`document.querySelector('.workflow-chat-status [data-status="completed"]')
-          && document.querySelector('.workflow-chat-status').textContent.includes('Etapa 2 · Conferir')`)).catch(async error => {
+          && document.querySelector('.workflow-chat-status').textContent.includes('Etapa 4 · Consolidar')`)).catch(async error => {
           const status = await workflowUi.run(`({ workflow: document.querySelector('.workflow-chat-status')?.textContent,
             input: document.querySelector('.orchestrator-composer')?.textContent,
             history: document.querySelector('.conversation-history')?.textContent.slice(-1000) })`);
           throw new Error(`${provider}: ${error.message}\n${JSON.stringify(status)}`);
         });
         assert.ok(await workflowUi.run(`document.querySelector('.conversation-history').textContent.includes('Workflow stage: ui-check')`));
+        assert.ok(await workflowUi.run(`document.querySelector('.conversation-history').textContent.includes('Workflow stage: ui-review')`));
+        const saved = await waitFor(() => workflowUi.run(`window.arsenal.snapshot()
+          .then(({ project, selection }) => window.arsenal.readContext(project, selection.contextId ?? 'geral'))
+          .then(context => context.agents.find(agent => agent.workflowChild && agent.driver === ${JSON.stringify(provider)} && agent.exitCode === 0))`));
+        assert.ok(saved.parentId);
+        assert.equal(saved.model, provider + '-workflow-test');
+        assert.equal(saved.effort, provider === 'claude' ? 'low' : 'high');
+        assert.equal(saved.delivery, undefined);
       }
     }
     if (process.argv.includes('--workflows-only')) {
-      await verifyWorkflowUi(app);
+      await verifyWorkflowUi(app, main);
       await shutdown(first);
       console.log('Claude e Codex: editor e chat do workflow verificados.');
       return;
@@ -463,8 +687,8 @@ async function verifyChatHistory(app, task) {
       await waitFor(() => app.run('document.querySelector(".conversation-approval")?.textContent.includes("mkdir test-example")'));
       assert.equal(await app.run('document.querySelector(".orchestrator-composer textarea").value'), 'Meu rascunho');
       await app.run('document.querySelector(".terminal-actions button").click()');
-      assert(await app.run('document.querySelector(".terminal-confirm")?.textContent.includes("aguardando execução")'));
-      await app.run('document.querySelector(".terminal-confirm button").click()');
+      assert(await app.run('document.querySelector("dialog.ui-confirm[open]")?.textContent.includes("aguardando execução")'));
+      await app.run('document.querySelector("dialog.ui-confirm[open] button").click()');
       await app.run('document.querySelector(".conversation-queue button").click()');
       await waitFor(() => app.run('!document.querySelector(".conversation-queue")'));
       assert.equal(await app.run('document.querySelector(".conversation-history").textContent.includes("Initial response from ' + parent + '")'), false);
@@ -793,9 +1017,9 @@ async function verifyChatHistory(app, task) {
       })()`));
       await app.send('Emulation.setEmulatedMedia', { features: [] });
       await app.run('Array.from(document.querySelectorAll(".terminal-actions button")).find(button => button.textContent.includes("Abrir no modo integrado")).click()');
-      assert(await app.run('document.querySelector(".terminal-confirm").textContent.includes('
+      assert(await app.run('document.querySelector("dialog.ui-confirm[open]").textContent.includes('
         + JSON.stringify(provider === 'claude' ? 'tentará continuar a conversa original' : 'buscará a conversa original') + ')'));
-      await app.run('document.querySelectorAll(".terminal-confirm button")[1].click()');
+      await app.run('document.querySelectorAll("dialog.ui-confirm[open] button")[1].click()');
       await waitFor(() => app.run('document.querySelector(".conversation-history")?.textContent.includes('
         + JSON.stringify(provider === 'claude' ? 'conversa retomada' : 'nova conversa com a memória') + ')'));
     }
@@ -861,7 +1085,7 @@ async function verifyChatHistory(app, task) {
         }
         if (hidden) {
           await app.run('Array.from(document.querySelectorAll(".terminal-actions button")).find(button => button.textContent.trim() === "Encerrar").click()');
-          await app.run('document.querySelector(".terminal-confirm button:last-child").click()');
+          await app.run('document.querySelector("dialog.ui-confirm[open] button.ui-danger").click()');
           await waitFor(() => app.run(`window.arsenal.snapshot().then(state => state.hiddenTerminals.includes(${JSON.stringify(id)}))`));
           await app.run('document.querySelector(".terminal-hidden").open = true');
         }
@@ -993,7 +1217,7 @@ async function verifyChatHistory(app, task) {
         ${JSON.stringify(`Launch defaults: ${preset.driver} ${preset.model} ${preset.effort}`)})`));
     }
     await approvalsIn(restarted.app, false);
-    await verifyWorkflowUi(restarted.app);
+    await verifyWorkflowUi(restarted.app, restarted.main);
     await shutdown(restarted);
     console.log('Claude e Codex: criação, seleção e acompanhamento visual do workflow.');
     console.log('Claude e Codex: aprovação global após reiniciar o app e trocar de projeto, além dos fluxos de fila, repasse e migração.');

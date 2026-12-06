@@ -1,10 +1,10 @@
 # Agent Arsenal Desktop
 
-Aplicação desktop local para iniciar sessões de Claude Code e Codex em um PTY, acompanhar terminais, consultar mudanças OpenSpec e descobrir skills por projeto, usuário e catálogo interno.
+Aplicação desktop local para iniciar sessões de Claude Code, Codex e Antigravity em um PTY, acompanhar terminais, consultar mudanças OpenSpec e descobrir skills por projeto, usuário e catálogo interno.
 
 ## Executar
 
-Requisitos: Node.js, npm e pelo menos um CLI (`claude` ou `codex`) instalado e autenticado no PATH. Instale as dependências com `npm install`, inicie o ambiente de desenvolvimento com `npm run dev` e selecione a pasta do projeto na interface. Para compilar o frontend, use `npm run build`; para gerar os pacotes da plataforma atual, use `npm run dist`. A compilação do `node-pty` pode exigir ferramentas nativas de compilação para a plataforma.
+Requisitos: Node.js, npm e pelo menos um CLI (`claude`, `codex` ou `agy`) instalado e autenticado no PATH. Instale as dependências com `npm install`, inicie o ambiente de desenvolvimento com `npm run dev` e selecione a pasta do projeto na interface. Para compilar o frontend, use `npm run build`; para gerar os pacotes da plataforma atual, use `npm run dist`. A compilação do `node-pty` pode exigir ferramentas nativas de compilação para a plataforma.
 
 O instalador Windows é NSIS. No Linux x64, dê permissão de execução ao arquivo com `chmod +x 'Agent Arsenal-0.5.4.AppImage'` e abra-o. Se a distribuição não tiver FUSE disponível, adicione `--appimage-extract-and-run` ao executar o arquivo.
 
@@ -18,15 +18,21 @@ As dependências transitivas `tar` e `minimatch` têm versões corrigidas fixada
 
 ## Sessões e permissões
 
-As sessões usam os CLIs locais e suas autenticações. No modo integrado, **Permitir e lembrar** registra a aprovação no perfil do Agent Arsenal e aprova automaticamente o mesmo comando, com os mesmos argumentos, quando o mesmo provedor voltar a solicitá-lo em qualquer projeto ou contexto. **Permitir uma vez** vale para a solicitação atual. O terminal nativo recebe as aprovações diretamente no CLI. Cada subagente usa um processo separado e não interativo (`claude -p` ou `codex exec`) com saída estruturada para que o aplicativo capture o repasse final. No Windows, atalhos npm reconhecidos são executados pelo Node.js com argumentos separados. As permissões e o sandbox são os configurados no CLI.
+As sessões usam os CLIs locais e suas autenticações. No modo integrado, **Permitir e lembrar** registra a aprovação no perfil do Agent Arsenal e aprova automaticamente o mesmo comando, com os mesmos argumentos, quando o mesmo provedor voltar a solicitá-lo em qualquer projeto ou contexto. **Permitir uma vez** vale para a solicitação atual. O terminal nativo recebe as aprovações diretamente no CLI. Cada subagente usa um processo separado e não interativo (`claude -p`, `codex exec` ou `agy -p`) com saída estruturada para que o aplicativo capture o repasse final. No Windows, atalhos npm reconhecidos são executados pelo Node.js com argumentos separados. As permissões e o sandbox são os configurados no CLI.
 
 No chat, **Limites da conta** mostra as janelas informadas pelo provedor, o saldo percentual e o horário de renovação. O Codex consulta a conta conectada periodicamente com o chat aberto e recebe atualizações durante a execução. O Claude Code fornece os limites por eventos do CLI durante as tarefas. O painel oferece um atalho para a página de uso da conta. Os contadores mostram os tokens da tarefa e o total registrado na conversa pelo Agent Arsenal, incluindo os tokens em cache informados pelo provedor.
+
+O Antigravity usa o login local do `agy`. O modo integrado usa `agy acp`, e o painel consulta `agy usage --json`. Use Antigravity CLI 1.5.25 ou posterior. No modo headless, operações que exigem confirmação são tratadas pelo CLI.
 
 ## Skills e especificações
 
 Em **Especificações → OpenSpec Brownfield**, use **Inicializar OpenSpec** para preparar um projeto existente. O aplicativo usa o CLI oficial que acompanha o pacote e copia somente a pasta gerada `openspec/`. Se o projeto ou sua raiz Git já tiver essa pasta, a inicialização é ignorada.
 
-Escolha uma skill no formulário **Inicie um agente** ou use **Skills → Usar em uma sessão**. Selecione Claude Code ou Codex, escolha o modo de sessão e informe a tarefa. O aplicativo combina a tarefa e as instruções no primeiro prompt da sessão interativa ou do subagente. Os workflows internos são instruções para o agente, sem dependência de serviços de terceiros.
+Escolha uma skill no formulário **Inicie um agente** ou use **Skills → Usar em uma sessão**. Selecione Claude Code, Codex ou Antigravity, escolha o modo de sessão e informe a tarefa. O aplicativo combina a tarefa e as instruções no primeiro prompt da sessão interativa ou do subagente. Os workflows internos são instruções para o agente, sem dependência de serviços de terceiros.
+
+No editor de **Workflows**, selecione **Subagente** em **Executar como** para abrir uma sessão vinculada ao orquestrador. O seletor **Provedor** exibe os CLIs detectados na máquina e permite editar o modelo e o esforço de cada um na mesma etapa. Durante a execução, o subagente usa o provedor do orquestrador e herda os valores dos campos que ficarem vazios.
+
+Em uma conexão, use **Subagentes em paralelo** para disparar outras etapas junto com o destino principal. Se as ramificações apontarem para uma mesma etapa, ela roda uma vez depois que os caminhos ativos chegarem a ela. Os subagentes compartilham a pasta do projeto. Ao configurar etapas paralelas que alteram arquivos, atribua arquivos diferentes a cada uma.
 
 Skills do projeto em `.arsenal/skills` têm prioridade sobre as do usuário em `~/.agent-arsenal/skills` e sobre o catálogo interno. Um `SKILL.md` usa o corpo Markdown como instruções. Um YAML pode fornecer o texto em `instructions` ou `prompt`. A biblioteca monitora alterações nesses arquivos.
 
@@ -50,7 +56,7 @@ Em **Gerenciar memória**, você pode zerar o contexto mantendo o grupo, excluir
 
 Na aba **Conversa** do orquestrador integrado ou de um subagente, use **Mensagens anteriores** para consultar as páginas do histórico salvo. **Voltar à conversa recente** retorna às mensagens mais novas. A navegação também está disponível ao selecionar uma sessão arquivada na árvore do contexto.
 
-Abra uma sessão **Orquestrador** na Central de agentes e use **Novo subagente** na árvore do contexto. Escolha Claude Code ou Codex para a tarefa delegada. O Agent Arsenal inicia o processo diretamente e registra o vínculo. O subagente recebe a tarefa, um resumo curto do projeto e do contexto e o repasse do orquestrador quando houver. O terminal do subagente exibe a saída sem entrada interativa.
+Abra uma sessão **Orquestrador** na Central de agentes e use **Novo subagente** na árvore do contexto. Escolha Claude Code, Codex ou Antigravity para a tarefa delegada. O Agent Arsenal inicia o processo diretamente e registra o vínculo. O subagente recebe a tarefa, um resumo curto do projeto e do contexto e o repasse do orquestrador quando houver. O terminal do subagente exibe a saída sem entrada interativa.
 
 O repasse final do subagente fica na atividade do contexto. Para levá-lo ao orquestrador, use **Continuar com a memória atualizada**. Os subagentes podem terminar mesmo depois que o terminal do orquestrador for fechado. Os processos compartilham a pasta do projeto, por isso convém delegar tarefas com escopos de edição distintos.
 

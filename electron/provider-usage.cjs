@@ -45,6 +45,21 @@ function mergeLimits(previous, windows, replace = false, updatedAt = Date.now())
   return [...merged.values()];
 }
 
+function antigravityLimits(payload) {
+  const groups = payload?.command?.data?.groups;
+  if (!Array.isArray(groups)) return [];
+  return groups.slice(0, 20).flatMap((group, index) => {
+    if (!Array.isArray(group?.buckets)) return [];
+    return group.buckets.slice(0, 20).flatMap(bucket => {
+      if (typeof bucket?.id !== 'string' || !bucket.id || !Number.isFinite(bucket.remaining_fraction)) return [];
+      const window = String(bucket.window ?? '').toLowerCase();
+      const minutes = /weekly|7[ _-]?(?:d|day)/.test(window) ? 10080 : /5[ _-]?(?:h|hour)/.test(window) ? 300 : undefined;
+      return [{ id: `agy:${index}:${bucket.id.slice(0, 80)}`, name: typeof bucket.name === 'string' ? bucket.name.slice(0, 80) : undefined,
+        remaining: percentage(bucket.remaining_fraction * 100), resetsAt: timestamp(Math.floor(Date.parse(bucket.reset_time) / 1000)), minutes }];
+    });
+  });
+}
+
 const claudeFields = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
 
 function wireTokens(usage, fields) {
@@ -92,6 +107,10 @@ function trackWorkerUsage(driver, { nativeTotal, resumed = false } = {}, publish
   return {
     event(event) {
       if (driver === 'claude') claude(event);
+      else if (driver === 'antigravity' && event.event === 'result') {
+        const total = tokenCount(event.result?.usage?.total_tokens);
+        if (total !== undefined) notify(total);
+      }
       else if (event.type === 'turn.completed') {
         const total = wireTokens(event.usage, ['input_tokens', 'output_tokens']);
         if (total !== undefined) this.codex(total);
@@ -108,4 +127,4 @@ function trackWorkerUsage(driver, { nativeTotal, resumed = false } = {}, publish
   };
 }
 
-module.exports = { tokenSnapshot, claudeLimits, codexLimits, mergeLimits, trackWorkerUsage };
+module.exports = { tokenSnapshot, claudeLimits, codexLimits, antigravityLimits, mergeLimits, trackWorkerUsage };

@@ -14,10 +14,6 @@
 }
 .session-delete:not(:disabled):hover, .terminal-hidden .session-delete:not(:disabled):hover { background: #49302b; }
 .session-delete:disabled { opacity: .45; }
-.session-delete-dialog { display: grid; gap: 14px; padding: 20px; }
-.session-delete-dialog h2 { margin: 0; }
-.session-delete-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-.session-delete-actions .session-delete-confirm { color: #ffd5ce; border-color: #885951; background: #49302b; }
 .agent-open {
   display: flex; width: 100%; align-items: center; gap: 10px; text-align: left; border: 1px solid #354039;
   color: #dfebde; background: #222c25; padding: 8px 10px; border-radius: 6px; font-size: 12px;

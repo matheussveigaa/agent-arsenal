@@ -3,13 +3,16 @@ const { randomUUID } = require('node:crypto');
 const { configuredArgs, reportedModel } = require('./models.cjs');
 const { startWorker } = require('./worker-transport.cjs');
 const { approvalAdapter } = require('./approval-adapters.cjs');
-const { workflowSummary, nextWorkflowStep, finishWorkflow } = require('./workflows.cjs');
+const { workflowSummary, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch } = require('./workflows.cjs');
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
-  usage = {}, workflow, saveWorkflow }) {
+  usage = {}, workflow, saveWorkflow, launchWorkflowChild }) {
   const events = new EventEmitter();
   const queue = [];
   let worker;
+  const children = new Set();
+  const workers = () => [worker, ...children].filter(Boolean);
+  const stopWorkers = () => workers().forEach(active => { active.resume(); active.kill(); });
   let running = false;
   let closing = false;
   let paused = false;
@@ -20,7 +23,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
 
   function state() {
     return {
-      running, queued: queue.length, approvals: worker?.approvals() ?? [], questions: worker?.questions() ?? [],
+      running, queued: queue.length, approvals: workers().flatMap(active => active.approvals()), questions: workers().flatMap(active => active.questions()),
       configuration, effective, changingModel, workflow: workflowSummary(workflow),
       pendingMessages: queue.filter(turn => !turn.handoff && !turn.change && !turn.workflow && !turn.workflowControl).map(({ id, message, images }) =>
         ({ id, message, ...(images?.length ? { imageCount: images.length } : {}) })),
@@ -39,6 +42,40 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     activity('notice', `${name} · ${step} · ${text}`);
   }
 
+  async function runWorkflowChild(run, step, settings) {
+    const options = { model: step.models?.[driver.id]?.model ?? settings.model, effort: step.models?.[driver.id]?.effort ?? settings.effort };
+    const { prompt, images } = workflowInput(run, step);
+    let child;
+    let done;
+    try {
+      const start = () => {
+        if (closing || interrupted) throw new Error('Execução interrompida.');
+        const args = configuredArgs(driver.getPromptArgs(prompt, driver.id === 'claude' ? randomUUID() : undefined), driver.id, options);
+        const adapter = approvalAdapter(driver.id, { args, cwd, configuration: options, prompt, images });
+        child = startWorker(command, [...prefix, ...adapter.args], cwd, driver, adapter, commandApprovals);
+        children.add(child);
+        child.onApproval(() => events.emit('state'));
+        child.onLimits((windows, replace) => events.emit('limits', windows, replace));
+        done = new Promise(resolve => child.onExit(result => resolve({ step, result, interrupted: closing || interrupted })));
+        return child;
+      };
+      if (launchWorkflowChild) await launchWorkflowChild({ name: `${run.name} · ${step.name}`, message: run.message, options, start });
+      else start();
+      const outcome = await done;
+      if (outcome.result.report) {
+        activity('notice', `${run.name} · ${step.name} · Resultado do subagente`);
+        activity('assistant', outcome.result.report);
+      }
+      return outcome;
+    } catch (error) {
+      activity('error', `${run.name} · ${step.name} · ${error.message}`);
+      return { step, result: { exitCode: 125, report: '' }, interrupted: closing || interrupted };
+    } finally {
+      children.delete(child);
+      events.emit('state');
+    }
+  }
+
   async function drain() {
     if (running || closing) return;
     running = true;
@@ -50,6 +87,10 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       events.emit('state');
       let result = { exitCode: 125, report: '' };
       let dispatched = false;
+      const batch = activeWorkflow?.pending && workflowBatch(activeWorkflow);
+      const mainStep = batch && batch.find(step => step.execution !== 'subagent');
+      let childResults = [];
+      let mainInterrupted = false;
       try {
         if (workflowControl === 'cancel') {
           await checkpoint(finishWorkflow(workflow, 'cancelled'));
@@ -57,112 +98,122 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           continue;
         }
         const settings = change?.configuration ?? configuration;
-        if (change && settings.model === configuration.model) {
-          if (settings.effort !== configuration.effort) {
+        if (change && (settings.model === configuration.model || (driver.id === 'antigravity' && !nativeId))) {
+          if (settings.model !== configuration.model || settings.effort !== configuration.effort) {
             await change.save(settings, nativeId);
+            effective = { model: settings.model === configuration.model ? effective.model : undefined };
             configuration = settings;
-            effective = { model: effective.model };
           }
           change.resolve();
           continue;
         }
         if (start && await start() === false) continue;
-        const { prompt, images } = change ? await change.prepare() : input;
+        const { prompt, images } = change && driver.id !== 'antigravity' ? await change.prepare()
+          : mainStep ? workflowInput(activeWorkflow, mainStep) : input;
         if (activeWorkflow) {
           await checkpoint({ ...activeWorkflow, status: 'running', uncertain: true });
         }
         if (closing || interrupted) {
-          if (activeWorkflow) await checkpoint({ ...activeWorkflow, status: 'interrupted', uncertain: false });
+          if (activeWorkflow) await checkpoint({ ...activeWorkflow, status: 'interrupted' });
           change?.reject(new Error('Troca de modelo interrompida.'));
           if (finish) await finish('pending');
           if (closing) break;
           continue;
         }
-        const resumeId = change ? undefined : nativeId;
-        const freshId = change && driver.id === 'claude' ? randomUUID() : newIdentity;
-        const args = resumeId
-          ? driver.getResumeArgs({ nativeId: resumeId, background: true, prompt })
-          : driver.getPromptArgs(prompt, freshId);
-        const baseArgs = handoff || (change && driver.id === 'claude') ? driver.reportOnlyArgs(args) : args;
-        const configured = configuredArgs(baseArgs, driver.id, settings);
-        const adapter = !handoff && approvalAdapter(driver.id, { args: configured, cwd, configuration: settings,
-          nativeId: resumeId, prompt, images, bootstrap: Boolean(change), reportOnlyArgs: args => driver.reportOnlyArgs(args) });
-        const recorded = usage.total;
-        const previousNativeTotal = change ? undefined : usage.nativeTotal;
-        worker = startWorker(command, [...prefix, ...(adapter ? adapter.args : configured)], cwd, driver, adapter, commandApprovals,
-          { resumed: Boolean(resumeId), nativeTotal: previousNativeTotal });
-        dispatched = true;
-        if (!change) {
-          usage = { total: recorded, nativeTotal: previousNativeTotal };
-          events.emit('usage', usage);
+        if (batch) {
+          if (turn.initial) events.emit('activity', { kind: 'user', text: message, images: activeWorkflow.images });
+          for (const step of batch) activity('notice', `${activeWorkflow.name} · ${step.name} · ${step.execution === 'subagent' ? 'Subagente iniciado' : 'Etapa iniciada'}`);
+          childResults = batch.filter(step => step.execution === 'subagent').map(step => runWorkflowChild(activeWorkflow, step, settings));
         }
-        let measured;
-        worker.onUsage(({ current, nativeTotal }) => {
-          measured = { current, nativeTotal, total: current === undefined ? recorded : (recorded ?? 0) + current };
+        if (!batch || mainStep) {
+          const resumeId = change ? undefined : nativeId;
+          const freshId = change && driver.id === 'claude' ? randomUUID() : newIdentity;
+          const args = resumeId
+            ? driver.getResumeArgs({ nativeId: resumeId, background: true, prompt })
+            : driver.getPromptArgs(prompt, freshId);
+          const baseArgs = handoff || (change && driver.id === 'claude') ? driver.reportOnlyArgs(args) : args;
+          const configured = configuredArgs(baseArgs, driver.id, settings);
+          const adapter = !handoff && approvalAdapter(driver.id, { args: configured, cwd, configuration: settings,
+            nativeId: change && driver.id === 'antigravity' ? nativeId : resumeId,
+            prompt, images, bootstrap: Boolean(change), reportOnlyArgs: args => driver.reportOnlyArgs(args) });
+          const recorded = usage.total;
+          const previousNativeTotal = change ? undefined : usage.nativeTotal;
+          worker = startWorker(command, [...prefix, ...(adapter ? adapter.args : configured)], cwd, driver, adapter, commandApprovals,
+            { resumed: Boolean(resumeId), nativeTotal: previousNativeTotal });
+          dispatched = true;
           if (!change) {
-            usage = measured;
+            usage = { total: recorded, nativeTotal: previousNativeTotal };
             events.emit('usage', usage);
           }
-        });
-        worker.onLimits((windows, replace) => events.emit('limits', windows, replace));
-        events.emit('data', '\r\n' + (change ? '[Transferindo contexto para a nova sessão]' : label) + '\r\n');
-        if (activeWorkflow) {
-          if (turn.initial) events.emit('activity', { kind: 'user', text: message, images });
-          workflowNotice(activeWorkflow, turn.continuation ? `Início após ${activeWorkflow.event}` : 'Etapa iniciada');
-        } else if (!change) events.emit('activity', { kind: handoff ? 'handoff' : 'user', text: message, source, images });
-        worker.onData(data => events.emit('data', data));
-        worker.onActivity(part => { if (!change || part.kind === 'error') events.emit('activity', part); });
-        worker.onApproval(() => events.emit('state'));
-        if (!change) worker.onPreview(() => events.emit('preview'));
-        let candidateId;
-        let candidateModel = {};
-        worker.onIdentity(id => {
-          if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return;
-          if (change) { candidateId = id; return; }
-          nativeId = id;
-          events.emit('identity', id);
-        });
-        worker.onModel((model, effort) => {
-          const observed = reportedModel(model, effort);
-          if (change) candidateModel = observed;
-          else {
-            effective = { model: observed.model ?? effective.model, effort: observed.effort ?? effective.effort };
-            events.emit('state');
+          let measured;
+          worker.onUsage(({ current, nativeTotal }) => {
+            measured = { current, nativeTotal, total: current === undefined ? recorded : (recorded ?? 0) + current };
+            if (!change) {
+              usage = measured;
+              events.emit('usage', usage);
+            }
+          });
+          worker.onLimits((windows, replace) => events.emit('limits', windows, replace));
+          events.emit('data', '\r\n' + (change ? '[Transferindo contexto para a nova sessão]' : label) + '\r\n');
+          if (activeWorkflow && !batch) {
+            if (turn.initial) events.emit('activity', { kind: 'user', text: message, images });
+            workflowNotice(activeWorkflow, turn.continuation ? `Início após ${activeWorkflow.event}` : 'Etapa iniciada');
+          } else if (!activeWorkflow && !change) events.emit('activity', { kind: handoff ? 'handoff' : 'user', text: message, source, images });
+          worker.onData(data => events.emit('data', data));
+          worker.onActivity(part => { if (!change || part.kind === 'error') events.emit('activity', part); });
+          worker.onApproval(() => events.emit('state'));
+          if (!change) worker.onPreview(() => events.emit('preview'));
+          let candidateId;
+          let candidateModel = {};
+          worker.onIdentity(id => {
+            if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return;
+            if (change) { candidateId = id; return; }
+            nativeId = id;
+            events.emit('identity', id);
+          });
+          worker.onModel((model, effort) => {
+            const observed = reportedModel(model, effort);
+            if (change) candidateModel = observed;
+            else {
+              effective = { model: observed.model ?? effective.model, effort: observed.effort ?? effective.effort };
+              events.emit('state');
+            }
+          });
+          if (paused) worker.pause();
+          let timeout;
+          try {
+            if (change) timeout = setTimeout(() => worker.kill(), 120000);
+            result = await new Promise(resolve => worker.onExit(value => { mainInterrupted = interrupted || closing; resolve(value); }));
+          } finally {
+            clearTimeout(timeout);
           }
-        });
-        if (paused) worker.pause();
-        let timeout;
-        try {
-          if (change) timeout = setTimeout(() => worker.kill(), 120000);
-          result = await new Promise(resolve => worker.onExit(resolve));
-        } finally {
-          clearTimeout(timeout);
-        }
-        if (change) {
-          if (interrupted || closing) throw new Error('Troca de modelo interrompida.');
-          if (result.exitCode !== 0 || !candidateId || candidateId === nativeId) {
-            throw new Error('O provedor não concluiu a transferência para uma nova sessão.');
+          if (mainStep && result.exitCode === 0 && !mainInterrupted) activity('notice', `${activeWorkflow.name} · ${mainStep.name} · Turno concluído`);
+          if (change) {
+            if (interrupted || closing) throw new Error('Troca de modelo interrompida.');
+            if (result.exitCode !== 0 || !candidateId || candidateId === nativeId) {
+              throw new Error('O provedor não concluiu a transferência para uma nova sessão.');
+            }
+            await change.save(settings, candidateId);
+            configuration = settings;
+            nativeId = candidateId;
+            usage = measured ?? { total: recorded };
+            events.emit('usage', usage);
+            effective = candidateModel;
+            activity('notice', 'Nova sessão iniciada com ' + (effective.model ?? settings.model ?? 'o modelo padrão do provedor') + '.');
+            change.resolve();
+          } else if (interrupted) {
+            activity('notice', 'Execução interrompida.');
+          } else if (result.exitCode !== 0) {
+            const message = 'O turno terminou com código de saída ' + result.exitCode + '.';
+            events.emit('data', '\r\n[' + message + ']\r\n');
+            activity('error', message);
           }
-          await change.save(settings, candidateId);
-          configuration = settings;
-          nativeId = candidateId;
-          usage = measured ?? { total: recorded };
-          events.emit('usage', usage);
-          effective = candidateModel;
-          activity('notice', 'Nova sessão iniciada com ' + (effective.model ?? settings.model ?? 'o modelo padrão do provedor') + '.');
-          change.resolve();
-        } else if (interrupted) {
-          activity('notice', 'Execução interrompida.');
-        } else if (result.exitCode !== 0) {
-          const message = 'O turno terminou com código de saída ' + result.exitCode + '.';
-          events.emit('data', '\r\n[' + message + ']\r\n');
-          activity('error', message);
         }
       } catch (error) {
         change?.reject(error);
         events.emit('data', '\r\n[Falha ao iniciar o turno: ' + error.message + ']\r\n');
         activity('error', 'Falha ao iniciar o turno. ' + error.message);
-        if (activeWorkflow && !dispatched) {
+        if (activeWorkflow && !dispatched && !childResults.length) {
           workflow = { ...activeWorkflow, status: 'interrupted', uncertain: activeWorkflow.uncertain,
             event: 'Falha ao salvar ou iniciar a etapa' };
           events.emit('state');
@@ -178,7 +229,9 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       }
       if (activeWorkflow) {
         try {
-          const next = nextWorkflowStep(activeWorkflow, result, interrupted || closing, nativeId);
+          const results = await Promise.all(childResults);
+          if (mainStep) results.unshift({ step: mainStep, result, interrupted: mainInterrupted || (!dispatched && (interrupted || closing)) });
+          const next = batch ? nextWorkflowBatch(activeWorkflow, results) : nextWorkflowStep(activeWorkflow, result, interrupted || closing, nativeId);
           await checkpoint(next);
           workflowNotice(activeWorkflow, next.status === 'interrupted' ? 'Etapa interrompida' : next.event);
           if (next.status === 'ready') {
@@ -262,12 +315,12 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     onPreview: callback => subscribe('preview', callback),
     preview: () => worker?.preview() ?? emptyPreview,
     state,
-    decide: (id, allowed, remember) => !closing && !interrupted && worker?.decide(id, allowed, remember),
-    answer: (id, answers) => !closing && !interrupted && worker?.answer(id, answers),
+    decide: (id, allowed, remember) => !closing && !interrupted && workers().some(active => active.decide(id, allowed, remember)),
+    answer: (id, answers) => !closing && !interrupted && workers().some(active => active.answer(id, answers)),
     interrupt() {
       if (!running || interrupted || closing) return;
       interrupted = true;
-      if (worker) { worker.resume(); worker.kill(); }
+      stopWorkers();
     },
     write(data) { if (data.includes('\x03')) this.interrupt(); },
     resize() {},
@@ -278,8 +331,8 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       closing = true;
       for (const turn of queue) turn.change?.reject(new Error('A sessão foi encerrada.'));
       queue.length = 0;
-      if (worker) { worker.resume(); worker.kill(); }
-      else if (!running) queueMicrotask(() => events.emit('exit', { exitCode: 0 }));
+      stopWorkers();
+      if (!running) queueMicrotask(() => events.emit('exit', { exitCode: 0 }));
     },
   };
 }

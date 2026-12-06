@@ -1,5 +1,6 @@
 const { codexInitializeRequest } = require('./models.cjs');
 const { codexLimits } = require('./provider-usage.cjs');
+const { antigravityAdapter } = require('./antigravity-acp.cjs');
 
 function promptsOf(questions, claude) {
   if (!Array.isArray(questions) || !questions.length || questions.length > 16) return;
@@ -291,5 +292,5 @@ function codex({ cwd, configuration, nativeId, prompt, images = [], bootstrap, r
   };
 }
 
-const adapters = { claude, codex };
+const adapters = { claude, codex, antigravity: options => antigravityAdapter({ ...options, showFileChange, editPreview }) };
 module.exports = { approvalAdapter: (id, options) => Object.hasOwn(adapters, id) ? adapters[id](options) : undefined };

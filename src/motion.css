@@ -51,11 +51,6 @@ nav button:not(.selected):hover, .tabs button:hover { background-color: #273129;
 .terminal-actions { display: flex; gap: 8px; }
 .terminal-body { height: clamp(320px, 43vh, 620px); transition: height 200ms ease-out; }
 .expanded .terminal-body { height: clamp(460px, 72vh, 1000px); }
-.brownfield { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; padding: 18px; margin-bottom: 16px; }
-.brownfield-body { flex: 1 1 260px; min-width: 0; }
-.brownfield h2 { margin: 0 0 6px; }
-.brownfield code { display: block; margin-top: 6px; color: #b4c6b4; font-size: 11px; overflow-wrap: anywhere; }
-.brownfield .primary { width: auto; margin: 0; padding-inline: 16px; }
 .skill-apply, .session-skill {
   border: 1px solid #435545;
   border-radius: 6px;

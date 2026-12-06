@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import './session-models.css';
 
 export type HarnessModel = {
@@ -13,13 +13,20 @@ export type SessionModel = { model?: string; effort?: string };
 type ModelPreference = SessionModel & { automatic?: boolean };
 type SessionDefaults = { driver: string; models: Record<string, ModelPreference> };
 const defaultsKey = 'arsenal.sessionDefaults';
+const codexIcon = new URL('./codex-icon.png', import.meta.url).href;
+const antigravityIcon = new URL('./antigravity-icon.svg', import.meta.url).href;
+export const providerIcons: Record<string, ReactNode> = {
+  claude: '✳',
+  codex: <img src={codexIcon} alt="" className="provider-logo-image" />,
+  antigravity: <img src={antigravityIcon} alt="" className="provider-logo-image" />,
+};
 
 export function useSessionDefaults() {
   const [defaults, setDefaults] = useState<SessionDefaults>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(defaultsKey) ?? 'null') as Partial<SessionDefaults> | null;
       return {
-        driver: saved?.driver === 'codex' ? 'codex' : 'claude',
+        driver: saved?.driver && Object.hasOwn(providerIcons, saved.driver) ? saved.driver : 'claude',
         models: saved?.models ?? {},
       };
     } catch {
@@ -44,7 +51,7 @@ export function useSessionDefaults() {
   };
 }
 
-const levelLabels: Record<string, string> = {
+export const levelLabels: Record<string, string> = {
   none: 'Nenhum', minimal: 'Mínimo', low: 'Baixo', medium: 'Médio',
   high: 'Alto', xhigh: 'Muito alto', max: 'Máximo', ultra: 'Ultra',
 };
@@ -75,11 +82,7 @@ export function recommendModel(prompt: string, models: HarnessModel[], hasSkill:
   return { reason: 'Escopo aberto. Usando a configuração do harness.' };
 }
 
-export function useSessionModels({ workspace, driver, binary, visible, subagent, prompt, hasSkill, preference, savePreference }: {
-  workspace: string | null; driver: string; binary: string | null | undefined; visible: boolean;
-  subagent: boolean; prompt: string; hasSkill: boolean;
-  preference?: ModelPreference; savePreference: (value: ModelPreference) => void;
-}) {
+export function useHarnessModelCatalog(workspace: string | null, driver: string, binary: string | null | undefined, visible: boolean) {
   const key = JSON.stringify([workspace, driver, binary]);
   const [catalog, setCatalog] = useState<{ key: string; models: HarnessModel[] }>();
   const [revision, setRevision] = useState(0);
@@ -95,8 +98,16 @@ export function useSessionModels({ workspace, driver, binary, visible, subagent,
   }, [workspace, binary, driver, visible, key, catalog, revision]);
 
   const result = catalog?.key === key ? catalog.models : undefined;
-  const models = result ?? [];
-  const loading = Boolean(workspace && binary && !result);
+  function refresh() { setCatalog(undefined); setRevision(value => value + 1); }
+  return { models: result ?? [], loading: Boolean(workspace && binary && !result), refresh };
+}
+
+export function useSessionModels({ workspace, driver, binary, visible, subagent, prompt, hasSkill, preference, savePreference }: {
+  workspace: string | null; driver: string; binary: string | null | undefined; visible: boolean;
+  subagent: boolean; prompt: string; hasSkill: boolean;
+  preference?: ModelPreference; savePreference: (value: ModelPreference) => void;
+}) {
+  const { models, loading, refresh } = useHarnessModelCatalog(workspace, driver, binary, visible);
   const standard = models.find(model => model.isDefault);
   const automatic = subagent && (!preference || preference.automatic === true);
   const suggestion = automatic && models.length ? recommendModel(prompt, models, hasSkill) : undefined;
@@ -116,7 +127,6 @@ export function useSessionModels({ workspace, driver, binary, visible, subagent,
       : value.effort && next?.efforts.includes(value.effort) ? value.effort : undefined;
     savePreference({ model: id || undefined, effort });
   }
-  function refresh() { setCatalog(undefined); setRevision(value => value + 1); }
 
   function fields(disabled: boolean) {
     if (!workspace || !binary) return null;

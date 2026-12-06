@@ -123,7 +123,7 @@ function ConversationModel({ session, conversation, openPanel, closePanel }: {
   const label = background ? subagentModelLabel(session) : active + (activeEffort ? ' · esforço ' + activeEffort : '');
   const editable = Boolean(!background && conversation?.configuration && !session.archived && session.exitCode === undefined);
   const selected = models?.find(model => draft?.model ? model.id === draft.model : model.isDefault);
-  const levels = selected?.efforts ?? (session.driver === 'claude'
+  const levels = selected?.efforts ?? (session.driver !== 'codex'
     ? ['low', 'medium', 'high', 'xhigh', 'max']
     : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 
@@ -459,7 +459,7 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
     </details>}
     {queueError && <p className="conversation-note error" role="alert">{queueError}</p>}
     <div className="conversation-toolbar">
-      <div className="conversation-views" role="group" aria-label="Visualização da sessão">
+      <div className="conversation-views ui-selector" role="group" aria-label="Visualização da sessão">
         <button type="button" aria-pressed={!raw} onClick={() => showRaw(false)}><MessageSquare size={14}/> Conversa</button>
         <button type="button" aria-pressed={raw} onClick={() => showRaw(true)}><TerminalSquare size={14}/> Saída do CLI</button>
       </div>

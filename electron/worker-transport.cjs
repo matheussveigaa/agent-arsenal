@@ -51,7 +51,7 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
     for (const part of update?.parts ?? (update ? [update] : [])) output(part.output, part.kind, part.final);
   }
   const io = {
-    event: publish,
+    event(event) { usage.event(event); publish(event); },
     output,
     usage: usage.codex,
     limits: (windows, replace = false) => events.emit('limits', windows, replace),

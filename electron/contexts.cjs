@@ -21,6 +21,7 @@ const windowsRenameRetries = [20, 40, 80, 160, 250, 350, 500, 750];
 const temporaryWindowsErrors = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 function deliveryOf(entry) {
+  if (entry.workflowChild) return;
   if (entry.delivery === 'sending' && entry.deliveryInstance !== instance) return 'failed';
   if (entry.delivery) return entry.delivery;
   if (entry.mode === 'background-subagent' && runId.test(entry.parentId ?? '') && entry.exitCode === 0
@@ -253,12 +254,14 @@ async function getContext(project, id, scope) {
         result: typeof entry.result === 'string' ? entry.result.slice(0, 8000) : '',
         task: typeof entry.task === 'string' ? entry.task.slice(0, 500) : '',
         title: typeof entry.title === 'string' ? entry.title.slice(0, 500) : undefined,
-        driver: entry.driver === 'codex' || entry.driver === 'claude' ? entry.driver : entry.agent === 'OpenAI Codex' ? 'codex' : entry.agent === 'Claude Code' ? 'claude' : null,
+    driver: ['codex', 'claude', 'antigravity'].includes(entry.driver) ? entry.driver
+      : entry.agent === 'OpenAI Codex' ? 'codex' : entry.agent === 'Claude Code' ? 'claude' : entry.agent === 'Antigravity' ? 'antigravity' : null,
         skillName: typeof entry.skillName === 'string' ? entry.skillName : undefined,
         model: typeof entry.model === 'string' ? entry.model.slice(0, 160) : undefined,
         effort: typeof entry.effort === 'string' ? entry.effort.slice(0, 12) : undefined,
         effective: entry.effective && reportedModel(entry.effective.model, entry.effective.effort),
         integrated: entry.integrated === true,
+        workflowChild: entry.workflowChild === true,
         delivery: deliveryOf(entry),
         nativeId: typeof entry.nativeId === 'string' && nativeIdPattern.test(entry.nativeId) ? entry.nativeId : undefined,
         exitCode: Number.isInteger(entry.exitCode) ? entry.exitCode : undefined,
@@ -459,7 +462,7 @@ async function startRun(project, id, run) {
     }),
     finish: (exitCode, result = '', interrupted = false) => serialize(async () => {
       Object.assign(entry, { exitCode, result: result.slice(0, 8000), interrupted, endedAt: new Date().toISOString() });
-      if (entry.parentId && exitCode === 0 && result.trim()) entry.delivery = 'pending';
+      if (entry.parentId && !entry.workflowChild && exitCode === 0 && result.trim()) entry.delivery = 'pending';
       await write(file, JSON.stringify(entry, null, 2));
     }),
   };

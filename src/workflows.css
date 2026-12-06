@@ -30,8 +30,9 @@
 .workflow-step-actions h2 { display: flex; align-items: center; gap: 6px; margin: 0 auto 0 0; }
 .workflow-transition { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; padding: 8px 0; border-top: 1px solid #333e35; }
 .workflow-transition > label { flex: 1 1 95px; }
+.workflow-parallel { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.workflow-parallel > label { flex: 1 1 150px; }
 .workflow-transition-arrow { align-self: center; transform: rotate(-90deg); color: #a9d67d; }
-.workflow-save .primary { width: auto; margin: 0; }
 .workflow-chat-picker { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; }
 .workflow-chat-picker select { width: auto; max-width: 75%; margin: 0; padding: 4px 6px; }
 .workflow-chat-status { padding: 7px 12px; background: #1e2922; border-bottom: 1px solid #384b3d; }

@@ -112,7 +112,7 @@
   font-size: 12px;
 }
 .terminal-jump:hover { background: #355037; border-color: #91bd7c; }
-.terminal-search, .terminal-clipboard, .terminal-confirm {
+.terminal-search, .terminal-clipboard {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -129,7 +129,7 @@
   padding: 4px 6px;
 }
 .terminal-search span, .terminal-hidden, .conversation-queue { font-size: 11px; }
-.terminal-find, .terminal-search button, .terminal-clipboard button, .terminal-confirm button,
+.terminal-find, .terminal-search button, .terminal-clipboard button,
 .terminal-hidden button, .conversation-queue button, .cli-diagnostics button {
   color: #d3e0d3;
   background: #262d29;
@@ -147,7 +147,5 @@
 .conversation-queue li { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .conversation-queue li span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .conversation-queue li button { flex-shrink: 0; }
-.terminal-confirm { flex-wrap: wrap; }
-.terminal-confirm p { flex: 1 1 13em; }
 .cli-diagnostics { margin-top: 8px; overflow-wrap: anywhere; }
 .cli-diagnostics p { font-size: 11px; margin-top: 4px; }

@@ -6,8 +6,8 @@ export function CliDiagnostics({ driver }: { driver: string }) {
   const [result, setResult] = useState<CliDiagnostic>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const name = driver === 'claude' ? 'Claude Code' : 'Codex';
-  const login = driver === 'claude' ? 'claude auth login' : 'codex login';
+  const { name, login } = driver === 'antigravity' ? { name: 'Antigravity', login: 'agy' }
+    : driver === 'claude' ? { name: 'Claude Code', login: 'claude auth login' } : { name: 'Codex', login: 'codex login' };
 
   async function check() {
     setLoading(true);

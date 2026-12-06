@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const pty = require('node-pty');
 const chokidar = require('chokidar');
-const { ClaudeCodeDriver, CodexDriver } = require('./drivers.cjs');
+const { ClaudeCodeDriver, CodexDriver, AntigravityDriver, antigravityQuotaArgs } = require('./drivers.cjs');
+const { trackAntigravityTerminal } = require('./antigravity-terminal.cjs');
 const { SkillRegistry, getWorkspaceSpecs } = require('./registry.cjs');
 const { importGithubSkills } = require('./github-skills.cjs');
 const { resolveSkills, buildSkillRequest } = require('./session-skills.cjs');
@@ -20,7 +21,7 @@ const { readProjectInstructions } = require('./project-instructions.cjs');
 const { validateMessageImages } = require('./message-images.cjs');
 const { conversationLog } = require('./conversation-log.cjs');
 const { openConversationLink } = require('./conversation-links.cjs');
-const { tokenSnapshot, codexLimits, mergeLimits } = require('./provider-usage.cjs');
+const { tokenSnapshot, codexLimits, antigravityLimits, mergeLimits } = require('./provider-usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./workflows.cjs');
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.agentarsenal.desktop');
@@ -33,7 +34,7 @@ let quitReady = false;
 const projectStore = () => projects ??= createProjectStore(app.getPath('userData'));
 const commandApprovals = createCommandApprovals(app.getPath('userData'));
 const workflowStore = createWorkflowStore(app.getPath('userData'));
-const drivers = { claude: new ClaudeCodeDriver(), codex: new CodexDriver() };
+const drivers = { claude: new ClaudeCodeDriver(), codex: new CodexDriver(), antigravity: new AntigravityDriver() };
 const emit = event => { if (window && !window.isDestroyed()) window.webContents.send('arsenal:event', event); };
 const registry = new SkillRegistry(() => emit({ type: 'workspace-changed' }), path.join(app.getPath('userData'), 'github-skills'));
 const contextChanged = () => emit({ type: 'context-changed' });
@@ -404,7 +405,8 @@ ipcMain.handle('agent:resume', async (_, options) => {
     }
     if (activeMemoryRuns.has(options.id)) throw new Error('A gravação da sessão anterior ainda está sendo concluída.');
     const previous = await memory.readAgent(contextStorage, options.contextId, options.id);
-    const driver = previous.driver || (previous.agent === 'OpenAI Codex' ? 'codex' : previous.agent === 'Claude Code' ? 'claude' : '');
+    if (previous.workflowChild) throw new Error('Retome esta etapa pelo workflow do orquestrador.');
+    const driver = previous.driver || Object.values(drivers).find(candidate => candidate.displayName === previous.agent)?.id;
     if (previous.mode === 'background-subagent' && previous.exitCode === 0) throw new Error('O subagente já foi concluído.');
     const background = previous.mode === 'background-subagent';
     if (switchToIntegrated && !background && driver === 'codex' && !previous.nativeId) {
@@ -567,11 +569,12 @@ ipcMain.handle('harness:models', async (_, expected, id) => {
   return binary ? modelCatalog(driver, binary, expected) : [];
 });
 
-async function launchSession(options, directory, contextStorage, restore) {
+async function launchSession(options, directory, contextStorage, restore, workflowChild) {
   if (shuttingDown) throw new Error('O aplicativo está sendo encerrado.');
   const driver = Object.hasOwn(drivers, options.driver) ? drivers[options.driver] : null;
   if (!driver) throw new Error('Harness inválido.');
-  const binary = await driver.detectBinaryPath(); if (!binary) throw new Error(`Nenhuma instalação acessível de ${driver.displayName} foi encontrada.`);
+  const binary = workflowChild ? undefined : await driver.detectBinaryPath();
+  if (!workflowChild && !binary) throw new Error(`Nenhuma instalação acessível de ${driver.displayName} foi encontrada.`);
   const background = options.mode === 'background-subagent';
   const integrated = !background && options.integrated === true;
   const contextId = options.contextId ?? 'geral';
@@ -588,29 +591,36 @@ async function launchSession(options, directory, contextStorage, restore) {
   const id = restore && !background ? restore.previous.id : crypto.randomUUID();
   const mode = background ? 'background-subagent' : 'interactive';
   const previousId = restore?.previous.id ?? id;
-  const context = await memory.getContext(contextStorage, contextId, { sessionId: previousId, parentId: parentRecord?.id });
+  const context = workflowChild ? { id: contextId }
+    : await memory.getContext(contextStorage, contextId, { sessionId: previousId, parentId: parentRecord?.id });
   const previousTask = restore?.previous.task;
   const request = restore?.fresh && previousTask && !background
     ? 'Esta sessão reabre a memória da tarefa anterior: ' + previousTask + '. Aguarde a próxima instrução.'
     : restore && background ? 'Retome a tarefa a seguir. Confira o trabalho já registrado e o estado atual dos arquivos antes de repetir ações.\n' + buildSkillRequest(task, skills)
     : buildSkillRequest(task, skills);
-  const instructions = await readProjectInstructions(directory);
-  const prompt = memory.buildContextPrompt(context, id, request, { parent: parentRecord, previousId, instructions, limit: 16000 });
+  const prompt = workflowChild ? '' : memory.buildContextPrompt(context, id, request, {
+    parent: parentRecord, previousId, instructions: await readProjectInstructions(directory), limit: 16000,
+  });
   if (prompt.length > 16000 || prompt.includes('\0')) throw new Error('Reduza o tamanho da tarefa, da skill ou do AGENTS.md para iniciar a sessão.');
   const savedIdentity = restore?.previous.nativeId;
   const nativeResume = restore && !restore.fresh && (savedIdentity || (!background && !integrated && driver.id === 'codex'));
-  const newIdentity = driver.id === 'claude' && !nativeResume ? (restore ? crypto.randomUUID() : id) : undefined;
+  const newIdentity = !workflowChild && driver.id === 'claude' && !nativeResume ? (restore ? crypto.randomUUID() : id) : undefined;
   const configuration = launchOptions(restore?.previous ?? options, driver.id);
-  const baseArgs = nativeResume
+  const baseArgs = workflowChild ? [] : nativeResume
     ? driver.getResumeArgs({ nativeId: savedIdentity, background, prompt })
     : background ? driver.getPromptArgs(prompt, newIdentity) : driver.getInteractiveArgs(prompt, newIdentity);
   const args = integrated ? [] : configuredArgs(baseArgs, driver.id, configuration);
   const isShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
   let command = binary; let commandArgs = args;
-  if (isShim && (args.length || integrated)) {
+  if (isShim) {
     // Pass task and skill text as argv to Node, without routing it through cmd.exe.
-    ({ command, commandArgs } = await driver.getNpmShimInvocation(binary, args));
-  } else if (isShim) { command = process.env.ComSpec || 'cmd.exe'; commandArgs = ['/d', '/s', '/c', `"${binary}"`]; }
+    try { ({ command, commandArgs } = await driver.getNpmShimInvocation(binary, args)); }
+    catch (error) {
+      if (args.length || integrated) throw error;
+      command = process.env.ComSpec || 'cmd.exe';
+      commandArgs = ['/d', '/s', '/c', `"${binary}"`];
+    }
+  }
   if (background && !parentAvailable()) throw new Error('O orquestrador foi encerrado. Selecione outro para continuar.');
   const previousUsage = tokenSnapshot(restore?.previous.usage);
   const usage = { total: integrated ? previousUsage.total : undefined, current: integrated ? previousUsage.current : undefined,
@@ -628,7 +638,8 @@ async function launchSession(options, directory, contextStorage, restore) {
   const run = await memory.startRun(contextStorage, context.id, {
     id, agent: driver.displayName, driver: driver.id, mode, task: task || previousTask || '',
     ...configuration, usage, title,
-    integrated, nativeId: nativeResume ? savedIdentity : integrated ? undefined : newIdentity, parentId: parentRecord?.id,
+    integrated, workflowChild: workflowChild ? true : undefined,
+    nativeId: nativeResume ? savedIdentity : integrated ? undefined : newIdentity, parentId: parentRecord?.id,
     parentName: parentRecord?.name,
     skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName,
     skills: skills.length ? skills.map(({ id, scope }) => ({ id, scope })) : restore?.previous.skills,
@@ -638,7 +649,7 @@ async function launchSession(options, directory, contextStorage, restore) {
   const complete = async (code, report) => {
     try {
       await run.finish(code, report, Boolean(record?.interrupted) && (!background || code !== 0));
-      if (background && code === 0 && report?.trim() && parent?.handoffQueue) {
+      if (background && !workflowChild && code === 0 && report?.trim() && parent?.handoffQueue) {
         void queueHandoffs(parentRecord.id, parent).catch(error => console.warn('Handoff queue:', error.message));
       }
     } catch (error) {
@@ -651,18 +662,29 @@ async function launchSession(options, directory, contextStorage, restore) {
     }
   };
   let terminal;
+  let identityTracker;
   let record;
   try {
     if (background && !parentAvailable()) throw new Error('O orquestrador foi encerrado. Selecione outro para continuar.');
-    terminal = background
+    if (!background && !integrated && driver.id === 'antigravity') {
+      identityTracker = trackAntigravityTerminal(process.execPath, { ...process.env, TERM: 'xterm-256color' }, async nativeId => {
+        await run.identity(nativeId);
+        contextChanged();
+      });
+    }
+    terminal = workflowChild ? workflowChild.start() : background
       ? startWorker(command, commandArgs, directory, driver, undefined, undefined,
         { resumed: Boolean(nativeResume), nativeTotal: usage.nativeTotal })
       : integrated
         ? startOrchestrator({ command, prefix: commandArgs, cwd: directory, driver,
           configuration, nativeId: nativeResume ? savedIdentity : undefined, newIdentity, commandApprovals, usage,
-          workflow, saveWorkflow: run.workflow })
-        : pty.spawn(command, commandArgs, { name: 'xterm-256color', cols: 100, rows: 30, cwd: directory, env: { ...process.env, TERM: 'xterm-256color' } });
+          workflow, saveWorkflow: run.workflow,
+          launchWorkflowChild: child => launchSession({ ...child.options, driver: driver.id, mode: 'background-subagent',
+            contextId, parentId: id, prompt: child.name }, directory, contextStorage, undefined, child) })
+        : pty.spawn(command, [...(identityTracker?.args ?? []), ...commandArgs], { name: 'xterm-256color', cols: 100, rows: 30,
+          cwd: directory, env: identityTracker?.env ?? { ...process.env, TERM: 'xterm-256color' } });
   } catch (error) {
+    await identityTracker?.close();
     await complete(125);
     throw error;
   }
@@ -719,7 +741,7 @@ async function launchSession(options, directory, contextStorage, restore) {
     record.logTimer ??= setTimeout(() => void record.saveOutput(), 750);
     updated();
   });
-  if (driver.id === 'codex' && record.conversation) {
+  if (['codex', 'antigravity'].includes(driver.id) && record.conversation && command) {
     let lastProbe = 0;
     record.refreshLimits = () => {
       const lastUpdate = Math.max(lastProbe, ...(record.limits ?? []).map(limit => limit.updatedAt));
@@ -727,7 +749,17 @@ async function launchSession(options, directory, contextStorage, restore) {
         || Date.now() - lastUpdate < 55000) return;
       lastProbe = Date.now();
       const previous = record.limits;
-      const adapter = {
+      const agy = driver.id === 'antigravity';
+      const adapter = agy ? {
+        start() {},
+        receive(reply, io) {
+          if (reply.status === 'SUCCESS') {
+            io.limits(antigravityLimits(reply), true);
+            io.finish(0);
+          } else io.finish(1);
+          return true;
+        },
+      } : {
         start: io => io.send(codexInitializeRequest()),
         receive(reply, io) {
           if (reply.id === 1 && reply.result) {
@@ -741,7 +773,7 @@ async function launchSession(options, directory, contextStorage, restore) {
         },
       };
       const prefix = isShim ? commandArgs.slice(0, 1) : [];
-      const probe = startWorker(command, [...prefix, 'app-server'], directory, driver, adapter);
+      const probe = startWorker(command, [...prefix, ...(agy ? antigravityQuotaArgs : ['app-server'])], directory, driver, adapter);
       record.quotaProbe = probe;
       const timeout = setTimeout(() => probe.kill(), 8000);
       probe.onLimits((windows, replace) => {
@@ -758,7 +790,7 @@ async function launchSession(options, directory, contextStorage, restore) {
     record.logTimer ??= setTimeout(() => void record.saveOutput(), 750);
     updated();
   };
-  if (background) append({ kind: 'user', text: memory.archiveOutput(task) });
+  if (background) append({ kind: 'user', text: memory.archiveOutput(workflowChild?.message || task) });
   if (record.conversation) terminal.onActivity(append);
   terminal.onIdentity?.(nativeId => void run.identity(nativeId).catch(error => console.warn('Session identity:', error.message)));
   if (background) terminal.onModel((model, effort) => {
@@ -795,7 +827,7 @@ async function launchSession(options, directory, contextStorage, restore) {
     record.quotaProbe?.kill();
     record.exitCode = exitCode ?? (signal ? 128 + signal : 1);
     if (background) updated();
-    void record.saveOutput().then(() => complete(record.exitCode, report)).finally(resolveFinished);
+    void Promise.all([identityTracker?.close(), record.saveOutput()]).then(() => complete(record.exitCode, report)).finally(resolveFinished);
     flushTerminal(id, record);
   });
   if (integrated) {

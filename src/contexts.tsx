@@ -3,10 +3,11 @@ import { BookOpen, Clipboard, Layers3, Plus, Search } from 'lucide-react';
 import './contexts.css';
 import type { Delivery } from './orchestrator';
 import type { SessionModel } from './session-models';
+import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from './ui';
 
 export type ContextSummary = { id: string; name: string };
 type Run = { id: string; agent: string; mode: string; parentId?: string; task: string; exitCode?: number; live: boolean; interrupted: boolean; handoff: string; result: string; integrated?: boolean };
-export type SavedAgent = Omit<Run, 'handoff' | 'result'> & { driver: string | null; title?: string; skillName?: string; model?: string; effort?: string; effective?: SessionModel; parentName?: string; nativeResume: boolean; delivery?: Delivery };
+export type SavedAgent = Omit<Run, 'handoff' | 'result'> & { driver: string | null; title?: string; skillName?: string; model?: string; effort?: string; effective?: SessionModel; parentName?: string; nativeResume: boolean; delivery?: Delivery; workflowChild?: boolean };
 export type ContextMemory = ContextSummary & { location: string; notes: string; projectNotes: string; runs: Run[]; agents: SavedAgent[] };
 export type AgentArchive = { output: string; result: string; handoff: string; record: string };
 export type MemoryAction = 'reset-context' | 'delete-context' | 'clear-project';
@@ -142,7 +143,7 @@ export function MemoryLibrary({ project, groups, selected, select, memory }: {
   const [query, setQuery] = useState('');
   const filter = query.trim().toLocaleLowerCase('pt-BR');
   const visible = groups.filter(group => group.name.toLocaleLowerCase('pt-BR').includes(filter));
-  if (!project) return <div className="info-banner">Selecione um projeto para consultar suas memórias.</div>;
+  if (!project) return <ProjectRequired/>;
   return <div className="memory-library">
     <aside className="panel memory-index" aria-label="Contextos do projeto">
       <h2><Layers3 size={16}/> Contextos</h2>
@@ -153,7 +154,9 @@ export function MemoryLibrary({ project, groups, selected, select, memory }: {
       <ul>{visible.map(group => <li key={group.id}>
         <button type="button" aria-pressed={group.id === selected} onClick={() => select(group.id)}>{group.name}</button>
       </li>)}</ul>
-      {!visible.length && <p>{filter ? 'Nenhum contexto encontrado.' : 'Carregando contextos…'}</p>}
+      {!visible.length && (filter
+        ? <p role="status">Nenhum contexto encontrado. Tente outro termo de busca.</p>
+        : <p role="status">Carregando contextos…</p>)}
     </aside>
     {memory
       ? <MemoryPanel key={project + ':' + memory.id} project={project} memory={memory} detailed/>
@@ -206,11 +209,13 @@ export function HandoffEditor({ project, contextId, id, initialText, close }: {
       <textarea id={editorId} autoFocus value={text} disabled={saving} onChange={event => setText(event.target.value)}/>
       <p>{text.length} / 1.500 caracteres</p>
     </> : !error && <p role="status">Carregando repasse…</p>}
-    <button className="context-action" disabled={saving || text === undefined || text.length > 1500}>
-      {saving ? 'Salvando…' : 'Salvar repasse'}
-    </button>
-    <button className="context-action" type="button" disabled={saving} onClick={() => close()}>Cancelar</button>
-    {error && <p role="alert">{error}</p>}
+    <div className="ui-actions">
+      <button type="submit" className="primary ui-compact" disabled={saving || text === undefined || text.length > 1500}>
+        {saving ? 'Salvando…' : 'Salvar repasse'}
+      </button>
+      <button className="context-action" type="button" disabled={saving} onClick={() => close()}>Cancelar</button>
+    </div>
+    {error && <ErrorAlert>{error}</ErrorAlert>}
   </form>;
 }
 
@@ -244,8 +249,8 @@ function AgentMemoryContent({ project, contextId, id }: { project: string; conte
   const tab = selection ?? (archive?.handoff ? 'handoff' : archive?.result ? 'result' : archive?.output ? 'output' : 'record');
   const view = archiveViews[tab];
   return <>
-    <div className="memory-content-tabs" role="group" aria-label="Conteúdo da sessão">
-      {(Object.keys(archiveViews) as (keyof AgentArchive)[]).map(key => <button key={key} type="button" className="context-action"
+    <div className="memory-content-tabs ui-selector" role="group" aria-label="Conteúdo da sessão">
+      {(Object.keys(archiveViews) as (keyof AgentArchive)[]).map(key => <button key={key} type="button"
         aria-pressed={key === tab} onClick={() => setSelection(key)}>{archiveViews[key].title}</button>)}
     </div>
     {error ? <p role="alert">{error}</p> : !archive ? <p role="status">Carregando sessão…</p> :
@@ -269,10 +274,10 @@ function MemoryContent({ project, memory }: { project: string; memory: ContextMe
   const agent = memory.agents.find(item => item.id === agentId);
   return <section className="memory-content" aria-label="Conteúdo da memória">
     <h3>Conteúdo salvo</h3>
-    <div className="memory-content-tabs" role="group" aria-label="Arquivos de memória">
-      <button type="button" className="context-action" aria-pressed={source === 'context'} onClick={() => setSource('context')}>Notas do contexto</button>
-      <button type="button" className="context-action" aria-pressed={source === 'project'} onClick={() => setSource('project')}>Notas do projeto</button>
-      <button type="button" className="context-action" aria-pressed={source === 'agent'} onClick={() => setSource('agent')}>Sessões</button>
+    <div className="memory-content-tabs ui-selector" role="group" aria-label="Arquivos de memória">
+      <button type="button" aria-pressed={source === 'context'} onClick={() => setSource('context')}>Notas do contexto</button>
+      <button type="button" aria-pressed={source === 'project'} onClick={() => setSource('project')}>Notas do projeto</button>
+      <button type="button" aria-pressed={source === 'agent'} onClick={() => setSource('agent')}>Sessões</button>
     </div>
     {source === 'context' && <MemoryDocument filename="memory.md" text={memory.notes} empty="Ainda não há notas salvas neste contexto."/>}
     {source === 'project' && <MemoryDocument filename="project-context.md" text={memory.projectNotes} empty="Ainda não há notas gerais salvas neste projeto."/>}
@@ -366,9 +371,11 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
     {editor && editor.kind !== 'handoff' && <form className="memory-editor" onSubmit={event => { event.preventDefault(); void save(); }}>
       <label htmlFor={editorId}>{editor.kind === 'context' ? 'Memória do contexto' : 'Memória geral do projeto — revise e resuma antes de salvar'}</label>
       <textarea id={editorId} autoFocus maxLength={8000} value={editor.text} disabled={busy} onChange={event => setEditor({ ...editor, text: event.target.value })}/>
-      <button className="context-action" disabled={busy}>{saving ? 'Salvando…' : 'Salvar memória'}</button>
-      <button type="button" className="context-action" disabled={busy} onClick={() => { setEditor(null); setError(''); }}>Cancelar</button>
-      {error && <p role="alert">{error}</p>}
+      <div className="ui-actions">
+        <button type="submit" className="primary ui-compact" disabled={busy}>{saving ? 'Salvando…' : 'Salvar memória'}</button>
+        <button type="button" className="context-action" disabled={busy} onClick={() => { setEditor(null); setError(''); }}>Cancelar</button>
+      </div>
+      {error && <ErrorAlert>{error}</ErrorAlert>}
     </form>}
     <div className="context-runs">
       <h3>Atividade recente</h3>
@@ -408,6 +415,7 @@ function MemoryManager({ project, memory }: { project: string; memory: ContextMe
   const [trash, setTrash] = useState<TrashItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
   const active = memory.runs.some(run => run.live);
   const canClearContext = Boolean(memory.notes || memory.runs.length);
 
@@ -419,7 +427,7 @@ function MemoryManager({ project, memory }: { project: string; memory: ContextMe
         const items = await window.arsenal.listTrash(project);
         if (mounted) setTrash(items);
       } catch (error) {
-        if (mounted) setMessage(error instanceof Error ? error.message : String(error));
+        if (mounted) setError(error instanceof Error ? error.message : String(error));
       }
     };
     void load();
@@ -432,13 +440,14 @@ function MemoryManager({ project, memory }: { project: string; memory: ContextMe
   async function perform(action: () => Promise<void>, success: string) {
     setBusy(true);
     setMessage('');
+    setError('');
     try {
       await action();
       setPending(null);
       setPurging(null);
       setMessage(success);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : String(error));
+      setError(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
     }
@@ -446,6 +455,7 @@ function MemoryManager({ project, memory }: { project: string; memory: ContextMe
 
   function confirmArchive(action: MemoryAction) {
     setPurging(null);
+    setError('');
     setPending(action);
   }
 
@@ -457,30 +467,31 @@ function MemoryManager({ project, memory }: { project: string; memory: ContextMe
       <button className="context-action" disabled={busy || !memory.projectNotes} onClick={() => confirmArchive('clear-project')}>{archiveLabels['clear-project']}</button>
     </div>
     {active && <p>Encerre as sessões deste contexto para zerar ou excluir sua memória.</p>}
-    {pending && <div className="memory-confirm">
-      <p>{pending === 'clear-project'
+    {pending && <ConfirmDialog title={archiveLabels[pending] + '?'} confirm={archiveLabels[pending]}
+      busy={busy} error={error} onCancel={() => { setPending(null); setError(''); }}
+      onConfirm={() => void perform(() => window.arsenal.archiveMemory(project, memory.id, pending), 'Memória movida para a lixeira local.')}>
+      {pending === 'clear-project'
         ? 'As notas compartilhadas do projeto irão para a lixeira local.'
         : pending === 'reset-context'
           ? 'Notas, atividade e repasses irão para a lixeira local. O grupo continuará disponível.'
-          : 'O grupo, suas notas e seu histórico irão para a lixeira local.'}</p>
-      <button className="context-action" disabled={busy} onClick={() => void perform(() => window.arsenal.archiveMemory(project, memory.id, pending), 'Memória movida para a lixeira local.')}>Confirmar</button>
-      <button className="context-action" disabled={busy} onClick={() => setPending(null)}>Cancelar</button>
-    </div>}
+          : 'O grupo, suas notas e seu histórico irão para a lixeira local.'}
+    </ConfirmDialog>}
     <h3>Lixeira local</h3>
-    {trash.length === 0 ? <p>Nenhuma memória na lixeira.</p> : <ul className="memory-trash">
+    {trash.length === 0 ? <EmptyState title="Lixeira vazia">Memórias movidas para a lixeira aparecem aqui.</EmptyState> : <ul className="memory-trash">
       {trash.map(item => <li key={item.id}>
         <div><strong>{item.name}</strong><small>{new Date(item.removedAt).toLocaleString('pt-BR')}</small></div>
         <div className="trash-actions">
           <button className="context-action" disabled={busy} onClick={() => void perform(() => window.arsenal.restoreMemory(project, item.id), 'Memória restaurada.')}>Restaurar</button>
-          <button className="context-action" disabled={busy} onClick={() => { setPending(null); setPurging(item); }}>Excluir definitivamente</button>
+          <button className="context-action" disabled={busy} onClick={() => { setError(''); setPurging(item); }}>Excluir definitivamente</button>
         </div>
       </li>)}
     </ul>}
-    {purging && <div className="memory-confirm">
-      <p>Excluir “{purging.name}” definitivamente? A recuperação pela lixeira ficará indisponível.</p>
-      <button className="context-action" disabled={busy} onClick={() => void perform(() => window.arsenal.purgeMemory(project, purging.id), 'Item excluído definitivamente.')}>Confirmar exclusão</button>
-      <button className="context-action" disabled={busy} onClick={() => setPurging(null)}>Cancelar</button>
-    </div>}
+    {purging && <ConfirmDialog title="Excluir memória definitivamente?" confirm="Excluir definitivamente"
+      busy={busy} error={error} onCancel={() => { setPurging(null); setError(''); }}
+      onConfirm={() => void perform(() => window.arsenal.purgeMemory(project, purging.id), 'Item excluído definitivamente.')}>
+      A memória “{purging.name}” será apagada e não poderá ser restaurada pela lixeira.
+    </ConfirmDialog>}
+    {error && !pending && !purging && <ErrorAlert>{error}</ErrorAlert>}
     {message && <p role="status">{message}</p>}
   </details>;
 }

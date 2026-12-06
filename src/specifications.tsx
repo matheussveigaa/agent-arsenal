@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { FileText, RefreshCw } from 'lucide-react';
+import { ErrorAlert, ProjectRequired } from './ui';
 
 type SpecFile = { name: string; content: string; truncated: boolean };
 type Change = { name: string; files: SpecFile[] };
@@ -17,8 +18,8 @@ function Documents({ files }: { files: SpecFile[] }) {
   const file = files.find(item => item.name === selected) ?? files[0];
   if (!file) return <p>Nenhum documento nesta mudança.</p>;
   return <>
-    <div className="spec-links" style={{ flexWrap: 'wrap' }}>
-      {files.map(item => <button type="button" key={item.name} className={item === file ? 'on' : ''}
+    <div className="ui-selector" role="group" aria-label="Documentos da especificação">
+      {files.map(item => <button type="button" key={item.name}
         aria-pressed={item === file} onClick={() => setSelected(item.name)}>{item.name}</button>)}
     </div>
     <pre>{file.content}</pre>
@@ -55,7 +56,7 @@ export function Specifications({ workspace, emptyContent }: { workspace: string 
     return () => { active = false; unsubscribe(); };
   }, [workspace, revision]);
 
-  if (!workspace) return <div className="info-banner">Selecione a pasta do workspace ou de um projeto.</div>;
+  if (!workspace) return <ProjectRequired/>;
   return <div className="specs">
     <div className="context-switcher-head">
       <p>{groups && (groups.length === 1 ? '1 projeto com OpenSpec' : groups.length + ' projetos com OpenSpec')}</p>
@@ -64,7 +65,7 @@ export function Specifications({ workspace, emptyContent }: { workspace: string 
       </button>
     </div>
     {loading && !groups && <p role="status">Procurando especificações no workspace…</p>}
-    {error && <p role="alert">{error}</p>}
+    {error && <ErrorAlert>{error}</ErrorAlert>}
     {!loading && !error && groups?.length === 0 && emptyContent}
     {groups?.map((group, index) => <details className="panel spec" key={group.directory} open={index === 0 || undefined}>
       <summary><strong>{group.name}</strong> · <code>{group.relativePath}</code></summary>

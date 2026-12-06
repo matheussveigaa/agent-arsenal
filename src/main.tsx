@@ -18,9 +18,10 @@ import { emptyComposerDraft, OrchestratorComposer, OrchestratorView, useConversa
   type ComposerDraft, type Conversation, type ConversationPreview, type SessionActivity } from './orchestrator';
 import { CliDiagnostics, type CliDiagnostic } from './cli-diagnostics';
 import { findTerminalMatches, TerminalSearch } from './terminal-search';
-import { useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from './session-models';
+import { providerIcons, useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from './session-models';
 import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from './contexts';
 import { WorkflowEditor, type Workflow } from './workflows';
+import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from './ui';
 
 type Harness = { id: string; name: string; path: string | null };
 type Skill = { id: string; name: string; description: string; category: string; scope: string; usable: boolean; repository?: string };
@@ -217,6 +218,14 @@ function Terminal({ session, active, host }: { session: Session; active: boolean
     {active && clipboardError && <p role="alert">{clipboardError}</p>}
   </div>;
 }
+const navigation = [
+  { id: 'workspace', label: 'Central de agentes', Icon: TerminalSquare },
+  { id: 'memory', label: 'Memórias', Icon: BookOpen },
+  { id: 'specs', label: 'Especificações', Icon: Layers3 },
+  { id: 'skills', label: 'Skills', Icon: Blocks },
+  { id: 'workflows', label: 'Workflows', Icon: GitFork },
+];
+
 function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>(empty); const [page, setPage] = useState('workspace');
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
@@ -262,6 +271,25 @@ function App() {
       if (event.type === 'session-error') setError(event.text || 'Falha de comunicação com o terminal.');
     });
   }, []);
+  useEffect(() => {
+    if (page !== 'workflows') return;
+    let revision = 0;
+    const refreshHarnesses = async () => {
+      const requested = ++revision;
+      try {
+        const { harnesses } = await window.arsenal.snapshot();
+        if (requested === revision) setSnapshot(current => ({ ...current, harnesses }));
+      } catch (error) {
+        if (requested === revision) setError(String(error));
+      }
+    };
+    void refreshHarnesses();
+    window.addEventListener('focus', refreshHarnesses);
+    return () => {
+      revision++;
+      window.removeEventListener('focus', refreshHarnesses);
+    };
+  }, [page]);
   useEffect(() => {
     contexts.selectProject(snapshot.selection.contextId);
     setActive(snapshot.selection.agentId ?? '');
@@ -380,7 +408,8 @@ function App() {
     project: snapshot.project!, contextId: contexts.selected, task: agent.task, skillName: agent.skillName, model: agent.model, effort: agent.effort,
     effective: agent.effective,
     parentId: agent.parentId, parentName: agent.parentName ?? (agent.parentId ? names.get(agent.parentId) : undefined),
-    exitCode: agent.exitCode, interrupted: agent.interrupted, archived: true, nativeResume: agent.nativeResume,
+    exitCode: agent.exitCode, interrupted: agent.interrupted, archived: true, nativeResume: agent.nativeResume, workflowChild: agent.workflowChild,
+    live: agent.workflowChild && agent.live,
   }));
   const contextSessions = [...openSessions, ...history];
   const hiddenTerminals = new Set(snapshot.hiddenTerminals);
@@ -523,7 +552,7 @@ function App() {
       setClosing(previous => previous.filter(item => item !== id));
     }
   }
-  const launchForm = <section className="panel launch"><div className="panel-heading"><div><div className="section-kicker">01 / NOVA SESSÃO</div><h2>Inicie um agente</h2>{currentContext && <p className="terminal-context-name">Contexto: {currentContext.name}</p>}</div><div className="icon-box"><Plus size={18}/></div></div><label>HARNESS</label><div className="harnesses">{snapshot.harnesses.map(h => <button key={h.id} className={`harness ${driver === h.id ? 'chosen' : ''}`} onClick={() => setDriver(h.id)}><span className={`harness-logo ${h.id}`}>{h.id === 'claude' ? '✳' : '◉'}</span><span><strong>{h.name}</strong><small><i className={h.path ? 'available' : ''}/>{h.path ? 'Disponível' : 'Não encontrado'}</small></span>{driver === h.id && <CheckCircle2 size={16}/>}</button>)}</div><CliDiagnostics key={driver} driver={driver}/><label>TIPO DE SESSÃO</label><div className="switch"><button disabled={delegateModal} className={!subagent ? 'on' : ''} onClick={() => setSubagent(false)}>Orquestrador</button><button className={subagent ? 'on' : ''} onClick={() => setSubagent(true)}>Subagente</button></div>
+  const launchForm = <section className="panel launch"><div className="panel-heading"><div><div className="section-kicker">01 / NOVA SESSÃO</div><h2>Inicie um agente</h2>{currentContext && <p className="terminal-context-name">Contexto: {currentContext.name}</p>}</div><div className="icon-box"><Plus size={18}/></div></div><label>HARNESS</label><div className="harnesses">{snapshot.harnesses.map(h => <button key={h.id} className={`harness ${driver === h.id ? 'chosen' : ''}`} onClick={() => setDriver(h.id)}><span className={`harness-logo ${h.id}`}>{providerIcons[h.id]}</span><span><strong>{h.name}</strong><small><i className={h.path ? 'available' : ''}/>{h.path ? 'Disponível' : 'Não encontrado'}</small></span>{driver === h.id && <CheckCircle2 size={16}/>}</button>)}</div><CliDiagnostics key={driver} driver={driver}/><label>TIPO DE SESSÃO</label><div className="switch"><button disabled={delegateModal} className={!subagent ? 'on' : ''} onClick={() => setSubagent(false)}>Orquestrador</button><button className={subagent ? 'on' : ''} onClick={() => setSubagent(true)}>Subagente</button></div>
 {subagent && <>
   <label htmlFor="parent-agent">ORQUESTRADOR</label>
   {orchestrators.length ? <select id="parent-agent" className="session-skill" value={selectedParent?.id} disabled={busy} onChange={event => setParentId(event.target.value)}>
@@ -545,53 +574,49 @@ function App() {
     })}
     {selectedSkills.filter(skill => !snapshot.skills.some(item => item.usable && item.id === skill.id && item.scope === skill.scope)).map(skill => <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked onChange={() => setSelectedSkills(previous => previous.filter(item => item.id !== skill.id || item.scope !== skill.scope))}/><span>{skill.name} (indisponível — remova para continuar)</span></label>)}
   </div>
-</fieldset>{snapshot.project && <><label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label><textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/></>}{sessionModels.fields(busy)}<button className="primary" aria-busy={busy} disabled={busy || !snapshot.project || !currentContext || (subagent && (!selectedParent || sessionModels.loading)) || !snapshot.harnesses.some(h => h.id === driver && h.path) || selectedSkills.some(skill => !snapshot.skills.some(item => item.usable && item.id === skill.id && item.scope === skill.scope)) || ((subagent || selectedSkills.length > 0) && !prompt.trim())} onClick={launch}>{busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? 'Iniciando...' : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}</button>{!snapshot.project && <div className="hint">Selecione uma pasta de projeto para começar.</div>}</section>;
-  return <div className="app"><aside className="sidebar"><div className="brand"><img className="brand-icon" src={new URL('../resources/icon-512.png', import.meta.url).href} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav><button className={page === 'workspace' ? 'selected' : ''} onClick={() => setPage('workspace')}><TerminalSquare size={18}/> Central de agentes</button><button className={page === 'memory' ? 'selected' : ''} aria-current={page === 'memory' ? 'page' : undefined} onClick={() => setPage('memory')}><BookOpen size={18}/> Memórias</button><button className={page === 'specs' ? 'selected' : ''} onClick={() => setPage('specs')}><Layers3 size={18}/> Especificações</button><button className={page === 'skills' ? 'selected' : ''} onClick={() => setPage('skills')}><Blocks size={18}/> Skills <small>{snapshot.skills.length}</small></button><button className={page === 'workflows' ? 'selected' : ''} aria-current={page === 'workflows' ? 'page' : undefined} onClick={() => setPage('workflows')}><GitFork size={18}/> Workflows</button></nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
+</fieldset>{snapshot.project && <><label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label><textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/></>}{sessionModels.fields(busy)}<button className="primary" aria-busy={busy} disabled={busy || !snapshot.project || !currentContext || (subagent && (!selectedParent || sessionModels.loading)) || !snapshot.harnesses.some(h => h.id === driver && h.path) || selectedSkills.some(skill => !snapshot.skills.some(item => item.usable && item.id === skill.id && item.scope === skill.scope)) || ((subagent || selectedSkills.length > 0) && !prompt.trim())} onClick={launch}>{busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? 'Iniciando...' : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}</button></section>;
+  return <div className="app"><aside className="sidebar"><div className="brand"><img className="brand-icon" src={new URL('../resources/icon-512.png', import.meta.url).href} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav aria-label="Espaço de trabalho">
+    {navigation.map(({ id, label, Icon }) => <button key={id} type="button" className={page === id ? 'selected' : ''}
+      aria-current={page === id ? 'page' : undefined} onClick={() => setPage(id)}><Icon size={18}/> {label}
+      {id === 'skills' && <small>{snapshot.skills.length}</small>}
+    </button>)}
+  </nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
   <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'workflows' ? 'WORKFLOWS' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
   <div className="workspace-panes"><div className="workspace-scroll"><div className="content"><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button>}</div>
-  {error && <div className="alert error">{error}<button onClick={() => setError('')}><X size={16}/></button></div>}
-  {page === 'workflows' && <WorkflowEditor workflows={workflows} skills={snapshot.skills} setWorkflows={setWorkflows} loadError={workflowLoadError}/>}
-  {page === 'specs' && <Specifications key={snapshot.project ?? ''} workspace={snapshot.project} emptyContent={<section className="panel brownfield">
-    <div className="icon-box"><Layers3 size={18}/></div>
-    <div className="brownfield-body">
-      <h2>OpenSpec Brownfield</h2>
-      <p>Esta pasta ainda não tem OpenSpec. Inicialize aqui se ela for a raiz do projeto.</p></div>
-    {!snapshot.openspecPath && <button className="primary" disabled={initializing} aria-busy={initializing} onClick={() => void initializeOpenSpec()}>
-      {initializing ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {initializing ? 'Inicializando...' : 'Inicializar OpenSpec'}
-    </button>}
-  </section>}/> }
+  {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
+  {page === 'workflows' && <WorkflowEditor workflows={workflows} skills={snapshot.skills} setWorkflows={setWorkflows}
+    loadError={workflowLoadError} workspace={snapshot.project} harnesses={snapshot.harnesses}/>}
+  {page === 'specs' && <Specifications key={snapshot.project ?? ''} workspace={snapshot.project} emptyContent={
+    <EmptyState title="OpenSpec Brownfield" action={!snapshot.openspecPath && <button type="button"
+      className="primary ui-compact" disabled={initializing} aria-busy={initializing} onClick={() => void initializeOpenSpec()}>
+      {initializing ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {initializing ? 'Inicializando…' : 'Inicializar OpenSpec'}
+    </button>}>
+      Esta pasta ainda não tem OpenSpec. Inicialize aqui se ela for a raiz do projeto.
+    </EmptyState>}/> }
   <div hidden={page !== 'workspace'} className="workspace-view">
     {snapshot.project && <ContextSwitcher key={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} create={async name => { const item = await contexts.create(name); if (item) { setActive(''); remember(item.id); } }} members={projectSessions}/>}
-    <div className="dashboard">{!delegateModal && launchForm}
+    {!snapshot.project && <ProjectRequired/>}
+    <div className="dashboard">{snapshot.project && !delegateModal && launchForm}
   {page === 'workspace' && snapshot.project && contexts.memory && <MemoryPanel key={snapshot.project + ":" + contexts.memory.id} project={snapshot.project} memory={contexts.memory}/>}
   </div>
   {snapshot.project && <AgentTree groups={groupSessions(contextSessions)} currentId={current?.id} select={id => void openFromHistory(id)}
     delegate={delegate} onDelete={requestDelete} closing={closing}/>}
   </div>{page === 'memory' && <MemoryLibrary key={snapshot.project ?? ''} project={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} memory={contexts.memory}/>}
-  {page === 'workspace' || page === 'memory' ? null : page === 'skills' ? <><GithubSkillsImport disabled={busy} onImport={async repository => { const result = await window.arsenal.importGithubSkills(repository); setSnapshot(result.snapshot); return result; }} /><div className="info-banner">Escolha skills para incluir suas instruções na próxima tarefa do Claude ou Codex.</div><div className="cards">{snapshot.skills.map(s => <article className="panel skill" key={s.id}><div className="skill-top"><div className="icon-box"><Blocks size={18}/></div><span className="badge">{s.scope}</span></div><h3>{s.name}</h3><p>{s.description || 'Skill local disponível neste workspace.'}</p><div className="skill-meta">{s.category} <span>·</span> {s.repository ?? s.id}</div>{s.usable ? <button className="skill-apply" disabled={busy} onClick={() => useSkill(s)}>Usar em uma sessão</button> : <p className="skill-unavailable">Sem instruções para sessão</p>}</article>)}</div></> : null}
+  {page === 'workspace' || page === 'memory' ? null : page === 'skills' ? <><GithubSkillsImport disabled={busy} onImport={async repository => { const result = await window.arsenal.importGithubSkills(repository); setSnapshot(result.snapshot); return result; }} />{snapshot.skills.length === 0 ? <EmptyState title="Nenhuma skill disponível">Importe skills do GitHub para usá-las na próxima sessão.</EmptyState> : <div className="cards">{snapshot.skills.map(s => <article className="panel skill" key={s.id}><div className="skill-top"><div className="icon-box"><Blocks size={18}/></div><span className="badge">{s.scope}</span></div><h3>{s.name}</h3><p>{s.description || 'Skill local disponível neste workspace.'}</p><div className="skill-meta">{s.category} <span>·</span> {s.repository ?? s.id}</div>{s.usable ? <button className="skill-apply" disabled={busy} onClick={() => useSkill(s)}>Usar em uma sessão</button> : <p className="skill-unavailable">Sem instruções para sessão</p>}</article>)}</div>}</> : null}
   </div></div>
   {pendingDelete?.session.project === snapshot.project && pendingDelete && (() => {
     const { session, host, error } = pendingDelete;
     const deleting = closing.includes(session.id);
-    return createPortal(<div className="delegate-backdrop">
-      <div className="delegate-dialog session-delete-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-session-title"
-        aria-describedby="delete-session-description" onKeyDown={event => {
-          if (event.key === 'Escape' && !deleting) setPendingDelete(undefined);
-        }}>
-        <h2 id="delete-session-title">Excluir sessão permanentemente?</h2>
-        <p id="delete-session-description"><strong>{session.name} · {session.task || session.id.slice(0, 8)}</strong><br/>
-          O histórico e o repasse da sessão no Agent Arsenal serão apagados de forma irreversível.
-          {!session.archived && session.exitCode === undefined && ' A execução em andamento será encerrada.'}
-          {session.mode === 'interactive' && ' Os subagentes vinculados serão preservados.'}</p>
-        {error && <p role="alert">{error}</p>}
-        <div className="session-delete-actions">
-          <button type="button" className="context-action" autoFocus disabled={deleting} onClick={() => setPendingDelete(undefined)}>Cancelar</button>
-          <button type="button" className="context-action session-delete-confirm" disabled={deleting || busy} onClick={() => void deleteSession(session)}>
-            {deleting ? 'Excluindo…' : 'Excluir permanentemente'}
-          </button>
-        </div>
-      </div>
-    </div>, host.defaultView && !host.defaultView.closed ? host.body : document.body);
+    return <ConfirmDialog host={host.defaultView && !host.defaultView.closed ? host : document}
+      title="Excluir sessão permanentemente?" confirm="Excluir permanentemente" confirming="Excluindo…"
+      className="session-delete-dialog" confirmClassName="session-delete-confirm"
+      busy={deleting} confirmDisabled={busy} error={error}
+      onCancel={() => setPendingDelete(undefined)} onConfirm={() => void deleteSession(session)}>
+      <strong>{session.name} · {session.task || session.id.slice(0, 8)}</strong><br/>
+      O histórico e o repasse da sessão no Agent Arsenal serão apagados de forma irreversível.
+      {(!session.archived || session.live) && session.exitCode === undefined && ' A execução em andamento será encerrada.'}
+      {session.mode === 'interactive' && ' Os subagentes vinculados serão preservados.'}
+    </ConfirmDialog>;
   })()}
   <TerminalLayout onError={setError}>{host => (
   <section className="terminal-panel">
@@ -629,7 +654,7 @@ function App() {
           {!current.integrated && <button disabled={busy} onClick={() => setPendingMigration(current)}>Retomar integrado</button>}
           <button disabled={busy} onClick={() => void resume(current, true)}>Reabrir com memória</button>
         </>}
-        {current?.archived && current.mode === 'background-subagent' && current.driver && current.exitCode !== 0 && <>
+        {current?.archived && current.mode === 'background-subagent' && !current.workflowChild && current.driver && current.exitCode !== 0 && <>
           {current.nativeResume && <button disabled={busy || !orchestrators.some(agent => agent.id === current.parentId)} onClick={() => void resume(current, false)}>Retomar subagente</button>}
           <button disabled={busy || !orchestrators.some(agent => agent.id === current.parentId)} onClick={() => void resume(current, true)}>Reexecutar tarefa</button>
         </>}
@@ -644,20 +669,22 @@ function App() {
         <SessionProviderIcon session={session}/> {sessionTitle(session)}
       </button><DeleteSessionButton session={session} disabled={busy || closing.includes(session.id)} onDelete={requestDelete}/></li>)}</ul>
     </details>}
-    {pendingClose?.project === snapshot.project && pendingClose && <div className="terminal-confirm" role="alertdialog" aria-label="Encerrar sessão">
-      <p>Encerrar {pendingClose.name}? A execução em andamento será interrompida.
-        {(activity[pendingClose.id]?.queued ?? 0) > 0 && ' Há itens aguardando execução na fila.'}</p>
-      <button type="button" autoFocus onClick={() => setPendingClose(undefined)}>Voltar</button>
-      <button type="button" onClick={() => { setPendingClose(undefined); void closeSession(pendingClose); }}>Confirmar encerramento</button>
-    </div>}
-    {pendingMigration?.project === snapshot.project && pendingMigration && <div className="terminal-confirm" role="alertdialog" aria-label="Retomar no modo integrado">
-      <p>{pendingMigration.archived || pendingMigration.exitCode !== undefined ? '' : 'O terminal nativo será encerrado. '}
-        {pendingMigration.nativeResume ? 'O modo integrado tentará continuar a conversa original.'
-          : pendingMigration.driver === 'codex' ? 'O modo integrado buscará a conversa original. Se ela estiver indisponível, abrirá uma nova com a memória do contexto.'
-          : 'Uma nova conversa será aberta com a memória do contexto.'}</p>
-      <button type="button" autoFocus onClick={() => setPendingMigration(undefined)}>Voltar</button>
-      <button type="button" onClick={() => { setPendingMigration(undefined); void resume(pendingMigration, false, true); }}>Abrir no modo integrado</button>
-    </div>}
+    {pendingClose?.project === snapshot.project && pendingClose && <ConfirmDialog host={host}
+      title="Encerrar sessão?" confirm="Encerrar sessão" onCancel={() => setPendingClose(undefined)}
+      onConfirm={() => { setPendingClose(undefined); void closeSession(pendingClose); }}>
+      A execução de {pendingClose.name} será interrompida.
+      {(activity[pendingClose.id]?.queued ?? 0) > 0 && ' Há itens aguardando execução na fila.'}
+    </ConfirmDialog>}
+    {pendingMigration?.project === snapshot.project && pendingMigration && <ConfirmDialog host={host}
+      title="Retomar no modo integrado?" confirm="Abrir no modo integrado"
+      destructive={!pendingMigration.archived && pendingMigration.exitCode === undefined}
+      onCancel={() => setPendingMigration(undefined)}
+      onConfirm={() => { setPendingMigration(undefined); void resume(pendingMigration, false, true); }}>
+      {pendingMigration.archived || pendingMigration.exitCode !== undefined ? '' : 'O terminal nativo será encerrado. '}
+      {pendingMigration.nativeResume ? 'O modo integrado tentará continuar a conversa original.'
+        : pendingMigration.driver === 'codex' ? 'O modo integrado buscará a conversa original. Se ela estiver indisponível, abrirá uma nova com a memória do contexto.'
+        : 'Uma nova conversa será aberta com a memória do contexto.'}
+    </ConfirmDialog>}
     {current && nextHandoff && <div className="terminal-handoff" role="status">
       <span>{unresolvedHandoffs.length === 1 ? '1 repasse disponível' : unresolvedHandoffs.length + ' repasses disponíveis'}</span>
       <button className="context-action" type="button" onClick={() => void openFromHistory(nextHandoff.id)}>Ver repasse</button>

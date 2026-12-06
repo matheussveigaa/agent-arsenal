@@ -37,7 +37,7 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
     return () => clearInterval(timer);
   }, []);
   useEffect(() => {
-    if (driver !== 'codex' || archived || (running && session.mode === 'interactive')) return;
+    if ((driver !== 'codex' && driver !== 'antigravity') || archived || (running && session.mode === 'interactive')) return;
     const refresh = () => void window.arsenal.refreshSessionLimits(project, contextId, id).catch(() => {});
     refresh();
     const timer = setInterval(refresh, 60_000);
@@ -49,7 +49,8 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
     !selected || limit.remaining < selected.remaining ? limit : selected, undefined);
   const remaining = (limit: ProviderLimit) => percentages.format(limit.remaining / 100);
   const formatTokens = (value?: number) => value === undefined ? '—' : numbers.format(value);
-  const accountUrl = driver === 'claude' ? 'https://claude.ai/settings/usage' : 'https://chatgpt.com/codex/settings/usage';
+  const accountUrl = driver === 'claude' ? 'https://claude.ai/settings/usage'
+    : driver === 'antigravity' ? 'https://antigravity.google.com/' : 'https://chatgpt.com/codex/settings/usage';
 
   return <div className="conversation-usage" aria-label="Uso do provedor">
     <details>
@@ -63,7 +64,7 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
             Consulta às {time.format(limit.updatedAt)}</small>
         </li>)}</ul> : <p>{limits.length ? 'A janela anterior venceu. Aguardando uma nova leitura.'
           : driver === 'claude' ? 'Aguardando os limites informados pelo Claude Code durante a execução.'
-            : 'Aguardando os limites da conta conectada ao Codex.'}</p>}
+            : 'Aguardando os limites da conta conectada ao provedor.'}</p>}
         <a href={accountUrl} onClick={event => {
           event.preventDefault();
           setLinkFailed(false);

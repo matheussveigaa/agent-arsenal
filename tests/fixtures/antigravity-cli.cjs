@@ -1,0 +1,60 @@
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+const args = process.argv.slice(2);
+const sessionId = '12345678-1234-1234-1234-123456789abc';
+const forkId = '87654321-1234-1234-1234-123456789abc';
+const send = value => console.log(JSON.stringify(value));
+let id = sessionId, model = 'gemini-pro', effort = 'high';
+const options = () => [
+  { id: 'model', category: 'model', currentValue: model, options: [{ value: 'gemini-pro', name: 'Gemini Pro' }, { value: 'gemini-flash', name: 'Gemini Flash' }] },
+  { id: 'thought_level', category: 'thought_level', currentValue: effort, options: [{ value: 'low' }, { value: 'high' }] },
+];
+
+if (args.includes('-p')) {
+  const report = args[args.indexOf('-p') + 1];
+  if (report === 'handoff') {
+    const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+    assert.ok(settings.permissions.deny.includes('mcp(*)'));
+    assert.ok(settings.permissions.deny.includes('command(*)'));
+    assert.ok(args.includes('--disable-slash-commands'));
+  }
+  send({ event: 'init', conversation_id: sessionId, init: { model } });
+  send({ event: 'result', result: { conversation_id: sessionId, status: 'SUCCESS', response: report, usage: { total_tokens: 11 } } });
+} else {
+  assert.deepEqual(args, ['acp']);
+  const update = value => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: id, update: value } });
+  const complete = (request, text) => {
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+    send({ jsonrpc: '2.0', id: request, result: { stopReason: 'end_turn', usage: { totalTokens: 20 } } });
+  };
+  let request;
+  readline.createInterface({ input: process.stdin }).on('line', line => {
+    const message = JSON.parse(line);
+    assert.equal(message.jsonrpc, '2.0');
+    const { id: rpcId, method, params } = message;
+    const respond = result => send({ jsonrpc: '2.0', id: rpcId, result });
+    if (method === 'initialize') respond({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } });
+    else if (['session/new', 'session/resume', 'session/fork'].includes(method)) {
+      if (method === 'session/fork') { assert.equal(params.sessionId, sessionId); id = forkId; }
+      else if (method === 'session/resume') id = params.sessionId;
+      respond({ sessionId: id, configOptions: options() });
+    } else if (method === 'session/set_config_option') {
+      if (params.configId === 'model') model = params.value;
+      else if (params.configId === 'thought_level') effort = params.value;
+      respond({ configOptions: options() });
+    } else if (method === 'session/prompt') {
+      assert.equal(params.sessionId, id);
+      const text = params.prompt[0].text;
+      const command = /^approval (.+)$/.exec(text)?.[1];
+      if (command) {
+        request = rpcId;
+        send({ jsonrpc: '2.0', id: 'approval', method: 'session/request_permission', params: { sessionId: id,
+          toolCall: { name: 'run_command', rawInput: { CommandLine: command } },
+          options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
+        } });
+      } else complete(rpcId, `${text} / ${params.prompt.slice(1).map(part => part.mimeType).join()} / ${model} / ${effort}`);
+    } else if (rpcId === 'approval') complete(request, message.result.outcome.optionId ?? 'cancelled');
+    else if (method === 'session/close') respond({});
+    else throw new Error('Unexpected method: ' + method);
+  });
+}

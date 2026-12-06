@@ -1,13 +1,18 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowRight, Blocks, FileText, GitBranch, GitFork, Plus, X } from 'lucide-react';
+import { levelLabels, useHarnessModelCatalog, type SessionModel } from './session-models';
 import './workflows.css';
+import { ConfirmDialog, EmptyState, ErrorAlert } from './ui';
 
 type SkillRef = { id: string; scope: string };
 type Skill = SkillRef & { name: string; usable: boolean };
-type Transition = { event: string; target: string | null };
-type Step = { id: string; name: string; kind: 'skill' | 'text'; skill?: SkillRef; text?: string; transitions: Transition[] };
+type Provider = 'claude' | 'codex' | 'antigravity';
+type WorkflowHarness = { id: string; name: string; path: string | null };
+type Transition = { event: string; target: string | null; parallel?: string[] };
+type Step = { id: string; name: string; kind: 'skill' | 'text'; skill?: SkillRef; text?: string; transitions: Transition[];
+  execution?: 'orchestrator' | 'subagent'; models?: Partial<Record<Provider, SessionModel>> };
 export type Workflow = { id: string; name: string; start: string; steps: Step[] };
-export type WorkflowRun = { id: string; name: string; step: string; position: number; event?: string; uncertain: boolean;
+export type WorkflowRun = { id: string; name: string; step: string; position: number; event?: string; uncertain: boolean; activeSteps?: string[];
   status: 'running' | 'paused' | 'interrupted' | 'completed' | 'failed' | 'cancelled' };
 
 const statusLabels: Record<WorkflowRun['status'], string> = {
@@ -17,6 +22,10 @@ const eventLabels = new Map([['completed', 'Turno concluído'], ['failed', 'Falh
 const skillValue = (skill?: SkillRef) => skill ? JSON.stringify([skill.id, skill.scope]) : '';
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const newStep = (name = ''): Step => ({ id: crypto.randomUUID(), name, kind: 'text', text: '', transitions: [] });
+const outlets = (step: Step) => step.transitions.flatMap(({ event, target, parallel }) => [
+  { label: eventLabels.get(event) ?? (event || 'Resultado do agente'), target },
+  ...(parallel ?? []).map(target => ({ label: 'Em paralelo', target })),
+]);
 
 function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; selected: string; select(id: string): void }) {
   const graph = useRef<HTMLDivElement>(null);
@@ -27,7 +36,7 @@ function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; sel
     if (path.has(id) || !byId.has(id) || depth <= (levels.get(id) ?? -1)) return;
     levels.set(id, depth);
     const visited = new Set(path).add(id);
-    for (const { target } of byId.get(id)!.transitions) if (target) assign(target, depth + 1, visited);
+    for (const { target } of outlets(byId.get(id)!)) if (target) assign(target, depth + 1, visited);
   }
   assign(workflow.start, 0);
   const columns = Array.from({ length: Math.max(...levels.values(), 0) + 1 }, () => [] as Step[]);
@@ -51,7 +60,7 @@ function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; sel
       for (const step of workflow.steps) {
         const card = nodes.get(step.id);
         if (!card) continue;
-        step.transitions.forEach(({ target }, index) => {
+        outlets(step).forEach(({ target }, index) => {
           const outlet = card.querySelectorAll('[data-outlet]')[index];
           const inlet = target && nodes.get(target)?.querySelector('button');
           if (!outlet || !inlet || inlet.closest('[data-step]') === card) return;
@@ -84,10 +93,10 @@ function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; sel
     const Icon = step.kind === 'skill' ? Blocks : FileText;
     return <div className="workflow-node" key={step.id} data-step={step.id}>
       <button type="button" aria-pressed={selected === step.id} onClick={() => select(step.id)}>
-        <Icon size={16}/><span><strong>{step.name || 'Etapa sem nome'}</strong><small>{step.id === workflow.start ? 'Início · ' : ''}{step.kind === 'skill' ? 'Skill do catálogo' : 'Texto personalizado'}</small></span>
+        <Icon size={16}/><span><strong>{step.name || 'Etapa sem nome'}</strong><small>{step.id === workflow.start ? 'Início · ' : ''}{step.execution === 'subagent' ? 'Subagente' : step.kind === 'skill' ? 'Skill do catálogo' : 'Texto personalizado'}</small></span>
       </button>
-      {step.transitions.map(({ event, target }, index) => <div className="workflow-outlet" key={index} data-outlet>
-        <span>{eventLabels.get(event) ?? (event || 'Resultado do agente')}</span><ArrowRight size={12}/><span>{target === ':finish' ? 'Concluir' : target ? byId.get(target)?.name || 'Etapa sem nome' : 'Pausar'}</span>
+      {outlets(step).map(({ label, target }, index) => <div className="workflow-outlet" key={index} data-outlet>
+        <span>{label}</span><ArrowRight size={12}/><span>{target === ':finish' ? 'Concluir' : target ? byId.get(target)?.name || 'Etapa sem nome' : 'Pausar'}</span>
       </div>)}
       {!step.transitions.length && <div className="workflow-outlet">Concluir após esta etapa</div>}
     </div>;
@@ -101,8 +110,45 @@ function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; sel
   </div>;
 }
 
-export function WorkflowEditor({ workflows, skills, setWorkflows, loadError }: {
+function WorkflowModelFields({ workspace, harnesses, settings, onChange }: {
+  workspace: string | null; harnesses: WorkflowHarness[]; settings: Step['models'];
+  onChange(settings: Step['models']): void;
+}) {
+  const [selectedProvider, setSelectedProvider] = useState('');
+  const available = harnesses.filter((harness): harness is WorkflowHarness & { id: Provider; path: string } =>
+    Boolean(harness.path) && (harness.id === 'claude' || harness.id === 'codex' || harness.id === 'antigravity'));
+  const active = available.find(item => item.id === selectedProvider)
+    ?? available.find(item => settings?.[item.id]) ?? available[0];
+  const { models } = useHarnessModelCatalog(workspace, active?.id ?? '', active?.path, Boolean(active));
+  if (!active) return <p className="hint">Nenhum provedor disponível. Instale Claude Code, Codex ou Antigravity para configurar modelo e esforço.</p>;
+
+  const provider = active.id;
+  const value = settings?.[provider];
+  const update = (modelSettings: SessionModel) => onChange({ ...settings, [provider]: modelSettings });
+  const catalogEfforts = models.find(item => item.id === value?.model)?.efforts;
+  const fallbackEfforts = provider === 'codex' ? Object.keys(levelLabels) : ['low', 'medium', 'high', 'xhigh', 'max'];
+  const efforts = [...new Set([...(catalogEfforts ?? fallbackEfforts), ...(value?.effort ? [value.effort] : [])])];
+  return <div className="workflow-fields workflow-model-fields">
+    <label>Provedor<select value={provider} onChange={event => setSelectedProvider(event.target.value)}>
+      {available.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+    </select></label>
+    <label>Modelo<input list={`workflow-models-${provider}`} maxLength={160} placeholder="Herdar do orquestrador"
+      value={value?.model ?? ''} onChange={event => {
+        const model = event.target.value.trim() || undefined;
+        const supported = models.find(item => item.id === model)?.efforts;
+        update({ model, effort: supported && value?.effort && !supported.includes(value.effort) ? undefined : value?.effort });
+      }}/></label>
+    <datalist id={`workflow-models-${provider}`}>{models.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</datalist>
+    <label>Esforço<select value={value?.effort ?? ''} onChange={event => update({ ...value, effort: event.target.value || undefined })}>
+      <option value="">Herdar do orquestrador</option>
+      {efforts.map(level => <option key={level} value={level}>{levelLabels[level]}</option>)}
+    </select></label>
+  </div>;
+}
+
+export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, workspace, harnesses }: {
   workflows: Workflow[]; skills: Skill[]; setWorkflows(workflows: Workflow[]): void; loadError: string;
+  workspace: string | null; harnesses: WorkflowHarness[];
 }) {
   const [draft, setDraft] = useState<Workflow>();
   const [selected, select] = useState('');
@@ -138,7 +184,10 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError }: {
   function removeStep() {
     if (!draft || draft.steps.length < 2) return;
     const steps = draft.steps.filter(item => item.id !== selected).map(item => ({ ...item,
-      transitions: item.transitions.map(transition => transition.target === selected ? { ...transition, target: null } : transition) }));
+      transitions: item.transitions.map(transition => {
+        const parallel = transition.parallel?.filter(id => id !== selected);
+        return { ...transition, target: transition.target === selected ? parallel?.length ? ':finish' : null : transition.target, parallel };
+      }) }));
     const start = draft.start === selected ? steps[0].id : draft.start;
     setDraft({ ...draft, start, steps });
     select(start);
@@ -156,24 +205,30 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError }: {
       setWorkflows(items);
       setDraft(items.find(item => item.id === draft.id));
       setNotice(remove ? 'Workflow excluído.' : 'Workflow salvo.');
+      setRemoving(false);
     } catch (failure) {
       setError(errorText(failure));
     } finally {
       setSaving(false);
-      setRemoving(false);
     }
   }
 
+  const newWorkflow = <button type="button" className="primary ui-compact" disabled={saving || Boolean(loadError)}
+    onClick={() => open()}><Plus size={15}/> Novo workflow</button>;
+
   return <section className="workflow-editor">
+    {!workflows.length && !draft && !loadError ? <EmptyState title="Nenhum workflow salvo" action={newWorkflow}>
+      Crie um workflow para conectar etapas de skills e instruções.
+    </EmptyState> :
     <div className="workflow-toolbar">
-      <label>Workflows salvos<select value={draft && workflows.some(item => item.id === draft.id) ? draft.id : ''}
+      {workflows.length > 0 && <label>Workflows salvos<select value={draft && workflows.some(item => item.id === draft.id) ? draft.id : ''}
         disabled={saving} onChange={event => open(workflows.find(item => item.id === event.target.value))}>
         <option value="" disabled>Selecione um workflow</option>
         {workflows.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
-      </select></label>
-      <button type="button" className="context-action" disabled={saving} onClick={() => open()}><Plus size={15}/> Novo workflow</button>
-    </div>
-    {(loadError || error) && <p className="alert error" role="alert">{error || loadError}</p>}
+      </select></label>}
+      {newWorkflow}
+    </div>}
+    {(loadError || (error && !removing)) && <ErrorAlert>{loadError || error}</ErrorAlert>}
     {notice && <p role="status">{notice}</p>}
     {draft && step && <fieldset disabled={saving}>
       <div className="workflow-toolbar">
@@ -192,7 +247,13 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError }: {
           <label>Ação<select value={step.kind} onChange={event => updateStep({ kind: event.target.value as Step['kind'] })}>
             <option value="text">Texto personalizado</option><option value="skill">Skill do catálogo</option>
           </select></label>
+          <label>Executar como<select value={step.execution ?? 'orchestrator'} onChange={event => updateStep({ execution: event.target.value as Step['execution'] })}>
+            <option value="orchestrator" disabled={draft.steps.some(item => item.transitions.some(transition => transition.parallel?.includes(step.id)))}>Orquestrador</option>
+            <option value="subagent">Subagente</option>
+          </select></label>
         </div>
+        {step.execution === 'subagent' && <WorkflowModelFields key={`${draft.id}/${step.id}`}
+          workspace={workspace} harnesses={harnesses} settings={step.models} onChange={models => updateStep({ models })}/>}
         {step.kind === 'text' ? <label>Instruções da etapa<textarea maxLength={10000} value={step.text ?? ''} onChange={event => updateStep({ text: event.target.value })}/></label>
           : <label>Skill<select value={skillValue(step.skill)} onChange={event => updateStep({ skill: usableSkills.find(skill => skillValue(skill) === event.target.value) })}>
             <option value="">Selecione uma skill</option>
@@ -211,22 +272,37 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError }: {
           </select></label>
           {!eventLabels.has(transition.event) && <label>Resultado<input maxLength={40} placeholder="revisao-aprovada" value={transition.event} onChange={event => updateTransition(index, { event: event.target.value })}/></label>}
           <ArrowDown className="workflow-transition-arrow" size={14}/>
-          <label>Destino<select value={transition.target ?? ''} onChange={event => updateTransition(index, { target: event.target.value || null })}>
+          <label>Destino<select value={transition.target ?? ''} onChange={event => updateTransition(index, {
+            target: event.target.value || null, parallel: event.target.value ? transition.parallel?.filter(id => id !== event.target.value) : undefined,
+          })}>
             <option value="">Pausar workflow</option>
             <option value=":finish">Concluir workflow</option>
             {draft.steps.filter(item => item.id !== step.id).map(item => <option value={item.id} key={item.id}>{item.name || 'Etapa sem nome'}</option>)}
           </select></label>
           <button type="button" className="context-action" aria-label={`Remover conexão ${index + 1}`} onClick={() => updateStep({ transitions: step.transitions.filter((_, position) => position !== index) })}><X size={15}/></button>
+          {transition.target && <div className="workflow-parallel">
+            {(transition.parallel ?? []).map(id => <button key={id} type="button" className="context-action" title="Remover destino paralelo"
+              onClick={() => updateTransition(index, { parallel: transition.parallel?.filter(target => target !== id) })}>
+              {draft.steps.find(item => item.id === id)?.name || 'Etapa sem nome'}<X size={14}/>
+            </button>)}
+            <label>Subagentes em paralelo<select value="" onChange={event => updateTransition(index, { parallel: [...(transition.parallel ?? []), event.target.value] })}>
+              <option value="" disabled>Adicionar destino paralelo</option>
+              {draft.steps.filter(item => item.execution === 'subagent' && item.id !== step.id && item.id !== transition.target && !transition.parallel?.includes(item.id))
+                .map(item => <option key={item.id} value={item.id}>{item.name || 'Etapa sem nome'}</option>)}
+            </select></label>
+          </div>}
         </div>)}
       </div>
       <div className="workflow-toolbar workflow-save">
-        <button type="button" className="primary" disabled={Boolean(loadError)} onClick={() => void persist(false)}>Salvar workflow</button>
-        {workflows.some(item => item.id === draft.id) && (removing ? <>
-          <button type="button" className="context-action" onClick={() => void persist(true)}>Confirmar exclusão</button>
-          <button type="button" className="context-action" onClick={() => setRemoving(false)}>Voltar</button>
-        </> : <button type="button" className="context-action" onClick={() => setRemoving(true)}>Excluir workflow</button>)}
+        <button type="button" className="primary ui-compact" disabled={Boolean(loadError)} onClick={() => void persist(false)}>Salvar workflow</button>
+        {workflows.some(item => item.id === draft.id) && <button type="button" className="context-action"
+          onClick={() => { setError(''); setRemoving(true); }}>Excluir workflow</button>}
       </div>
     </fieldset>}
+    {removing && draft && <ConfirmDialog title="Excluir workflow?" confirm="Excluir workflow" confirming="Excluindo…"
+      busy={saving} error={error} onCancel={() => { setRemoving(false); setError(''); }} onConfirm={() => void persist(true)}>
+      O workflow “{workflows.find(item => item.id === draft.id)?.name}” será apagado e deixará de estar disponível para novas execuções.
+    </ConfirmDialog>}
   </section>;
 }
 
@@ -244,7 +320,8 @@ export function WorkflowStatus({ sessionId, run, editable }: { sessionId: string
     finally { setWorking(false); setConfirming(false); }
   }
   return <div className="workflow-chat-status" aria-label="Execução do workflow">
-    <div role="status"><GitFork size={15}/><strong>{run.name}</strong><span>Etapa {run.position} · {run.step}</span><span className="workflow-state" data-status={run.status}>{statusLabels[run.status]}</span></div>
+    <div role="status"><GitFork size={15}/><strong>{run.name}</strong><span>{run.activeSteps && run.activeSteps.length > 1
+      ? run.activeSteps.join(' · ') : `Etapa ${run.position} · ${run.activeSteps?.[0] ?? run.step}`}</span><span className="workflow-state" data-status={run.status}>{statusLabels[run.status]}</span></div>
     {run.event && <p>{run.event}</p>}
     {editable && resumable && <div className="workflow-chat-controls">
       {confirming && <p>O resultado da etapa ficou incerto. Verifique os efeitos da tentativa anterior antes de repeti-la.</p>}

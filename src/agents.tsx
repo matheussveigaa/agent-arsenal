@@ -2,7 +2,7 @@ import { GitBranch, Network, Plus, TerminalSquare, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { TerminalSearch, textMatches } from './terminal-search';
 import type { Delivery } from './orchestrator';
-import type { SessionModel } from './session-models';
+import { providerIcons, type SessionModel } from './session-models';
 import './agents.css';
 
 export type AgentSession = {
@@ -26,6 +26,8 @@ export type AgentSession = {
   archived?: boolean;
   interrupted?: boolean;
   nativeResume?: boolean;
+  workflowChild?: boolean;
+  live?: boolean;
   terminalKey?: string;
 };
 
@@ -36,9 +38,9 @@ export function sessionTitle(session: AgentSession) {
 }
 
 export function SessionProviderIcon({ session }: { session: AgentSession }) {
-  if (session.driver !== 'claude' && session.driver !== 'codex') return null;
+  if (!Object.hasOwn(providerIcons, session.driver ?? '')) return null;
   return <span className={`session-provider-icon ${session.driver}`}
-    role="img" title={session.name} aria-label={session.name}>{session.driver === 'claude' ? '✳' : '◉'}</span>;
+    role="img" title={session.name} aria-label={session.name}>{providerIcons[session.driver ?? '']}</span>;
 }
 
 export function subagentModelLabel(session: AgentSession) {
@@ -47,14 +49,16 @@ export function subagentModelLabel(session: AgentSession) {
   return `${model ?? 'Modelo padrão do provedor'} · esforço ${effort ?? 'padrão do provedor'}`;
 }
 
+const running = (session: AgentSession) => (!session.archived || session.live) && session.exitCode === undefined;
+
 function status(session: AgentSession) {
   if (session.delivery === 'answered') return 'Repasse respondido';
   if (session.delivery === 'sending') return 'Enviando repasse';
   if (session.delivery === 'pending') return 'Repasse disponível';
   if (session.delivery === 'failed') return 'Repasse sem resposta';
   if (session.interrupted) return 'Interrompido';
+  if (running(session)) return 'Em execução';
   if (session.archived && session.exitCode === undefined) return 'Histórico';
-  if (session.exitCode === undefined) return 'Em execução';
   return session.exitCode === 0 ? 'Concluído' : 'Saída ' + session.exitCode;
 }
 
@@ -92,8 +96,6 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
   onDelete(session: AgentSession, host: Document): void;
   closing: string[];
 }) {
-  const running = (session: AgentSession) => !session.archived && session.exitCode === undefined;
-
   function openSession(session: AgentSession) {
     return <div className="agent-session-row"><button className="agent-open" type="button" aria-pressed={currentId === session.id}
       disabled={closing.includes(session.id)} onClick={() => select(session.id)}>
@@ -101,7 +103,7 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
       <span className="agent-session-details"><strong title={sessionTitle(session)}>{sessionTitle(session)}</strong>
         {session.mode === 'background-subagent' ? <small>{subagentModelLabel(session)}</small>
           : (session.model || session.effort) && <small>{[session.model ?? 'Modelo padrão', session.effort].filter(Boolean).join(' · ')}</small>}</span>
-      <span className={!session.archived && session.exitCode === undefined ? 'agent-status running' : 'agent-status'}>{status(session)}</span>
+      <span className={running(session) ? 'agent-status running' : 'agent-status'}>{status(session)}</span>
     </button><DeleteSessionButton session={session} disabled={closing.includes(session.id)} onDelete={onDelete}/></div>;
   }
 

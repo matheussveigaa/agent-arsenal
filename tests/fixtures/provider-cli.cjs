@@ -52,8 +52,16 @@ function run(prompt, resumed, images = []) {
   if (!rpc) send(codex ? { type: 'thread.started', thread_id: threadId } : { type: 'system', subtype: 'init', session_id: threadId, model: resolvedModel() });
   const workflowAction = prompt.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
   if (workflowAction) {
-    append({ workflowAction, resumed, images: images.length, prompt });
+    append({ workflowAction, resumed, images: images.length, prompt, model, effort });
     if (workflowAction === 'wait' && !fs.existsSync(path.join(__dirname, 'allow-workflow'))) return;
+    if (workflowAction === 'parallel-child' && !fs.existsSync(path.join(__dirname, 'allow-parallel'))) {
+      const timer = setInterval(() => {
+        if (!fs.existsSync(path.join(__dirname, 'allow-parallel'))) return;
+        clearInterval(timer);
+        issue('Workflow stage: parallel-child');
+      }, 25);
+      return;
+    }
     if (workflowAction === 'failure') {
       if (rpc) send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed' } } });
       else send({ type: 'result', is_error: true, result: 'Workflow failed' });

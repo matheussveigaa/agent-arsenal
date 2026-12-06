@@ -1,0 +1,27 @@
+.ui-error { gap: 12px; overflow-wrap: anywhere; }
+.ui-error > button { display: grid; place-items: center; flex: none; padding: 4px; border-radius: 5px; }
+.ui-empty { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; padding: 18px; }
+.ui-empty > div { flex: 1 1 220px; min-width: 0; }
+.ui-empty h2 { margin: 0 0 5px; }
+
+.ui-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.primary.ui-compact { display: inline-flex; width: auto; margin: 0; padding: 7px 12px; }
+.primary.ui-danger { color: #ffd5ce; background: #49302b; border: 1px solid #885951; }
+.primary.ui-danger:enabled:hover { background: #633c34; }
+.ui-confirm {
+  width: min(560px, calc(100% - 40px)); max-height: calc(100% - 40px); overflow: auto;
+  border: 1px solid #465642; border-radius: 12px; padding: 20px; color: #e7ebe8; background: #151b18;
+}
+.ui-confirm::backdrop { background: #000a; }
+.ui-confirm h2 { margin: 0 0 10px; }
+.ui-confirm .ui-error { margin: 12px 0 0; }
+.ui-confirm .ui-actions { justify-content: flex-end; margin-top: 16px; }
+
+.ui-selector { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ui-selector > button {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px;
+  border: 1px solid #435845; border-radius: 7px; background: #202921; color: #cdd9ce;
+  font-size: 11px; line-height: 1.3;
+}
+.ui-selector > button:hover { background: #2b392d; }
+.ui-selector > button[aria-pressed='true'] { background: #344535; border-color: #98c06e; color: #e2f5d8; }
