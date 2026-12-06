@@ -21,6 +21,14 @@ const stream = args.includes('--input-format');
 let waiting;
 let answerQuestion;
 let experimentalApi;
+
+async function checkChatMcp(prompt) {
+  const { tryChatMcp } = require('./chat-mcp-client.cjs');
+  const url = codex ? JSON.parse(args.find(arg => /^mcp_servers\.agent_arsenal_\w+\.url=/.test(arg)).split('=').slice(1).join('='))
+    : Object.values(JSON.parse(flag('--mcp-config')).mcpServers)[0].url;
+  await tryChatMcp(url, prompt);
+  append({ mcpUrl: url });
+}
 if (args[0] === '--version') {
   console.log(name + ' fixture 1.0');
   process.exit(0);
@@ -50,6 +58,22 @@ function run(prompt, resumed, images = []) {
     else send({ type: 'result', result: text });
   }
   if (!rpc) send(codex ? { type: 'thread.started', thread_id: threadId } : { type: 'system', subtype: 'init', session_id: threadId, model: resolvedModel() });
+  if (/^chat-mcp-test$/m.test(prompt)) {
+    void checkChatMcp(prompt).then(() => issue('Integração MCP verificada por ' + name), error => {
+      console.error(error);
+      process.exit(8);
+    });
+    return;
+  }
+  if (prompt.endsWith('Conferir a documentação pelo chat') && prompt.includes('Papel: subagente')) {
+    issue('Documentação conferida por ' + name);
+    return;
+  }
+  if (prompt.includes('relato externo') && prompt.includes('Documentação conferida por ' + name)) {
+    if (!resumed || !args.includes(threadId)) process.exit(2);
+    issue('Repasse de documentação recebido por ' + name);
+    return;
+  }
   const workflowAction = prompt.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
   if (workflowAction) {
     append({ workflowAction, resumed, images: images.length, prompt, model, effort });

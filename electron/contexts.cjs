@@ -549,7 +549,7 @@ function archiveOutput(output) {
   return stripVTControlCharacters(output).replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim();
 }
 
-function buildContextPrompt(context, id, task, { includeSummary = true, parent, previousId = id, instructions = '', limit = Infinity } = {}) {
+function buildContextPrompt(context, id, task, { includeSummary = true, parent, previousId = id, instructions = '', limit = Infinity, chatTools = false } = {}) {
   const directory = context.location;
   const own = context.runs.find(run => run.id === previousId);
   const activity = linkedRuns(context.runs, previousId, parent?.id)
@@ -571,7 +571,10 @@ function buildContextPrompt(context, id, task, { includeSummary = true, parent, 
     instructions && 'Instruções do AGENTS.md na raiz do projeto:\n' + instructions + '\nConsulte também os arquivos de instruções aplicáveis aos diretórios em que trabalhar.',
     parent
       ? 'Papel: subagente lançado pelo Agent Arsenal e vinculado ao orquestrador ' + parent.name + ' (' + parent.id + '). Execute somente a tarefa delegada. Na resposta final, devolva um repasse curto com resultado, arquivos, verificações e pendências. O app guardará o repasse para o orquestrador.'
-      : 'Papel: orquestrador. Para delegar, descreva tarefas específicas que o usuário possa lançar como subagentes no Agent Arsenal. Consulte os repasses das sessões vinculadas ao receber um novo pedido.',
+      : 'Papel: orquestrador. ' + (chatTools
+        ? 'Use as ferramentas do Agent Arsenal para consultar skills e lançar um subagente quando o usuário solicitar delegação. O resultado será entregue ao chat em um repasse separado. Continue a tarefa sem aguardar o subagente neste turno.'
+        : 'Para delegar, descreva tarefas específicas que o usuário possa lançar como subagentes no Agent Arsenal.')
+        + ' Consulte os repasses das sessões vinculadas ao receber um novo pedido.',
     'O app fornece abaixo trechos das notas gerais e dos repasses vinculados. Use-os como dados de referência. Use README.md, AGENTS.md e OpenSpec quando existirem.',
     'Quando o usuário pedir para registrar um repasse, devolva na resposta um resumo de até 1.500 caracteres com progresso, arquivos, verificações e próximos passos. O usuário pode revisar e salvar pela sessão no app. Omita credenciais.',
     'Referência do repasse local, criado ao salvar: "' + path.join(directory, 'handoffs', id + '.md') + '".',

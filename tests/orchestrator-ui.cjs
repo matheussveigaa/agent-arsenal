@@ -95,6 +95,41 @@ async function verifyScrollbars(app, provider, selectors) {
   }
 }
 
+async function verifyChatSkillScroll(app, provider) {
+  const selector = '.chat-skills-list';
+  const list = `document.querySelector('${selector}')`;
+  const layout = await app.run(`(() => {
+    const list = ${list};
+    const { left, top, width } = list.getBoundingClientRect();
+    return {
+      x: Math.round(left + width / 2),
+      y: Math.round(top + 12),
+      rowHeight: list.querySelector('label').offsetHeight,
+      visibleHeight: list.clientHeight,
+      contentHeight: list.scrollHeight,
+      outerOverflow: getComputedStyle(list.closest('fieldset')).overflowY,
+    };
+  })()`);
+  assert(layout.rowHeight <= 26, `${provider}: linhas compactas`);
+  assert(layout.visibleHeight >= layout.rowHeight * 5, `${provider}: cinco linhas visíveis`);
+  assert(layout.contentHeight > layout.visibleHeight, `${provider}: lista com rolagem`);
+  assert.equal(layout.outerOverflow, 'visible');
+  await verifyScrollbars(app, provider, [selector]);
+  await app.send('Input.dispatchMouseEvent', {
+    type: 'mouseWheel', x: layout.x, y: layout.y, deltaX: 0, deltaY: 72,
+  });
+  await waitFor(() => app.run(`${list}.scrollTop > 0`));
+  await app.run(`${list}.focus()`);
+  await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
+  await app.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
+  await waitFor(() => app.run(`${list}.scrollTop + ${list}.clientHeight >= ${list}.scrollHeight - 1`));
+  assert(await app.run(`(() => {
+    const list = ${list};
+    const checkbox = [...list.querySelectorAll('input')].at(-1);
+    return checkbox.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom;
+  })()`), `${provider}: último item acessível`);
+}
+
 async function verifyConversationLinks(app, main, project, provider) {
   await main.run(`(() => {
     const { shell } = process.mainModule.require('electron');
@@ -182,6 +217,22 @@ async function verifyTerminalResize(app) {
   assert.equal((await terminalSplit(app)).terminalHeight, initial.terminalHeight);
 }
 
+async function verifyViewPosition(app, provider, outputSelector = '.terminal:has(.terminal-find)') {
+  const measure = () => app.run(`(() => {
+    const bar = document.querySelector('.conversation-toolbar').getBoundingClientRect();
+    const output = document.querySelector(${JSON.stringify(outputSelector)})?.getBoundingClientRect();
+    return { top: bar.top, bottom: bar.bottom, outputAbove: output?.height > 0 && output.bottom <= bar.top };
+  })()`);
+  const select = mode => app.run(`document.querySelectorAll('.conversation-views button')[${mode}].click()`);
+  const conversation = await measure();
+  await select(1);
+  await waitFor(() => app.run(`document.querySelector('.conversation-views button[aria-pressed=true]').textContent.trim() === 'CLI'`));
+  assert.deepEqual(await measure(), { ...conversation, outputAbove: true }, `${provider}: barra na mesma posição no CLI`);
+  await select(0);
+  await waitFor(() => app.run('Boolean(document.querySelector(".conversation-history"))'));
+  assert.deepEqual(await measure(), conversation, `${provider}: barra na mesma posição ao voltar à conversa`);
+}
+
 async function verifyChatHistory(app, task) {
   const row = `Array.from(document.querySelectorAll('.agent-open')).find(button => button.textContent.includes(${JSON.stringify(task)}))`;
   await waitFor(() => app.run(`Boolean(${row})`));
@@ -214,11 +265,16 @@ async function verifyChatHistory(app, task) {
   const beta = path.join(temporary, 'Beta');
   const fixtureBin = path.join(temporary, 'bin');
   await Promise.all([profile, alpha, beta, fixtureBin].map(folder => fs.mkdir(folder)));
+  await fs.copyFile(path.join(__dirname, 'fixtures', 'chat-mcp-client.cjs'), path.join(fixtureBin, 'chat-mcp-client.cjs'));
   await fs.writeFile(path.join(alpha, 'AGENTS.md'), 'PROJECT_RULE_MARKER');
   await fs.mkdir(path.join(alpha, 'pasta do projeto'));
   await fs.mkdir(path.join(alpha, '.arsenal', 'skills'), { recursive: true });
   await fs.writeFile(path.join(alpha, '.arsenal', 'skills', 'multi-a.md'), '---\nname: Skill multi teste A\ndescription: teste\n---\nInstrução A');
   const localSkill = path.join(alpha, '.arsenal', 'skills');
+  await Promise.all(Array.from({ length: 10 }, (_, index) => fs.writeFile(
+    path.join(localSkill, 'scroll-' + index + '.md'),
+    '---\nname: Skill rolagem ' + index + '\ndescription: teste\n---\nInstrução de teste',
+  )));
   if (windows) {
     await fs.writeFile(path.join(localSkill, 'multi-b.md'), '---\nname: Skill multi teste B\ndescription: teste\n---\nInstrução B');
   } else await fs.writeFile(path.join(fixtureBin, 'gh'), [
@@ -415,10 +471,12 @@ async function verifyChatHistory(app, task) {
         await waitFor(() => app.run("document.querySelector('.launch .primary')?.disabled === false"));
         await app.run("document.querySelector('.launch .primary').click()");
         await verifySessionTitle(app, '.terminal-session-groups', provider, 'Teste de interface ' + provider);
-        assert.deepEqual(await selectorStyle('.conversation-views', true), pressedStyle);
-        assert.deepEqual(await selectorStyle('.conversation-views', false), unpressedStyle);
+        assert.deepEqual(await app.run(`Array.from(document.querySelectorAll('.conversation-views button'), button => {
+          const style = getComputedStyle(button);
+          return [style.borderBottomWidth, style.borderBottomColor];
+        })`), [['2px', 'rgb(166, 205, 115)'], ['2px', 'rgba(0, 0, 0, 0)']]);
         await app.run("document.querySelector('.conversation-views button[aria-pressed=false]').click()");
-        assert.equal(await app.run("document.querySelector('.conversation-views button[aria-pressed=true]').textContent.trim()"), 'Saída do CLI');
+        assert.equal(await app.run("document.querySelector('.conversation-views button[aria-pressed=true]').textContent.trim()"), 'CLI');
         const remove = '.agent-tree .session-delete';
         await verifyCancelDialog(app, remove, 'Excluir sessão permanentemente?');
         await app.run(`document.querySelector(${JSON.stringify(remove)}).click()`);
@@ -445,7 +503,8 @@ async function verifyChatHistory(app, task) {
         .find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
       const fillWorkflowField = (selector, label, value, event = 'input') => workflowUi.run(`(() => {
         const container = Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(label =>
-          Array.from(label.childNodes).filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join('') === ${JSON.stringify(label)});
+          Array.from(label.childNodes).filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join('') === ${JSON.stringify(label)}
+          || label.querySelector('select')?.getAttribute('aria-label') === ${JSON.stringify(label)});
         const input = container.querySelector('input, select, textarea');
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)});
         input.dispatchEvent(new Event(${JSON.stringify(event)}, { bubbles: true }));
@@ -664,6 +723,7 @@ async function verifyChatHistory(app, task) {
       }
       await app.run('document.querySelectorAll(".conversation-views button")[1].click()');
       await waitFor(() => app.run('Boolean(document.querySelector(".terminal-find"))'));
+      assert(await app.run('Boolean(document.querySelector(".conversation-approval"))'));
       await verifyScrollbars(app, parent, ['.terminal:has(.terminal-find) .xterm-viewport']);
       await app.run('document.querySelector(".terminal-find").click()');
       await app.run(`(() => {
@@ -802,7 +862,7 @@ async function verifyChatHistory(app, task) {
       assert.equal(await selectedModel(), '', 'A sessão começa com o padrão do provedor');
       const modelLayout = await app.run(`(() => {
         const panel = document.querySelector('.conversation-model .model-fields');
-        const toolbar = panel.closest('.conversation-toolbar');
+        const toolbar = panel.closest('.orchestrator-composer');
         const bounds = element => element.getBoundingClientRect();
         const model = panel.querySelector(${JSON.stringify(modelSelect)});
         const effort = panel.querySelector(${JSON.stringify(effortSelect)});
@@ -826,13 +886,13 @@ async function verifyChatHistory(app, task) {
       assert.deepEqual(await app.run(`Array.from(document.querySelector(${JSON.stringify(effortSelect)}).options, option => option.value)`), ['', 'low', 'medium']);
       await fill(effortSelect, 'low', 'change');
       await app.run('document.querySelector(".conversation-model .model-toolbar button").click()');
-      await waitFor(() => app.run(`document.querySelector('${modelLabel}').textContent === '${newModel} · esforço low'`));
+      await waitFor(() => app.run(`document.querySelector('${modelLabel}').textContent === '${newModel} • low'`));
       await app.run('document.querySelector(".conversation-model-status button").click()');
       assert.equal(await selectedModel(), newModel);
       assert.deepEqual(await modelOptions(), expectedOptions, `Catálogo completo de ${parent} com um modelo selecionado`);
       await fill(effortSelect, 'medium', 'change');
       await app.run('document.querySelector(".conversation-model .model-toolbar button").click()');
-      await waitFor(() => app.run(`document.querySelector('${modelLabel}').textContent === '${newModel} · esforço medium'`));
+      await waitFor(() => app.run(`document.querySelector('${modelLabel}').textContent === '${newModel} • medium'`));
       await fill('.orchestrator-composer textarea', 'Continuar após a troca');
       await app.run('document.querySelector(".orchestrator-composer button[type=submit]").click()');
       await waitFor(() => app.run(`document.querySelector('.conversation-history').textContent.includes('Continued with ${newModel}')`));
@@ -981,10 +1041,131 @@ async function verifyChatHistory(app, task) {
     console.log('Claude e Codex: modelo ativo, transferência de contexto, recuperação de falha e persistência da troca verificados.');
     const providerSwitches = [];
     const chatProvider = '[aria-label="Provedor do chat"]';
+    async function verifyProviderAlignment(provider) {
+      const layout = await app.run(`(() => {
+        const select = document.querySelector(${JSON.stringify(chatProvider)});
+        const label = select.previousElementSibling;
+        const [icon, name, arrow] = label.children;
+        const center = element => {
+          const { top, height } = element.getBoundingClientRect();
+          return top + height / 2;
+        };
+        const control = select.getBoundingClientRect();
+        return {
+          value: select.value,
+          name: name.textContent,
+          optionName: select.selectedOptions[0].textContent,
+          offsets: [icon, name, arrow].map(element => center(element) - center(select)),
+          hitTargets: [control.left + 8, control.right - 8].map(x =>
+            document.elementFromPoint(x, center(select)) === select),
+        };
+      })()`);
+      assert.equal(layout.value, provider);
+      assert.equal(layout.name, layout.optionName);
+      assert(layout.offsets.every(offset => Math.abs(offset) <= 0.5), `${provider}: ${layout.offsets}`);
+      assert.deepEqual(layout.hitTargets, [true, true], `${provider}: seletor inteiro clicável`);
+    }
     const providerValue = () => app.run(`document.querySelector('${chatProvider}')?.value`);
     const sendChat = () => app.run('document.querySelector(".orchestrator-composer button[type=submit]").click()');
     const chatContains = (value) => app.run(`document.querySelector('.conversation-history')?.textContent.includes(${JSON.stringify(value)})`);
     const fixtureEvents = async () => (await fs.readFile(path.join(fixtureBin, 'events.log'), 'utf8')).trim().split('\n').map(JSON.parse);
+    async function verifyComposerLayout(provider) {
+      assert.deepEqual(await app.run(`(() => {
+        const card = document.querySelector('.orchestrator-composer-card');
+        const bar = card.querySelector('.orchestrator-composer-options');
+        const [provider, workflow] = bar.querySelectorAll('.orchestrator-picker');
+        const autonomy = bar.querySelector('.autonomous-chat-toggle');
+        const model = bar.querySelector('[aria-label="Modelo atual"]');
+        const send = bar.querySelector('.orchestrator-send');
+        const bounds = element => element.getBoundingClientRect();
+        const stacked = bounds(card.querySelector('.orchestrator-input')).bottom === bounds(bar).top;
+        const aligned = bounds(provider).top === bounds(workflow).top &&
+          bounds(workflow).top === bounds(autonomy).top &&
+          bounds(workflow).left - bounds(provider).right <= 16;
+        const modelBesideSend = bounds(model).right < bounds(send).left;
+        const dock = card.closest('.terminal-dock');
+        const history = dock.querySelector('.conversation-history');
+        const center = element => bounds(element).left + bounds(element).width / 2;
+        const area = card.closest('.orchestrator-composer-area');
+        dock.style.width = '1100px';
+        const centered = bounds(area).width > bounds(card).width &&
+          Math.abs(center(card) - center(area)) < 1 &&
+          Math.abs(center(history) - center(area)) < 1 &&
+          bounds(history).width === bounds(card).width;
+        dock.style.removeProperty('width');
+        card.style.width = '205px';
+        const wraps = bounds(workflow).top > bounds(provider).top &&
+          Array.from(bar.children).every(item => bounds(item).right <= bounds(bar).right);
+        card.style.removeProperty('width');
+        return { stacked, aligned, modelBesideSend, centered, wraps, provider: provider.querySelector('select').value };
+      })()`), { stacked: true, aligned: true, modelBesideSend: true, centered: true, wraps: true, provider });
+      const picker = `document.querySelector('${chatProvider}')`;
+      await waitFor(() => app.run(`!${picker}.disabled`));
+      await app.run(`${picker}.focus()`);
+      await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' });
+      await app.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+      await waitFor(() => app.run(`${picker}.matches(':open')`)).catch(async error => {
+        const state = await app.run(`({
+          focused: document.activeElement === ${picker},
+          appearance: getComputedStyle(${picker}).appearance,
+          pickerAppearance: getComputedStyle(${picker}, '::picker(select)').appearance,
+        })`);
+        throw new Error(`${provider}: ${error.message} ${JSON.stringify(state)}`, { cause: error });
+      });
+      const optionIcons = await app.run(`Array.from(${picker}.options, option => {
+        const icon = option.querySelector('.orchestrator-provider-icon');
+        const rect = icon.getBoundingClientRect();
+        const image = icon.querySelector('img');
+        const visible = rect.width > 0 && rect.height > 0 &&
+          rect.bottom <= option.getBoundingClientRect().bottom;
+        const loaded = image ? image.naturalWidth > 0 : getComputedStyle(icon, '::before').content === '"✳"';
+        return [option.value, option.label, visible && loaded];
+      })`);
+      assert.deepEqual(optionIcons, [
+        ['claude', 'Claude Code', true],
+        ['codex', 'OpenAI Codex', true],
+        ['antigravity', 'Antigravity', true],
+      ]);
+      await chatKey('Escape', 'Escape', 27);
+      await waitFor(() => app.run(`!${picker}.matches(':open') && document.activeElement === ${picker}`));
+      assert.equal(await providerValue(), provider);
+    }
+    async function verifyChatMcp(target, original) {
+      await verifyComposerLayout(target);
+      await verifyViewPosition(app, target);
+      const integrations = '.orchestrator-integrations-toggle';
+      await app.run(`document.querySelector('${integrations}').click()`);
+      assert(await app.run('Boolean(document.querySelector(".chat-integrations legend"))'));
+      await verifyChatSkillScroll(app, target);
+      await fill(composer, '/mcp');
+      await sendChat();
+      const mcpPanel = '.orchestrator-composer [aria-label="Integração MCP"]';
+      await waitFor(() => app.run(`document.querySelector(${JSON.stringify(mcpPanel)})?.textContent.includes(${JSON.stringify((target === 'antigravity' ? 'agy' : target) + ' mcp add')})`));
+      await fill(composer, '/skills');
+      await sendChat();
+      await app.run(`Array.from(document.querySelectorAll('.chat-integrations label'))
+        .find(label => label.textContent.includes('Skill multi teste A')).querySelector('input').click()`);
+      await fill(composer, 'chat-mcp-test');
+      await sendChat();
+      const respondToDelegation = async (task, decision) => {
+        await waitFor(() => app.run(`document.querySelector('.conversation-approval')?.textContent.includes(${JSON.stringify(task)})`));
+        await app.run(`Array.from(document.querySelectorAll('.conversation-approval button'))
+          .find(button => button.textContent === ${JSON.stringify(decision)}).click()`);
+      };
+      await respondToDelegation('Tarefa recusada pelo chat', 'Negar');
+      await respondToDelegation('Conferir a documentação pelo chat', 'Permitir uma vez');
+      await waitFor(() => chatContains('Repasse de documentação recebido por ' + target));
+      assert(await chatContains('Integração MCP verificada por ' + target));
+      assert(await chatContains('Skills aplicadas · Skill multi teste A'));
+      assert.equal(await app.run('document.querySelector(".chat-integrations input:checked")'), null);
+      const delegated = (await readAgentMemory()).agents.filter(agent => agent.parentId === original.id && agent.driver === target);
+      assert.deepEqual(delegated.map(({ task, driver }) => ({ task, driver })),
+        [{ task: 'Conferir a documentação pelo chat', driver: target }]);
+      const bridge = (await fixtureEvents()).findLast(event => event.name === target && event.value.mcpUrl).value.mcpUrl;
+      await assert.rejects(fetch(bridge));
+      await app.run(`document.querySelector('${integrations}').click()`);
+      assert(await app.run('!document.querySelector(".chat-integrations")'));
+    }
     const agyFixture = path.join(fixtureBin, 'agy.cjs');
     const agyCli = await fs.readFile(path.join(__dirname, 'fixtures', 'antigravity-cli.cjs'), 'utf8');
     await fs.writeFile(agyFixture, windows ? agyCli : `#!${process.execPath}\n${agyCli}`, { mode: 0o755 });
@@ -1007,6 +1188,7 @@ async function verifyChatHistory(app, task) {
       await app.run('document.querySelector(".launch .primary").click()');
       const original = await waitFor(async () => (await readAgentMemory()).agents.find(agent => agent.task === task && agent.nativeResume));
       await waitFor(async () => (await providerValue()) === source);
+      await verifyProviderAlignment(source);
       await app.run(`window.arsenal.saveHandoff(${JSON.stringify(alpha)}, 'geral', '${original.id}', '${handoff}')`);
       await pasteImage();
       await fill(composer, 'Imagem do trabalho atual');
@@ -1052,20 +1234,10 @@ async function verifyChatHistory(app, task) {
       assert.equal(continuation.threadId, transferred.threadId);
       assert.equal(continuation.resumed, true);
 
+      await verifyChatMcp(target, original);
+
       assert.deepEqual(await app.run(`Array.from(document.querySelector('${chatProvider}').options, option => option.value)`),
         ['claude', 'codex', 'antigravity']);
-      assert(await app.run(`(() => {
-        const bar = document.querySelector('.orchestrator-composer-options');
-        const [provider, workflow] = bar.querySelectorAll('.workflow-chat-picker');
-        bar.style.width = '100%';
-        const aligned = provider.offsetTop === workflow.offsetTop &&
-          workflow.getBoundingClientRect().left - provider.getBoundingClientRect().right <= 16;
-        bar.style.width = '300px';
-        const wraps = workflow.offsetTop > provider.offsetTop &&
-          Array.from(bar.children).every(item => item.getBoundingClientRect().right <= bar.getBoundingClientRect().right);
-        bar.style.removeProperty('width');
-        return aligned && wraps;
-      })()`));
       await fill(composer, 'Rascunho para o Antigravity');
       await fs.writeFile(failSwitch, '');
       await fill(chatProvider, 'antigravity', 'change');
@@ -1084,6 +1256,7 @@ async function verifyChatHistory(app, task) {
           const { output } = await app.run(`window.arsenal.readAgentArchive(${JSON.stringify(alpha)}, 'geral', '${original.id}')`);
           throw new Error(error.message + '\n' + JSON.stringify(chatState) + '\n' + output.slice(-2200), { cause: error });
         });
+      await verifyProviderAlignment('antigravity');
       const agyEvents = (await fixtureEvents()).filter(event => event.name === 'antigravity');
       const agyTransfer = agyEvents.at(-1).value;
       assert.equal(agyTransfer.providerSwitch, true);
@@ -1098,6 +1271,7 @@ async function verifyChatHistory(app, task) {
       const agyContinuation = (await fixtureEvents()).filter(event => event.name === 'antigravity').at(-1).value;
       assert.equal(agyContinuation.providerContinuation, true);
       assert.equal(agyContinuation.threadId, agyTransfer.threadId);
+      await verifyChatMcp('antigravity', original);
 
       await fill(chatProvider, target, 'change');
       await waitFor(async () => (await providerValue()) === target);
@@ -1106,6 +1280,7 @@ async function verifyChatHistory(app, task) {
       assert.equal(returnTransfer.images.length, 1);
       providerSwitches.push({ id: original.id, driver: target });
     }
+    console.log('Claude, Codex e Antigravity: skills, aprovação de subagente e entrega de repasse via MCP.');
     console.log('Claude, Codex e Antigravity: troca no chat com fila, rascunho, histórico, imagens, falha recuperável e continuação.');
     await app.run('document.querySelector(".switch button").click()');
     await waitFor(() => app.run('Boolean(document.querySelector(".orchestrator-mode input"))'));
@@ -1403,6 +1578,7 @@ async function verifyChatHistory(app, task) {
       await waitFor(() => restarted.app.run(`Boolean(${selectWorker})`));
       await restarted.app.run(`${selectWorker}.click()`);
       await waitFor(() => restarted.app.run(`document.querySelector(${JSON.stringify(workerModelSelector)})?.textContent === ${JSON.stringify(label)}`));
+      await verifyViewPosition(restarted.app, driver, '.archived-output');
       const chat = await restarted.app.run(`window.arsenal.readConversation(${JSON.stringify(alpha)}, 'geral', ${JSON.stringify(worker.id)})`);
       assert.equal(chat.running, false);
       assert.deepEqual(chat.entries.map(entry => entry.kind), ['user', 'tool', 'assistant']);

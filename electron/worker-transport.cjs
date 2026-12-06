@@ -80,7 +80,7 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
     },
     send(value) { if (!stopping && !processHandle.stdin.destroyed) processHandle.stdin.write(JSON.stringify(value) + '\n'); },
     approve(key, preview, reply, shellCommand) {
-      if (closed || stopping || finishing !== undefined || approvals.has(key)) return;
+      if (closed || stopping || finishing !== undefined || approvals.has(key)) return false;
       if (isAutonomous?.()) {
         acceptAutomatically(preview, reply);
         return;
@@ -191,6 +191,22 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
     preview: () => ({ drafts: [...drafts].map(([id, text]) => ({ id, text })),
       tools: [...tools].map(([id, title]) => ({ id, title })) }),
     approvals: () => [...approvals.values()].map(entry => entry.preview),
+    requestApproval(preview, signal) {
+      if (signal.aborted) return Promise.resolve(false);
+      return new Promise(resolve => {
+        const key = randomUUID();
+        const finish = allowed => {
+          signal.removeEventListener('abort', cancel);
+          resolve(allowed);
+        };
+        const cancel = () => {
+          io.cancel(key);
+          finish(false);
+        };
+        signal.addEventListener('abort', cancel, { once: true });
+        if (io.approve(key, preview, finish) === false) finish(false);
+      });
+    },
     questions: () => [...questions.values()].map(entry => entry.preview),
     answer(id, answers) {
       if (closed || stopping || finishing !== undefined) return false;

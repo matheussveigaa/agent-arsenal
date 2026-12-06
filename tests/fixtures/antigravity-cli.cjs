@@ -14,22 +14,63 @@ const options = () => [
   { id: 'thought_level', category: 'thought_level', currentValue: effort, options: [{ value: 'low' }, { value: 'high' }] },
 ];
 
+if (args[0] === 'usage' && args.includes('--json')) {
+  send({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.63, reset_time: '2026-12-07T00:41:11Z' },
+              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.8, reset_time: '2026-12-13T19:41:11Z' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  process.exit(0);
+}
 if (args.includes('-p')) {
-  const report = args[args.indexOf('-p') + 1];
-  if (report === 'handoff') {
+  const prompt = args[args.indexOf('-p') + 1];
+  const delegated = prompt.endsWith('Conferir a documentação pelo chat') && prompt.includes('Papel: subagente');
+  const isMcpHandoff = prompt.includes('relato externo') && prompt.includes('Documentação conferida por antigravity');
+  const report = delegated ? 'Documentação conferida por antigravity'
+    : isMcpHandoff ? 'Repasse de documentação recebido por antigravity' : prompt;
+  if (report === 'handoff' || isMcpHandoff) {
     const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
     assert.ok(settings.permissions.deny.includes('mcp(*)'));
     assert.ok(settings.permissions.deny.includes('command(*)'));
     assert.ok(args.includes('--disable-slash-commands'));
   }
-  send({ event: 'init', conversation_id: sessionId, init: { model } });
-  const usage = report === 'handoff-breakdown'
-    ? { input_tokens: 8, output_tokens: 3, thinking_tokens: 2, cache_read_tokens: 5 } : { total_tokens: 11 };
-  send({ event: 'result', result: { conversation_id: sessionId, status: 'SUCCESS', response: report, usage } });
+  const conversationId = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : sessionId;
+  send({ event: 'init', conversation_id: conversationId, init: { model } });
+  if (report === 'handoff-steps') {
+    send({ event: 'step_update', step_update: { conversation_id: conversationId, step_index: 1, state: 'DONE', usage: { total_tokens: 24 } } });
+    send({ event: 'step_update', step_update: { conversation_id: conversationId, step_index: 2, state: 'DONE', usage: { total_tokens: 37 } } });
+    send({ event: 'result', result: { conversation_id: conversationId, status: 'SUCCESS', response: report, usage: { total_tokens: 61 } } });
+  } else {
+    const usage = report === 'handoff-breakdown'
+      ? { input_tokens: 8, output_tokens: 3, thinking_tokens: 2, cache_read_tokens: 5 } : { total_tokens: 11 };
+    send({ event: 'result', result: { conversation_id: conversationId, status: 'SUCCESS', response: report, usage } });
+  }
 } else {
-  assert.deepEqual(args, ['acp']);
+  assert.deepEqual(args, args.includes('--process-per-session') ? ['acp', '--process-per-session'] : ['acp']);
+  let bridge;
+  let resumed;
   const update = value => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: id, update: value } });
   const complete = (request, text) => {
+    if (text.startsWith('usage-first') || text.startsWith('usage-second')) {
+      update({ sessionUpdate: 'usage_update', used: 0, size: 1048576 });
+      update({ sessionUpdate: 'usage_update', used: 24, size: 1048576 });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+      update({ sessionUpdate: 'usage_update', used: 37, size: 1048576 });
+      send({ jsonrpc: '2.0', id: request, result: { stopReason: 'end_turn', usage: { totalTokens: 61 } } });
+      return;
+    }
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
     const usage = text.startsWith('usage-breakdown')
       ? { inputTokens: 13, outputTokens: 3, thoughtTokens: 2, cachedReadTokens: 5, cachedWriteTokens: 1 } : { totalTokens: 20 };
@@ -43,6 +84,13 @@ if (args.includes('-p')) {
     const respond = result => send({ jsonrpc: '2.0', id: rpcId, result });
     if (method === 'initialize') respond({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } });
     else if (['session/new', 'session/resume', 'session/fork'].includes(method)) {
+      assert.equal(params.mcpServers.length > 0, args.includes('--process-per-session'));
+      bridge = params.mcpServers[0];
+      resumed = method === 'session/resume';
+      if (bridge) {
+        assert.deepEqual({ ...bridge, name: undefined, url: undefined }, { type: 'http', name: undefined, url: undefined, headers: [] });
+        assert.match(bridge.name, /^agent_arsenal_[a-f0-9]+$/);
+      }
       if (method === 'session/fork') { assert.equal(params.sessionId, sessionId); id = forkId; }
       else if (method === 'session/resume') id = params.sessionId;
       respond({ sessionId: id, configOptions: options() });
@@ -54,7 +102,15 @@ if (args.includes('-p')) {
       assert.equal(params.sessionId, id);
       const text = params.prompt[0].text;
       const command = /^approval (.+)$/.exec(text)?.[1];
-      if (switchFixture && text.includes('Assimile o contexto da sessão anterior')) {
+      if (/^chat-mcp-test$/m.test(text)) {
+        const { tryChatMcp } = require('./chat-mcp-client.cjs');
+        const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
+        record({ mcpSession: true, resumed });
+        void tryChatMcp(bridge.url, text, { discover: true }).then(() => {
+          record({ mcpUrl: bridge.url });
+          complete(rpcId, 'Integração MCP verificada por antigravity');
+        }, error => { console.error(error); process.exit(8); });
+      } else if (switchFixture && text.includes('Assimile o contexto da sessão anterior')) {
         fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity',
           value: { providerSwitch: true, prompt: text, images: params.prompt.slice(1), threadId: id } }) + '\n');
         if (fs.existsSync(path.join(__dirname, 'fail-provider-switch'))) process.exit(2);

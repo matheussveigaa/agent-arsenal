@@ -3,10 +3,11 @@ const { randomUUID } = require('node:crypto');
 const { configuredArgs, reportedModel } = require('./models.cjs');
 const { startWorker } = require('./worker-transport.cjs');
 const { approvalAdapter } = require('./approval-adapters.cjs');
+const { openChatMcp, toolText } = require('./chat-mcp.cjs');
 const { workflowSummary, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch } = require('./workflows.cjs');
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
-  usage = {}, workflow, saveWorkflow, launchWorkflowChild }) {
+  usage = {}, workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild }) {
   const events = new EventEmitter();
   const queue = [];
   let worker;
@@ -22,6 +23,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   let autonomous = false;
   let effective = {};
   const emptyPreview = { drafts: [], tools: [] };
+  const mcpName = 'agent_arsenal_' + randomUUID().slice(0, 8);
 
   function state() {
     return {
@@ -84,7 +86,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     while (queue.length && !closing) {
       const turn = queue.shift();
       const activeWorkflow = turn.workflow;
-      const { handoff, start, finish, label, message, source, change, workflowControl, ...input } = turn;
+      const { handoff, start, finish, label, message, source, change, workflowControl, skills, ...input } = turn;
       if (!turn.continuation) interrupted = false;
       events.emit('state');
       let result = { exitCode: 125, report: '' };
@@ -93,6 +95,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       const mainStep = batch && batch.find(step => step.execution !== 'subagent');
       let childResults = [];
       let mainInterrupted = false;
+      let chatMcp;
       try {
         if (workflowControl === 'cancel') {
           await checkpoint(finishWorkflow(workflow, 'cancelled'));
@@ -137,13 +140,42 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             : turnDriver.getPromptArgs(prompt, freshId);
           const baseArgs = handoff || (change && turnDriver.id === 'claude') ? turnDriver.reportOnlyArgs(args) : args;
           const configured = configuredArgs(baseArgs, turnDriver.id, settings);
+          if (!handoff && !change && !activeWorkflow && loadSkills && launchChatChild) {
+            let launching = false;
+            const launched = new Map();
+            chatMcp = await openChatMcp(mcpName, {
+              skills: loadSkills,
+              async launch(task, signal) {
+                if (signal.aborted || closing || interrupted || !worker) return toolText('O turno foi encerrado.', true);
+                if (launched.has(task)) return launched.get(task);
+                if (launching) return toolText('Aguarde a solicitação de subagente em andamento.', true);
+                launching = true;
+                try {
+                  const allowed = await worker.requestApproval({ title: 'Lançar subagente no Agent Arsenal', detail: task, cwd }, signal);
+                  if (!allowed || closing || interrupted || signal.aborted) return toolText('Lançamento não autorizado.', true);
+                  const child = await launchChatChild({ driver: turnDriver.id, task, configuration: settings, signal });
+                  const reply = toolText(`Subagente iniciado na árvore da sessão (ID: ${child.id}). O repasse será entregue ao chat quando houver resultado.`);
+                  launched.set(task, reply);
+                  activity('notice', 'Subagente iniciado · ' + task.slice(0, 300));
+                  return reply;
+                } finally {
+                  launching = false;
+                }
+              },
+            });
+            if (closing || interrupted) continue;
+          }
+          const antigravity = turnDriver.id === 'antigravity';
           const adapter = !handoff && approvalAdapter(turnDriver.id, { args: configured, cwd, configuration: settings,
-            nativeId: change && !target && turnDriver.id === 'antigravity' ? nativeId : resumeId,
+            nativeId: change && !target && antigravity ? nativeId : resumeId,
             prompt, images, bootstrap: Boolean(change), transfer: Boolean(target),
+            mcpServers: antigravity && chatMcp ? [chatMcp.acpServer] : undefined,
             reportOnlyArgs: args => turnDriver.reportOnlyArgs(args) });
           const recorded = usage.total;
           const previousNativeTotal = change ? undefined : usage.nativeTotal;
-          worker = startWorker(target?.command ?? command, [...(target?.prefix ?? prefix), ...(adapter ? adapter.args : configured)],
+          const providerArgs = adapter?.args ?? configured;
+          const workerArgs = chatMcp && !antigravity ? chatMcp.args(turnDriver.id, providerArgs) : providerArgs;
+          worker = startWorker(target?.command ?? command, [...(target?.prefix ?? prefix), ...workerArgs],
             cwd, turnDriver, adapter, commandApprovals, { resumed: Boolean(resumeId), nativeTotal: previousNativeTotal }, () => !target && autonomous);
           dispatched = true;
           if (!change) {
@@ -163,7 +195,10 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           if (activeWorkflow && !batch) {
             if (turn.initial) events.emit('activity', { kind: 'user', text: message, images });
             workflowNotice(activeWorkflow, turn.continuation ? `Início após ${activeWorkflow.event}` : 'Etapa iniciada');
-          } else if (!activeWorkflow && !change) events.emit('activity', { kind: handoff ? 'handoff' : 'user', text: message, source, images });
+          } else if (!activeWorkflow && !change) {
+            events.emit('activity', { kind: handoff ? 'handoff' : 'user', text: message, source, images });
+            if (skills?.length) activity('notice', 'Skills aplicadas · ' + skills.map(skill => skill.name).join(', '));
+          }
           worker.onData(data => events.emit('data', data));
           worker.onActivity(part => { if (!change || part.kind === 'error') events.emit('activity', part); });
           worker.onApproval(() => events.emit('state'));
@@ -232,6 +267,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           continue;
         }
       } finally {
+        chatMcp?.close();
         worker = undefined;
         events.emit('preview');
         if (change) {
@@ -321,9 +357,10 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     removeMessage(id) {
       const index = queue.findIndex(turn => !turn.handoff && !turn.change && turn.id === id);
       if (closing || index < 0) return false;
-      const [{ message, text, images }] = queue.splice(index, 1);
+      const [{ message, text, images, skills }] = queue.splice(index, 1);
       events.emit('state');
-      return { message: text ?? message, images: images ?? [] };
+      return { message: text ?? message, images: images ?? [],
+        ...(skills?.length && { skills: skills.map(({ id, scope }) => ({ id, scope })) }) };
     },
     onData: callback => subscribe('data', callback),
     onExit: callback => subscribe('exit', callback),

@@ -21,7 +21,7 @@ const { readProjectInstructions } = require('./project-instructions.cjs');
 const { validateMessageImages } = require('./message-images.cjs');
 const { conversationLog } = require('./conversation-log.cjs');
 const { openConversationLink } = require('./conversation-links.cjs');
-const { tokenSnapshot, codexLimits, antigravityLimits, mergeLimits } = require('./provider-usage.cjs');
+const { tokenSnapshot, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./provider-usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./workflows.cjs');
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.agentarsenal.desktop');
@@ -444,7 +444,7 @@ ipcMain.handle('handoff:copy', async (_, projectPath, contextId, agentId) => {
   if (!result || !report.parentId) throw new Error('Este subagente ainda não registrou um resultado.');
   clipboard.writeText(handoffPrompt({ ...report, result }));
 });
-ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId) => {
+ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId, selections = []) => {
   const session = sessions.get(id);
   if (!session?.handoffQueue || session.exited || session.stopping) throw new Error('O orquestrador integrado foi encerrado.');
   const images = validateMessageImages(attachments);
@@ -454,7 +454,8 @@ ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId) =>
   const context = await memory.getContext(session.contextStorage, session.contextId, { sessionId: id });
   if (sessions.get(id) !== session || session.stopping || session.exited) throw new Error('O orquestrador integrado foi encerrado.');
   const instructions = await readProjectInstructions(session.directory);
-  const request = text.trim() || 'Considere as imagens anexadas.';
+  const selectedSkills = resolveSkills(Array.isArray(selections) && selections.length ? await registry.load(session.directory) : [], selections);
+  const request = buildSkillRequest(text.trim() || 'Considere as imagens anexadas.', selectedSkills);
   const buildPrompt = task => memory.buildContextPrompt(context, id, task, { instructions, limit: 16000 });
   const message = memory.archiveOutput(text.trim());
   let workflow;
@@ -467,15 +468,17 @@ ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId) =>
   if (sessions.get(id) !== session || session.stopping || session.exited) throw new Error('O orquestrador integrado foi encerrado.');
   if (workflow) session.pty.startWorkflow(workflow);
   else {
-    const prompt = buildPrompt(request);
-    if (prompt.length > 16000 || prompt.includes('\0')) throw new Error('Reduza o tamanho da mensagem ou do AGENTS.md para continuar.');
+    const prompt = memory.buildContextPrompt(context, id, request,
+      { instructions, limit: 16000, chatTools: true });
+    if (prompt.length > 16000 || prompt.includes('\0')) throw new Error('Reduza o tamanho da mensagem, das skills ou do AGENTS.md para continuar.');
     const imageLabel = images.length ? ` [${images.length} ${images.length === 1 ? 'imagem anexada' : 'imagens anexadas'}]` : '';
-    if (!session.pty.push({ prompt, message, text, images, label: '[Você] ' + message.replace(/\n/g, '\r\n') + imageLabel })) {
+    const skills = selectedSkills.map(({ id, scope, name }) => ({ id, scope, name }));
+    if (!session.pty.push({ prompt, message, text, images, skills, label: '[Você] ' + message.replace(/\n/g, '\r\n') + imageLabel })) {
       throw new Error('A fila de mensagens do orquestrador está cheia.');
     }
   }
   if (!session.task && !session.title) {
-    session.title = (message || request).slice(0, 500);
+    session.title = (message || 'Considere as imagens anexadas.').slice(0, 500);
     await session.saveTitle(session.title).then(contextChanged, error => {
       console.warn('Session title:', error.message);
     });
@@ -606,7 +609,7 @@ ipcMain.handle('harness:models', async (_, expected, id) => {
   return binary ? modelCatalog(driver, binary, expected) : [];
 });
 
-async function launchSession(options, directory, contextStorage, restore, workflowChild) {
+async function launchSession(options, directory, contextStorage, restore, workflowChild, signal) {
   if (shuttingDown) throw new Error('O aplicativo está sendo encerrado.');
   const driver = Object.hasOwn(drivers, options.driver) ? drivers[options.driver] : null;
   if (!driver) throw new Error('Harness inválido.');
@@ -616,7 +619,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   const integrated = !background && options.integrated === true;
   const contextId = options.contextId ?? 'geral';
   const parent = background && typeof options.parentId === 'string' ? sessions.get(options.parentId) : null;
-  const parentAvailable = () => parent && sessions.get(options.parentId) === parent && !parent.exited && !parent.stopping
+  const parentAvailable = () => !signal?.aborted && parent && sessions.get(options.parentId) === parent && !parent.exited && !parent.stopping
     && !deletingSessions.has(options.parentId)
     && parent.mode === 'interactive' && parent.contextStorage === contextStorage && parent.contextId === contextId;
   if (background && !parentAvailable()) throw new Error('Selecione um orquestrador ativo neste contexto para lançar o subagente.');
@@ -637,6 +640,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
     : buildSkillRequest(task, skills);
   const prompt = workflowChild ? '' : memory.buildContextPrompt(context, id, request, {
     parent: parentRecord, previousId, instructions: await readProjectInstructions(directory), limit: 16000,
+    chatTools: integrated,
   });
   if (prompt.length > 16000 || prompt.includes('\0')) throw new Error('Reduza o tamanho da tarefa, da skill ou do AGENTS.md para iniciar a sessão.');
   const savedIdentity = restore?.previous.nativeId;
@@ -725,6 +729,13 @@ async function launchSession(options, directory, contextStorage, restore, workfl
         ? startOrchestrator({ command, prefix: commandArgs, cwd: directory, driver,
           configuration, nativeId: nativeResume ? savedIdentity : undefined, newIdentity, commandApprovals, usage,
           workflow, saveWorkflow: run.workflow,
+          loadSkills: () => registry.load(directory),
+          launchChatChild: child => withMemory(contextStorage, async () => {
+            const session = await launchSession({ ...child.configuration, driver: child.driver, mode: 'background-subagent',
+              contextId, parentId: id, prompt: child.task }, directory, contextStorage, undefined, undefined, child.signal);
+            emit({ type: 'session-launched', session });
+            return session;
+          }),
           launchWorkflowChild: child => launchSession({ ...child.options, driver: child.driver, mode: 'background-subagent',
             contextId, parentId: id, prompt: child.name }, directory, contextStorage, undefined, child) })
         : pty.spawn(command, [...(identityTracker?.args ?? []), ...commandArgs], { name: 'xterm-256color', cols: 100, rows: 30,
@@ -759,8 +770,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
       record.name = driver.displayName;
       record.invocation = { command, prefix };
       record.limits = undefined;
-      record.quotaProbe?.kill();
-      record.quotaProbe = undefined;
+      record.cancelLimitsProbe?.();
       emit({ type: 'session-provider', id, provider: { driver: driver.id, name: driver.displayName, ...configuration, nativeResume: true } });
       contextChanged();
     },
@@ -804,53 +814,44 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   }
   terminal.onUsage?.(updateUsage);
   if (record.conversation && command) {
-    let lastProbe;
-    record.refreshLimits = () => {
-      const quotaDriver = drivers[record.driver];
-      if (quotaDriver.id !== 'codex' && quotaDriver.id !== 'antigravity') return;
-      const invocation = record.invocation;
-      const lastUpdate = Math.max(lastProbe?.invocation === invocation ? lastProbe.at : 0,
-        ...(record.limits ?? []).map(limit => limit.updatedAt));
-      if (shuttingDown || record.exited || record.quotaProbe || (integrated && terminal.state().running)
-        || Date.now() - lastUpdate < 55000) return;
-      lastProbe = { invocation, at: Date.now() };
-      const previous = record.limits;
-      const agy = quotaDriver.id === 'antigravity';
-      const adapter = agy ? {
-        start() {},
-        receive(reply, io) {
-          if (reply.status === 'SUCCESS') {
-            io.limits(antigravityLimits(reply), true);
-            io.finish(0);
-          } else io.finish(1);
-          return true;
-        },
-      } : {
-        start: io => io.send(codexInitializeRequest()),
-        receive(reply, io) {
-          if (reply.id === 1 && reply.result) {
-            io.send({ method: 'initialized' });
-            io.send({ id: 2, method: 'account/rateLimits/read' });
-          } else if (reply.id === 2) {
-            if (reply.result) io.limits(codexLimits(reply.result), true);
-            io.finish(0);
-          } else if (reply.id === 1) io.finish(1);
-          return true;
-        },
-      };
-      const probe = startWorker(invocation.command, [...invocation.prefix, ...(agy ? antigravityQuotaArgs : ['app-server'])],
-        directory, quotaDriver, adapter);
-      record.quotaProbe = probe;
-      const timeout = setTimeout(() => probe.kill(), 8000);
-      probe.onLimits((windows, replace) => {
-        if (record.invocation === invocation && record.limits === previous
-          && !(integrated && terminal.state().running)) updateLimits(windows, replace);
-      });
-      probe.onExit(() => {
-        clearTimeout(timeout);
-        if (record.quotaProbe === probe) record.quotaProbe = undefined;
-      });
-    };
+    const refresher = createLimitRefresher({
+      getDriver: () => record.driver,
+      getInvocation: () => record.invocation,
+      getLimits: () => record.limits,
+      isBlocked: () => shuttingDown || record.exited,
+      isRunning: () => Boolean(integrated && terminal.state().running),
+      onLimits: updateLimits,
+      startProbe(driverId, invocation) {
+        const quotaDriver = drivers[driverId];
+        const agy = quotaDriver.id === 'antigravity';
+        const adapter = agy ? {
+          start() {},
+          receive(reply, io) {
+            if (reply.status === 'SUCCESS') {
+              io.limits(antigravityLimits(reply), true);
+              io.finish(0);
+            } else io.finish(1);
+            return true;
+          },
+        } : {
+          start: io => io.send(codexInitializeRequest()),
+          receive(reply, io) {
+            if (reply.id === 1 && reply.result) {
+              io.send({ method: 'initialized' });
+              io.send({ id: 2, method: 'account/rateLimits/read' });
+            } else if (reply.id === 2) {
+              if (reply.result) io.limits(codexLimits(reply.result), true);
+              io.finish(0);
+            } else if (reply.id === 1) io.finish(1);
+            return true;
+          },
+        };
+        return startWorker(invocation.command, [...invocation.prefix, ...(agy ? antigravityQuotaArgs : ['app-server'])],
+          directory, quotaDriver, adapter);
+      },
+    });
+    record.refreshLimits = refresher.refresh;
+    record.cancelLimitsProbe = refresher.cancel;
   }
   const append = entry => {
     record.conversation.add(entry);
@@ -891,7 +892,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   });
   terminal.onExit(({ exitCode, signal, report }) => {
     record.exited = true;
-    record.quotaProbe?.kill();
+    record.cancelLimitsProbe?.();
     record.exitCode = exitCode ?? (signal ? 128 + signal : 1);
     if (background) updated();
     const save = identityTracker ? identityTracker.close().then(() => record.saveOutput()) : record.saveOutput();
@@ -906,10 +907,14 @@ async function launchSession(options, directory, contextStorage, restore, workfl
         if (sessions.get(id) === record) emit({ type: 'conversation-preview', id, preview: terminal.preview() });
       }, 40);
     });
+    let wasRunning = false;
     terminal.onState(() => {
       const { running, queued, approvals, questions } = terminal.state();
       emit({ type: 'session-activity', id, activity: { running, queued, approvals: approvals.length, questions: questions.length } });
       updated();
+      if (wasRunning && !running && record.driver === 'antigravity') record.refreshLimits?.(true);
+      else if (!wasRunning && running && record.driver === 'antigravity' && !record.limits?.length) record.refreshLimits?.();
+      wasRunning = running;
     });
     if (recoveryNote) append({ kind: 'notice', text: recoveryNote.trim().slice(1, -1) });
     if (task) {

@@ -1,12 +1,12 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ChevronRight, GitBranch, LoaderCircle, MessageSquare, TerminalSquare, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, GitBranch, LoaderCircle, MessageSquare, Terminal, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
 import { subagentModelLabel, type AgentSession } from './agents';
 import { ActivityGroup, type ActivityEntry } from './conversation-activity';
 import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
-import type { HarnessModel, SessionModel } from './session-models';
+import { providerIcons, type HarnessModel, type SessionModel } from './session-models';
 import imageLimits from '../electron/message-images.json';
 import './orchestrator.css';
 import { WorkflowStatus, type Workflow, type WorkflowRun } from './workflows';
@@ -29,15 +29,36 @@ export type Conversation = ConversationPage & { running: boolean; queued: number
   effective?: SessionModel; changingModel?: boolean; changingProvider?: boolean; autonomous?: boolean; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
   pendingMessages?: { id: string; message: string; imageCount?: number }[] };
 export type SessionActivity = { running: boolean; queued: number; approvals: number; questions?: number };
-export type ComposerDraft = { message: string; images: string[] };
+export type ChatSkillRef = { id: string; scope: string };
+type ChatSkill = ChatSkillRef & { name: string };
+export type ComposerDraft = { message: string; images: string[]; skills?: ChatSkillRef[] };
 export const emptyComposerDraft: ComposerDraft = { message: '', images: [] };
 const commands = [
   { name: 'model', label: 'Alterar modelo e esforço' },
   { name: 'status', label: 'Ver o estado da sessão' },
   { name: 'resume', label: 'Retomar uma conversa' },
   { name: 'subagente', label: 'Configurar um subagente' },
+  { name: 'skills', label: 'Selecionar skills para a próxima mensagem' },
+  { name: 'mcp', label: 'Ver como conectar servidores MCP' },
 ] as const;
-export type ChatPanel = Exclude<(typeof commands)[number]['name'], 'subagente'>;
+export type ChatPanel = 'model' | 'status' | 'resume';
+const sameSkill = (left: ChatSkillRef, right: ChatSkillRef) => left.id === right.id && left.scope === right.scope;
+
+function McpHelp({ provider }: { provider: string }) {
+  const cli = provider === 'antigravity' ? 'agy' : provider;
+  const { command, docs } = {
+    claude: { command: 'claude mcp add --transport http servidor https://exemplo.com/mcp', docs: 'https://code.claude.com/docs/en/mcp' },
+    codex: { command: 'codex mcp add servidor --url https://exemplo.com/mcp', docs: 'https://developers.openai.com/codex/mcp' },
+    agy: { command: 'agy mcp add --type http servidor https://exemplo.com/mcp', docs: 'https://antigravity.google/docs/mcp/' },
+  }[cli as 'claude' | 'codex' | 'agy'];
+  return <>
+    <p>Peça ao chat para consultar uma skill ou lançar um subagente do Agent Arsenal.</p>
+    <p>Execute o comando no terminal do projeto para conectar um servidor HTTP externo.</p>
+    <code>{command}</code>
+    <p>Verifique com <code>{cli} mcp list</code> e peça ao chat para usar o servidor na próxima mensagem.</p>
+    <a href={docs} target="_blank" rel="noreferrer">Configuração, servidores locais e autenticação</a>
+  </>;
+}
 const manualModelOption = ':manual';
 
 type Group = { key: number; items: Entry[]; tools: boolean };
@@ -108,8 +129,8 @@ function Message({ entry, agent, project, prepareHandoff }: {
   </article>;
 }
 
-function ConversationModel({ session, conversation, openPanel, closePanel }: {
-  session: AgentSession; conversation?: Conversation; openPanel: boolean; closePanel(): void;
+function ConversationModel({ session, conversation, openPanel, closePanel, compact = false }: {
+  session: AgentSession; conversation?: Conversation; openPanel: boolean; closePanel(): void; compact?: boolean;
 }) {
   const [draft, setDraft] = useState<SessionModel>();
   const [models, setModels] = useState<HarnessModel[]>();
@@ -120,7 +141,7 @@ function ConversationModel({ session, conversation, openPanel, closePanel }: {
   const active = conversation?.effective?.model ?? configuration.model ?? 'Padrão do provedor';
   const activeEffort = conversation?.effective?.effort ?? configuration.effort;
   const background = session.mode === 'background-subagent';
-  const label = background ? subagentModelLabel(session) : active + (activeEffort ? ' · esforço ' + activeEffort : '');
+  const label = background ? subagentModelLabel(session) : active + (activeEffort ? (compact ? ' • ' : ' · esforço ') + activeEffort : '');
   const editable = Boolean(!background && conversation?.configuration && !session.archived && session.exitCode === undefined);
   const selected = models?.find(model => draft?.model ? model.id === draft.model : model.isDefault);
   const levels = selected?.efforts ?? (session.driver !== 'codex'
@@ -157,11 +178,13 @@ function ConversationModel({ session, conversation, openPanel, closePanel }: {
     }
   }
 
+  const currentModel = <span aria-label={background ? 'Modelo e esforço do subagente' : 'Modelo atual'} title={label}>{label}</span>;
   return <div className="conversation-model">
     <div className="conversation-model-status">
-      <span aria-label={background ? 'Modelo e esforço do subagente' : 'Modelo atual'} title={label}>{label}</span>
-      {editable && <button type="button" className="context-action" onClick={open} disabled={Boolean(draft) || conversation?.changingModel}>
-        <span className="conversation-model-label">Alterar modelo e esforço</span>
+      {(!compact || !editable) && currentModel}
+      {editable && <button type="button" className="context-action" onClick={open} disabled={Boolean(draft) || conversation?.changingModel}
+        aria-label={compact ? 'Alterar modelo e esforço (' + label + ')' : undefined}>
+        {compact ? currentModel : <span className="conversation-model-label">Alterar modelo e esforço</span>}
       </button>}
       {conversation?.changingModel && <span role="status">Troca solicitada</span>}
     </div>
@@ -305,11 +328,11 @@ function ResumePicker({ sessions, resume, close }: {
   </div>;
 }
 
-export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff }: {
+export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer }: {
   session: AgentSession; conversation?: Conversation; error?: string; raw: boolean; showRaw(value: boolean): void;
   panel?: ChatPanel; closePanel(): void; resumable: AgentSession[]; resume(id: string): void;
   recover(id: string): Promise<void>; canRecover: boolean;
-  prepareHandoff(text: string): void;
+  prepareHandoff(text: string): void; hasComposer: boolean;
 }) {
   const [preview, setPreview] = useState<ConversationPreview>();
   const [following, setFollowing] = useState(true);
@@ -338,6 +361,7 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const entries = visiblePage?.entries ?? [];
   const activity = groupActivity(entries);
   const waiting = conversation?.running;
+  const commandTitle = live?.tools.map(tool => tool.title).join(' · ') || 'Em execução';
   const queued = conversation?.queued ?? 0;
   const approvals = conversation?.approvals?.filter(item => item.id !== answered) ?? [];
   const questions = conversation?.questions ?? [];
@@ -401,7 +425,7 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       respond={answers => window.arsenal.answerQuestion(session.project, session.contextId, session.id, question.id, answers)}/>)}
   </>;
   const background = session.mode === 'background-subagent';
-  return <section className={'orchestrator-pane' + (raw ? ' raw' : '')} aria-label={background ? 'Conversa do subagente' : 'Orquestrador integrado'}>
+  const content = <>
     {conversation?.workflow && <WorkflowStatus key={conversation.workflow.id} sessionId={session.id} run={conversation.workflow}
       editable={!session.archived && session.exitCode === undefined && !conversation.running}/>}
     {!raw && <ConversationUsage session={session} usage={conversation?.usage} limits={conversation?.limits}
@@ -427,11 +451,27 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       }}>
         {error && <p className="conversation-note error" role="alert">{error}</p>}
         {historyError && <p className="conversation-note error" role="alert">{historyError}</p>}
-        {!error && !conversation && <p className="conversation-empty" role="status">Carregando conversa…</p>}
-        {conversation && !activity.length && <p className="conversation-empty">
-          {session.archived ? 'A saída das sessões anteriores está disponível em Saída do CLI.'
-            : background ? 'Aguardando atividade do subagente…' : 'Envie uma mensagem para começar.'}
-        </p>}
+        {!error && !conversation && <div className="conversation-empty" role="status">
+          <span className="conversation-empty-icon" aria-hidden="true"><LoaderCircle size={18} className="conversation-spinner"/></span>
+          <p className="conversation-empty-title">Carregando conversa…</p>
+        </div>}
+        {conversation && !activity.length && <div className="conversation-empty">
+          <span className="conversation-empty-icon" aria-hidden="true">
+            {session.archived ? <Terminal size={18}/>
+              : background ? <Bot size={18}/>
+                : <ChatProviderIcon provider={session.driver}/>}
+          </span>
+          <p className="conversation-empty-title">
+            {session.archived ? 'Sessão arquivada'
+              : background ? 'Aguardando atividade do subagente…'
+                : 'Envie uma mensagem para começar.'}
+          </p>
+          <p className="conversation-empty-subtitle">
+            {session.archived ? 'A saída das sessões anteriores está disponível em Saída do CLI.'
+              : background ? 'As respostas e ações executadas pelo subagente aparecerão aqui.'
+                : <>Digite abaixo para iniciar a conversa ou use <code>/</code> para comandos rápidos.</>}
+          </p>
+        </div>}
         {activity.map(group => group.tools
           ? <ActivityGroup key={group.key} entries={group.items}/>
           : <Message key={group.key} entry={group.items[0]} agent={session.name} project={session.project}
@@ -458,19 +498,22 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       </li>)}</ul>
     </details>}
     {queueError && <p className="conversation-note error" role="alert">{queueError}</p>}
+  </>;
+  return <section className={'orchestrator-pane' + (raw ? ' raw' : '')} aria-label={background ? 'Conversa do subagente' : 'Orquestrador integrado'}>
+    <div className="conversation-content">{content}</div>
     <div className="conversation-toolbar">
-      <div className="conversation-views ui-selector" role="group" aria-label="Visualização da sessão">
-        <button type="button" aria-pressed={!raw} onClick={() => showRaw(false)}><MessageSquare size={14}/> Conversa</button>
-        <button type="button" aria-pressed={raw} onClick={() => showRaw(true)}><TerminalSquare size={14}/> Saída do CLI</button>
-      </div>
       <div className="conversation-status" role="status">
         {waiting && <><LoaderCircle size={13} className="conversation-spinner"/>
-          {live?.tools.map(tool => tool.title).join(' · ') || 'Em execução'}</>}
+          <div className="conversation-command" title={commandTitle}>{commandTitle}</div></>}
         {approvals.length > 0 && <span>Aguardando permissão ({approvals.length})</span>}
         {questions.length > 0 && <span>Aguardando resposta ({questions.length})</span>}
         {queued > 0 && <span>{queued} na fila</span>}
       </div>
-      <ConversationModel key={session.driver} session={session} conversation={conversation} openPanel={panel === 'model'} closePanel={closePanel}/>
+      <div className="conversation-views" role="group" aria-label="Visualização da sessão">
+        <button type="button" aria-pressed={!raw} onClick={() => showRaw(false)}><MessageSquare size={14}/> Conversa</button>
+        <button type="button" aria-label="Saída do CLI" aria-pressed={raw} onClick={() => showRaw(true)}><Terminal size={14}/> CLI</button>
+      </div>
+      {!hasComposer && <ConversationModel key={session.driver} session={session} conversation={conversation} openPanel={panel === 'model'} closePanel={closePanel}/>}
     </div>
   </section>;
 }
@@ -489,14 +532,26 @@ function imageBytes(url: string) {
   return base64Length * 3 / 4 - (url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0);
 }
 
-export function OrchestratorComposer({ id, project, contextId, draft, updateDraft, delegate, openPanel, entries, running, recovering,
-  autonomous, provider, providers, changingModel, changingProvider, workflows, workflow, selectWorkflow }: {
-  id: string; project: string; contextId: string; draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
+function ChatProviderIcon({ provider }: { provider: string }) {
+  const icon = Object.hasOwn(providerIcons, provider) ? providerIcons[provider] : <Bot size={16}/>;
+  return <span className="orchestrator-provider-icon" aria-hidden="true" data-glyph={typeof icon === 'string' ? icon : undefined}>
+    {typeof icon !== 'string' && icon}
+  </span>;
+}
+
+export function OrchestratorComposer({ session, conversation, modelOpen, closePanel, draft, updateDraft, delegate, openPanel, entries, running, recovering,
+  autonomous, provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow }: {
+  session: AgentSession; conversation?: Conversation; modelOpen: boolean; closePanel(): void;
+  draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
   openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean; autonomous: boolean;
   provider: string; providers: { id: string; name: string }[]; changingModel: boolean; changingProvider: boolean;
+  skills: ChatSkill[];
   workflows: Workflow[]; workflow?: string; selectWorkflow(id?: string): void;
 }) {
-  const { message, images } = draft;
+  const { id, project, contextId } = session;
+  const { message, images, skills: selectedSkills } = draft;
+  const selectedProvider = providers.find(item => item.id === provider);
+  const [extras, setExtras] = useState<'skills' | 'mcp'>();
   const [sending, setSending] = useState(false);
   const [requestedProvider, setRequestedProvider] = useState<string>();
   const [canContinue, setCanContinue] = useState(false);
@@ -507,6 +562,7 @@ export function OrchestratorComposer({ id, project, contextId, draft, updateDraf
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuDismissed, setMenuDismissed] = useState(false);
   const menuId = useId();
+  const integrationsId = useId();
   const history = useRef<{ index: number; original: string; messages: string[] }>();
   const input = useRef<HTMLTextAreaElement>(null);
   const mounted = useRef(false);
@@ -606,22 +662,24 @@ export function OrchestratorComposer({ id, project, contextId, draft, updateDraf
       if (images.length) { setError('Remova as imagens para usar /' + command.name + '.'); return; }
       if (args && command.name !== 'subagente') { setError('Use /' + command.name + ' para abrir o seletor.'); return; }
       if (command.name === 'subagente') delegate(args?.trim() ?? '');
+      else if (command.name === 'skills' || command.name === 'mcp') setExtras(command.name);
       else openPanel(command.name);
       setError('');
       history.current = undefined;
-      updateDraft(() => emptyComposerDraft);
+      updateDraft(current => ({ ...current, message: '' }));
       return;
     }
     setSending(true);
     setError('');
     try {
-      await window.arsenal.sendPrompt(id, value, images, workflow);
+      await window.arsenal.sendPrompt(id, value, images, workflow, selectedSkills);
       setCanContinue(false);
       if (workflow) selectWorkflow();
       history.current = undefined;
       updateDraft(current => ({
         message: current.message === message ? '' : current.message,
         images: current.images === images ? [] : current.images,
+        skills: current.skills === selectedSkills ? undefined : current.skills,
       }));
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
@@ -630,32 +688,38 @@ export function OrchestratorComposer({ id, project, contextId, draft, updateDraf
     }
   }
 
-  return <form className="orchestrator-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
-    <div className="orchestrator-composer-options">
-      {providers.length > 1 && providers.some(item => item.id === provider) &&
-        <label className="workflow-chat-picker">Provedor do chat
-          <select aria-label="Provedor do chat" value={provider} disabled={switching || changingModel || sending || togglingAutonomous}
-            onChange={event => void switchProvider(event.target.value)}>
-            {providers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select>
-        </label>}
-      <label className="workflow-chat-picker">Workflow da próxima tarefa
-        <select value={workflow ?? ''} disabled={sending || !workflows.length} onChange={event => selectWorkflow(event.target.value || undefined)}>
-          <option value="">Sem workflow</option>
-          {workflows.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select>
-      </label>
-      <label className="autonomous-chat-toggle" title="Aprova automaticamente qualquer solicitação de permissão do provedor nesta conversa">
-        <input type="checkbox" checked={autonomous} disabled={togglingAutonomous || switching}
-          onChange={event => void toggleAutonomous(event.target.checked)}/>
-        <span>Modo autônomo</span>
-      </label>
-      {canContinue && !message.trim() && !images.length && !workflow && entries.some(entry => entry.kind === 'user') &&
-        <button type="button" className="context-action" disabled={sending || switching || recovering}
-          onClick={() => void send('Continue a tarefa em andamento de onde parou, considerando o progresso e as pendências da conversa.')}>
-          Continuar tarefa
-        </button>}
-    </div>
+  return <div className="orchestrator-composer-area"><form className="orchestrator-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
+    {extras && <div className="orchestrator-integrations" id={integrationsId}>
+      <div className="orchestrator-integration-actions">
+        <button type="button" className="context-action" aria-pressed={extras === 'skills'}
+        onClick={() => setExtras(current => current === 'skills' ? undefined : 'skills')}>
+          Skills{selectedSkills?.length ? ' (' + selectedSkills.length + ')' : ''}
+        </button>
+        <button type="button" className="context-action" aria-pressed={extras === 'mcp'}
+          onClick={() => setExtras(current => current === 'mcp' ? undefined : 'mcp')}>MCP</button>
+      </div>
+      {extras === 'skills' && <fieldset className="chat-integrations chat-skills">
+        <legend>Skills da próxima mensagem</legend>
+        {skills.length ? <div className="chat-skills-list" tabIndex={0}>
+          {skills.map(skill => <label key={JSON.stringify([skill.id, skill.scope])}>
+            <input type="checkbox" disabled={sending || recovering} checked={selectedSkills?.some(item => sameSkill(item, skill)) ?? false}
+              onChange={event => {
+                const checked = event.target.checked;
+                updateDraft(current => ({ ...current, skills: checked
+                  ? [...(current.skills ?? []), { id: skill.id, scope: skill.scope }]
+                  : current.skills?.filter(item => !sameSkill(item, skill)) }));
+              }}/>
+            <span>{skill.name}</span> <small>{skill.scope}</small>
+          </label>)}
+        </div> : <p>Nenhuma skill disponível na biblioteca.</p>}
+        {selectedSkills?.some(selected => !skills.some(skill => sameSkill(selected, skill))) &&
+          <button type="button" className="context-action" disabled={sending || recovering}
+            onClick={() => updateDraft(current => ({ ...current, skills: current.skills?.filter(selected => skills.some(skill => sameSkill(selected, skill))) }))}>
+            Remover skills indisponíveis
+          </button>}
+      </fieldset>}
+      {extras === 'mcp' && <section aria-label="Integração MCP" className="chat-integrations"><McpHelp provider={provider}/></section>}
+    </div>}
     {switching && <p role="status">Troca de provedor solicitada. As mensagens na fila serão concluídas antes da transferência.</p>}
     {!!matches.length && <ul className="orchestrator-commands" id={menuId} role="listbox" aria-label="Comandos do chat">
       {matches.map(({ name, label }, index) => <li key={name} role="option" id={`${menuId}-${index}`} aria-selected={index === selection}
@@ -674,59 +738,103 @@ export function OrchestratorComposer({ id, project, contextId, draft, updateDraf
           }}><X size={13}/></button>
       </div>)}
     </div>}
-    <div className="orchestrator-input">
-      <ChevronRight size={17} aria-hidden="true"/>
-      <TextareaAutosize ref={input} aria-label="Mensagem ao orquestrador" placeholder="Mensagem ao orquestrador…" minRows={1} maxRows={4} value={message}
-      aria-controls={matches.length ? menuId : undefined} aria-activedescendant={selection >= 0 ? `${menuId}-${selection}` : undefined}
-      maxLength={10000} readOnly={sending || recovering} onChange={event => {
-        const value = event.target.value;
-        history.current = undefined;
-        setMenuIndex(0);
-        setMenuDismissed(false);
-        updateDraft(current => ({ ...current, message: value }));
-      }} onPaste={event => void paste(event)}
-      onKeyDown={event => {
-        if (event.nativeEvent.isComposing) return;
-        const { selectionStart, selectionEnd } = event.currentTarget;
-        if (event.key === 'Escape' && matches.length) {
-          event.preventDefault(); setMenuDismissed(true); return;
-        }
-        if (running && (event.key === 'Escape' || (event.key.toLowerCase() === 'c' && event.ctrlKey && !event.metaKey
-          && selectionStart === selectionEnd))) {
-          event.preventDefault();
-          void interrupt();
-          return;
-        }
-        if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || sending || recovering) return;
-        if (matches.length && ['ArrowUp', 'ArrowDown', 'Tab', 'Enter'].includes(event.key)) {
-          event.preventDefault();
-          const name = '/' + matches[selection].name;
-          if (event.key === 'Enter') void send(name);
-          else if (event.key === 'Tab') {
-            updateDraft(current => ({ ...current, message: name + ' ' }));
-            setMenuDismissed(true);
-          } else setMenuIndex((selection + (event.key === 'ArrowUp' ? -1 : 1) + matches.length) % matches.length);
-          return;
-        }
-        if (selectionStart === selectionEnd && ((event.key === 'ArrowUp' && !message.slice(0, selectionStart).includes('\n'))
-          || (event.key === 'ArrowDown' && history.current && !message.slice(selectionEnd).includes('\n')))) {
-          if (history.current?.messages.length || entries.some(entry => entry.kind === 'user' && entry.text)) {
-            event.preventDefault();
-            recall(event.key === 'ArrowUp' ? -1 : 1);
-          }
-          return;
-        }
-        if (event.key === 'Enter') {
-          event.preventDefault();
-          void send();
-        }
-      }}/>
-      {running && <button type="button" className="orchestrator-stop" title="Interromper execução (Esc ou Ctrl+C)" onClick={() => void interrupt()}>Parar</button>}
-      <button type="submit" className="orchestrator-send" title={running ? 'Enviar para a fila' : 'Enviar mensagem'}
-        disabled={sending || pasting || recovering || switching || (!message.trim() && !images.length)}>
-        <ArrowUp size={16}/> <span>Enviar</span>
-      </button>
+    <div className="orchestrator-composer-card">
+      <div className="orchestrator-input">
+        <button type="button" className="orchestrator-integrations-toggle" title="Skills e MCP" aria-label="Skills e MCP"
+          aria-expanded={Boolean(extras)} aria-controls={extras ? integrationsId : undefined}
+          onClick={() => setExtras(current => current ? undefined : 'skills')}>
+          <ChevronRight size={17} aria-hidden="true"/>
+          {!!selectedSkills?.length && <span>{selectedSkills.length}</span>}
+        </button>
+        <TextareaAutosize ref={input} aria-label="Mensagem ao orquestrador" placeholder="Mensagem ao orquestrador…" minRows={1} maxRows={4} value={message}
+          aria-controls={matches.length ? menuId : undefined} aria-activedescendant={selection >= 0 ? `${menuId}-${selection}` : undefined}
+          maxLength={10000} readOnly={sending || recovering} onChange={event => {
+            const value = event.target.value;
+            history.current = undefined;
+            setMenuIndex(0);
+            setMenuDismissed(false);
+            updateDraft(current => ({ ...current, message: value }));
+          }} onPaste={event => void paste(event)}
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing) return;
+            const { selectionStart, selectionEnd } = event.currentTarget;
+            if (event.key === 'Escape' && matches.length) {
+              event.preventDefault(); setMenuDismissed(true); return;
+            }
+            if (running && (event.key === 'Escape' || (event.key.toLowerCase() === 'c' && event.ctrlKey && !event.metaKey
+              && selectionStart === selectionEnd))) {
+              event.preventDefault();
+              void interrupt();
+              return;
+            }
+            if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || sending || recovering) return;
+            if (matches.length && ['ArrowUp', 'ArrowDown', 'Tab', 'Enter'].includes(event.key)) {
+              event.preventDefault();
+              const name = '/' + matches[selection].name;
+              if (event.key === 'Enter') void send(name);
+              else if (event.key === 'Tab') {
+                updateDraft(current => ({ ...current, message: name + ' ' }));
+                setMenuDismissed(true);
+              } else setMenuIndex((selection + (event.key === 'ArrowUp' ? -1 : 1) + matches.length) % matches.length);
+              return;
+            }
+            if (selectionStart === selectionEnd && ((event.key === 'ArrowUp' && !message.slice(0, selectionStart).includes('\n'))
+              || (event.key === 'ArrowDown' && history.current && !message.slice(selectionEnd).includes('\n')))) {
+              if (history.current?.messages.length || entries.some(entry => entry.kind === 'user' && entry.text)) {
+                event.preventDefault();
+                recall(event.key === 'ArrowUp' ? -1 : 1);
+              }
+              return;
+            }
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              void send();
+            }
+          }}/>
+      </div>
+      <div className="orchestrator-composer-options">
+        {selectedProvider &&
+          <label className="orchestrator-picker orchestrator-provider-picker">
+            <span className="orchestrator-provider-label" aria-hidden="true">
+              <ChatProviderIcon provider={provider}/>
+              <span>{selectedProvider.name}</span>
+              <ChevronDown size={14}/>
+            </span>
+            <select aria-label="Provedor do chat" value={provider} disabled={providers.length < 2 || switching || changingModel || sending || togglingAutonomous}
+              onChange={event => void switchProvider(event.target.value)}>
+              {providers.map(item => <option key={item.id} value={item.id}>
+                <ChatProviderIcon provider={item.id}/><span>{item.name}</span>
+              </option>)}
+            </select>
+          </label>}
+        <label className="orchestrator-picker">
+          <select aria-label="Workflow da próxima tarefa" value={workflow ?? ''} disabled={sending || !workflows.length}
+            onChange={event => selectWorkflow(event.target.value || undefined)}>
+            <option value="">Sem workflow</option>
+            {workflows.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+          <ChevronDown size={14} aria-hidden="true"/>
+        </label>
+        <label className="autonomous-chat-toggle" title="Aprova automaticamente qualquer solicitação de permissão do provedor nesta conversa">
+          <input type="checkbox" aria-label="Modo autônomo" checked={autonomous} disabled={togglingAutonomous || switching}
+            onChange={event => void toggleAutonomous(event.target.checked)}/>
+          <span>Autônomo</span>
+        </label>
+        {canContinue && !message.trim() && !images.length && !workflow && entries.some(entry => entry.kind === 'user') &&
+          <button type="button" className="context-action" disabled={sending || switching || recovering}
+            onClick={() => void send('Continue a tarefa em andamento de onde parou, considerando o progresso e as pendências da conversa.')}>
+            Continuar tarefa
+          </button>}
+        <div className="orchestrator-composer-actions">
+          <ConversationModel key={session.driver} session={session} conversation={conversation} openPanel={modelOpen} closePanel={closePanel} compact/>
+          {running && <button type="button" className="orchestrator-stop" title="Interromper execução (Esc ou Ctrl+C)" onClick={() => void interrupt()}>Parar</button>}
+          <button type="submit" className="orchestrator-send" title={running ? 'Enviar para a fila' : 'Enviar mensagem'}
+            disabled={sending || pasting || recovering || switching || (!message.trim() && !images.length)}>
+            <ArrowUp size={16}/> <span>Enviar</span>
+          </button>
+        </div>
+      </div>
     </div>
     {error && <p role="alert">{error}</p>}
-  </form>;
+  </form></div>;
 }

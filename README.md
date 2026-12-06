@@ -44,6 +44,22 @@ Em uma conexão, use **Subagentes em paralelo** para disparar outras etapas junt
 
 Skills do projeto em `.arsenal/skills` têm prioridade sobre as do usuário em `~/.agent-arsenal/skills` e sobre o catálogo interno. Um `SKILL.md` usa o corpo Markdown como instruções. Um YAML pode fornecer o texto em `instructions` ou `prompt`. A biblioteca monitora alterações nesses arquivos.
 
+No chat integrado, use **Skills** ou `/skills` para anexar uma ou mais skills à próxima mensagem. A seleção acompanha a mensagem na fila e volta ao rascunho se você recuperá-la.
+
+### Ferramentas do chat e MCP
+
+No Claude Code, Codex e Antigravity, o chat pode consultar a biblioteca do Agent Arsenal e delegar pelo próprio texto. Envie, por exemplo, “Lance um subagente para revisar a documentação da API e me traga os achados”. Aprove o lançamento no chat. O subagente usa o provedor e a configuração de modelo do turno, aparece na árvore do contexto e encaminha o resultado ao orquestrador quando concluir. Com **Modo autônomo** ativo, o chat aprova o lançamento automaticamente. O atalho `/subagente` abre o formulário para configurar a delegação manualmente.
+
+Abra **MCP** ou digite `/mcp` para ver os comandos do provedor. Configure servidores externos no CLI, seguindo o transporte e a autenticação do serviço. Para testar com a documentação pública da OpenAI, execute um dos comandos abaixo no terminal do projeto e peça ao chat para consultar o servidor `openai_docs` na próxima mensagem.
+
+```sh
+claude mcp add --transport http openai_docs https://developers.openai.com/mcp
+codex mcp add openai_docs --url https://developers.openai.com/mcp
+agy mcp add --type http openai_docs https://developers.openai.com/mcp
+```
+
+Confira a configuração com `claude mcp list`, `codex mcp list` ou `agy mcp list`. Consulte as instruções do provedor para servidores locais via stdio e servidores com autenticação. [MCP no Claude Code](https://code.claude.com/docs/en/mcp) · [MCP no Codex](https://developers.openai.com/codex/mcp) · [MCP no Antigravity](https://antigravity.google/docs/mcp/).
+
 A visualização de OpenSpec lê `proposal.md`, `design.md` e `tasks.md` em `openspec/changes`. A gravação automática de conversas em SpecStory, a sincronização remota, o lockfile, os presets, o reinício ancorado na spec e a aprovação por cards ainda estão pendentes.
 
 ## Contextos compartilhados

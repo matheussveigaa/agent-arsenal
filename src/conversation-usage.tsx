@@ -38,7 +38,7 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
     return () => clearInterval(timer);
   }, []);
   useEffect(() => {
-    if ((driver !== 'codex' && driver !== 'antigravity') || archived || (running && session.mode === 'interactive')) return;
+    if ((driver !== 'codex' && driver !== 'antigravity') || archived || (driver === 'codex' && running && session.mode === 'interactive')) return;
     const refresh = () => void window.arsenal.refreshSessionLimits(project, contextId, id).catch(() => {});
     refresh();
     const timer = setInterval(refresh, 60_000);

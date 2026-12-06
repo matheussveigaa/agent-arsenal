@@ -255,6 +255,9 @@ function codex({ cwd, configuration, nativeId, prompt, images = [], bootstrap, r
       } else if (params.threadId === threadId && threadId && (!params.turnId || params.turnId === turnId)) {
         if (method === 'serverRequest/resolved') io.cancel(params.requestId);
         else if (method === 'item/agentMessage/delta') io.delta(params.itemId, params.delta);
+        else if (method === 'item/started' && params.item?.type === 'mcpToolCall') {
+          io.tool(params.item.id, `MCP · ${params.item.server} / ${params.item.tool}`);
+        }
         else if (method === 'item/started' && ['commandExecution', 'fileChange'].includes(params.item?.type)) {
           items.set(params.item.id, params.item);
           io.tool(params.item.id, params.item.type === 'commandExecution' ? 'Executar ' + params.item.command
@@ -266,6 +269,11 @@ function codex({ cwd, configuration, nativeId, prompt, images = [], bootstrap, r
           if (item?.type === 'agentMessage') {
             io.completeText(item.id);
             io.event({ type: 'item.completed', item: { type: 'agent_message', text: item.text } });
+          }
+          if (item?.type === 'mcpToolCall') {
+            io.completeTool(item.id);
+            io.output(item.status === 'failed' || item.error || item.result?.isError ? 'Chamada falhou.' : 'Chamada concluída.',
+              'tool', false, `MCP · ${item.server} / ${item.tool}`);
           }
           if (item?.type === 'commandExecution') {
             io.completeTool(item.id);

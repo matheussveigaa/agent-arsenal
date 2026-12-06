@@ -50,11 +50,13 @@ function antigravityLimits(payload) {
   if (!Array.isArray(groups)) return [];
   return groups.slice(0, 20).flatMap((group, index) => {
     if (!Array.isArray(group?.buckets)) return [];
+    const groupName = typeof group.name === 'string' && group.name.trim() ? group.name.trim().slice(0, 80) : undefined;
     return group.buckets.slice(0, 20).flatMap(bucket => {
       if (typeof bucket?.id !== 'string' || !bucket.id || !Number.isFinite(bucket.remaining_fraction)) return [];
       const window = String(bucket.window ?? '').toLowerCase();
       const minutes = /weekly|7[ _-]?(?:d|day)/.test(window) ? 10080 : /5[ _-]?(?:h|hour)/.test(window) ? 300 : undefined;
-      return [{ id: `agy:${index}:${bucket.id.slice(0, 80)}`, name: typeof bucket.name === 'string' ? bucket.name.slice(0, 80) : undefined,
+      const bucketName = typeof bucket.name === 'string' && bucket.name.trim() ? bucket.name.trim().slice(0, 80) : undefined;
+      return [{ id: `agy:${index}:${bucket.id.slice(0, 80)}`, name: groupName ?? bucketName,
         remaining: percentage(bucket.remaining_fraction * 100), resetsAt: timestamp(Math.floor(Date.parse(bucket.reset_time) / 1000)), minutes }];
     });
   });
@@ -81,6 +83,7 @@ function antigravityTurnTokens(usage, acp = false) {
 function trackWorkerUsage(driver, { nativeTotal, resumed = false } = {}, publish) {
   const messages = new Map();
   const streams = new Map();
+  const agySteps = new Map();
   let baseline = nativeTotal ?? (resumed ? undefined : 0);
   let previous;
   function notify(current, nativeTotal) {
@@ -114,13 +117,25 @@ function trackWorkerUsage(driver, { nativeTotal, resumed = false } = {}, publish
     messages.set(id, counts);
     notify([...messages.values()].reduce((sum, counts) => sum + wireTokens(counts, claudeFields), 0));
   }
+  function antigravity(event) {
+    if (event.event === 'result') {
+      const total = antigravityTurnTokens(event.result?.usage);
+      if (total !== undefined) notify(total);
+    } else if (event.event === 'usage') {
+      const total = antigravityTurnTokens(event.usage);
+      if (total !== undefined) notify(total);
+    } else if (event.event === 'step_update' && event.step_update?.usage) {
+      const total = antigravityTurnTokens(event.step_update.usage);
+      if (total === undefined) return;
+      const key = Number.isSafeInteger(event.step_update.step_index) ? event.step_update.step_index : agySteps.size;
+      agySteps.set(key, Math.max(total, agySteps.get(key) ?? 0));
+      notify([...agySteps.values()].reduce((sum, value) => sum + value, 0));
+    }
+  }
   return {
     event(event) {
       if (driver === 'claude') claude(event);
-      else if (driver === 'antigravity' && event.event === 'result') {
-        const total = antigravityTurnTokens(event.result?.usage);
-        if (total !== undefined) notify(total);
-      }
+      else if (driver === 'antigravity') antigravity(event);
       else if (event.type === 'turn.completed') {
         const total = wireTokens(event.usage, ['input_tokens', 'output_tokens']);
         if (total !== undefined) this.codex(total);
@@ -137,4 +152,51 @@ function trackWorkerUsage(driver, { nativeTotal, resumed = false } = {}, publish
   };
 }
 
-module.exports = { tokenCount, tokenSnapshot, claudeLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage };
+function createLimitRefresher({ getDriver, getInvocation, getLimits, isBlocked, isRunning, startProbe, onLimits, now = Date.now,
+  cooldownMs = 55_000, failureCooldownMs = 10_000, timeoutMs = 15_000 }) {
+  let lastProbe;
+  let activeProbe;
+  function cancel() {
+    activeProbe?.kill();
+    activeProbe = undefined;
+  }
+  function refresh(force = false) {
+    const driver = getDriver();
+    if (driver !== 'codex' && driver !== 'antigravity') return false;
+    const agy = driver === 'antigravity';
+    const invocation = getInvocation();
+    const running = isRunning();
+    if (isBlocked() || (!agy && running)) return false;
+    if (force) cancel();
+    else {
+      if (activeProbe) return false;
+      const sameInvocation = lastProbe?.invocation === invocation;
+      const failed = sameInvocation && lastProbe.failed;
+      const lastUpdate = Math.max(sameInvocation ? lastProbe.at : 0,
+        ...(getLimits() ?? []).map(limit => limit.updatedAt));
+      if (now() - lastUpdate < (failed ? failureCooldownMs : cooldownMs)) return false;
+    }
+    const probeState = { invocation, at: now(), failed: false };
+    lastProbe = probeState;
+    const previous = getLimits();
+    let received = false;
+    const probe = startProbe(driver, invocation);
+    activeProbe = probe;
+    const timeout = setTimeout(() => probe.kill(), timeoutMs);
+    probe.onLimits((windows, replace) => {
+      if (getInvocation() === invocation && getLimits() === previous && (agy || !isRunning())) {
+        received = true;
+        onLimits(windows, replace);
+      }
+    });
+    probe.onExit(() => {
+      clearTimeout(timeout);
+      if (!received && lastProbe === probeState) probeState.failed = true;
+      if (activeProbe === probe) activeProbe = undefined;
+    });
+    return true;
+  }
+  return { refresh, cancel };
+}
+
+module.exports = { tokenCount, tokenSnapshot, claudeLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher };

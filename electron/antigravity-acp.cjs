@@ -1,5 +1,5 @@
 const { version } = require('../package.json');
-const { antigravityTurnTokens } = require('./provider-usage.cjs');
+const { antigravityTurnTokens, tokenCount } = require('./provider-usage.cjs');
 
 const rpc = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
 const initialize = () => rpc(1, 'initialize', { protocolVersion: 1,
@@ -38,11 +38,12 @@ function questionForm(params) {
   if (prompts.every(Boolean)) return prompts;
 }
 
-function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [], bootstrap, transfer, showFileChange, editPreview }) {
+function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [], bootstrap, transfer, mcpServers = [], showFileChange, editPreview }) {
   const tools = new Map();
   let sessionId;
   let text = '';
   let prompting = false;
+  let turnTokens = 0;
   const settings = [['model', configuration.model], ['thought_level', configuration.effort]];
   function fail(io, message) {
     io.output(message, 'error');
@@ -70,10 +71,12 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
       return match ? [{ type: 'image', mimeType: match[1], data: match[2] }] : [];
     });
     prompting = true;
+    turnTokens = 0;
     io.send(rpc(4, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }, ...content] }));
   }
 
-  return { args: ['acp'], start: io => io.send(initialize()), receive(event, io) {
+  // The agy ACP host requires an isolated worker for client-supplied HTTP MCP servers.
+  return { args: ['acp', ...(mcpServers.length ? ['--process-per-session'] : [])], start: io => io.send(initialize()), receive(event, io) {
     const { id, method, params = {}, result, error } = event;
     if (method && id != null) {
       const respond = result => io.send({ jsonrpc: '2.0', id, result });
@@ -101,7 +104,7 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
       if (result?.protocolVersion !== 1 || (nativeId && bootstrap && !result.agentCapabilities?.sessionCapabilities?.fork)) {
         fail(io, 'Atualize o Antigravity CLI para usar este modo de sessão.');
       } else io.send(rpc(2, nativeId ? bootstrap ? 'session/fork' : 'session/resume' : 'session/new',
-        { cwd, mcpServers: [], ...(nativeId ? { sessionId: nativeId } : {}) }));
+        { cwd, mcpServers, ...(nativeId ? { sessionId: nativeId } : {}) }));
     } else if (id === 2) {
       sessionId = result?.sessionId ?? (!bootstrap ? nativeId : undefined);
       if (sessionId) configure(result?.configOptions, io);
@@ -110,15 +113,22 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
     else if (id === 4) {
       prompting = false;
       const success = result?.stopReason === 'end_turn';
+      const reported = antigravityTurnTokens(result?.usage, true);
       io.completeText('answer');
       io.event({ event: 'result', result: { conversation_id: sessionId, response: text,
         status: success ? 'SUCCESS' : 'ERROR', error: success ? undefined : `Turno encerrado pelo Antigravity (${result?.stopReason ?? 'motivo indisponível'}).`,
-        usage: { total_tokens: antigravityTurnTokens(result?.usage, true) } } });
+        usage: { total_tokens: reported ?? (turnTokens || undefined) } } });
       io.send(rpc(5, 'session/close', { sessionId }));
       if (!success) io.finish(1);
     } else if (prompting && method === 'session/update' && params.sessionId === sessionId) {
       const update = params.update;
-      if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+      if (update?.sessionUpdate === 'usage_update') {
+        const used = tokenCount(update.used);
+        if (used) {
+          turnTokens += used;
+          io.event({ event: 'usage', usage: { total_tokens: turnTokens } });
+        }
+      } else if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         text += update.content.text;
         io.delta('answer', update.content.text);
       } else if (['tool_call', 'tool_call_update'].includes(update?.sessionUpdate) && typeof update.toolCallId === 'string') {
