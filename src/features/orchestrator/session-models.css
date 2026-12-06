@@ -18,6 +18,11 @@
 .model-inputs:has(> :nth-child(2)) {
   grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
 }
+@media (max-width: 520px) {
+  .model-inputs:has(> :nth-child(2)) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .model-fields label { margin: 0; }
 .model-inputs select, .model-inputs input {
   display: block;

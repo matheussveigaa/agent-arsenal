@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowRight, Blocks, FileText, GitBranch, GitFork, Plus, X } from 'lucide-react';
 import { levelLabels, useHarnessModelCatalog, type SessionModel } from '../orchestrator/session-models';
 import './workflows.css';
@@ -27,9 +27,12 @@ const outlets = (step: Step) => step.transitions.flatMap(({ event, target, paral
   ...(parallel ?? []).map(target => ({ label: 'Em paralelo', target })),
 ]);
 
+type GraphEdge = { key: string; d: string; arrow: string; active: boolean; back: boolean };
+
 function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; selected: string; select(id: string): void }) {
   const graph = useRef<HTMLDivElement>(null);
-  const canvas = useRef<HTMLCanvasElement>(null);
+  const [edges, setEdges] = useState<GraphEdge[]>([]);
+  const [size, setSize] = useState({ width: 0, height: 0 });
   const byId = new Map(workflow.steps.map(step => [step.id, step]));
   const levels = new Map<string, number>();
   function assign(id: string, depth: number, path = new Set<string>()) {
@@ -45,18 +48,12 @@ function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; sel
 
   useLayoutEffect(() => {
     const surface = graph.current;
-    const layer = canvas.current;
-    if (!surface || !layer) return;
+    if (!surface) return;
     function draw() {
       const bounds = surface!.getBoundingClientRect();
-      const scale = window.devicePixelRatio || 1;
-      layer!.width = Math.ceil(bounds.width * scale);
-      layer!.height = Math.ceil(bounds.height * scale);
-      const context = layer!.getContext('2d');
-      if (!context) return;
-      context.scale(scale, scale);
-      context.lineWidth = 1.5;
+      const nextEdges: GraphEdge[] = [];
       const nodes = new Map(Array.from(surface!.querySelectorAll<HTMLElement>('[data-step]'), node => [node.dataset.step, node]));
+      let backIndex = 0;
       for (const step of workflow.steps) {
         const card = nodes.get(step.id);
         if (!card) continue;
@@ -66,22 +63,35 @@ function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; sel
           if (!outlet || !inlet || inlet.closest('[data-step]') === card) return;
           const start = outlet.getBoundingClientRect();
           const end = inlet.getBoundingClientRect();
-          if (end.left <= start.right) return;
           const x = start.right - bounds.left;
           const y = start.top + start.height / 2 - bounds.top;
           const toX = end.left - bounds.left;
           const toY = end.top + end.height / 2 - bounds.top;
-          const bend = (x + toX) / 2;
-          context.strokeStyle = step.id === selected || target === selected ? '#b9e781' : '#68876a';
-          context.beginPath();
-          context.moveTo(x, y);
-          context.bezierCurveTo(bend, y, bend, toY, toX, toY);
-          context.moveTo(toX - 5, toY - 4);
-          context.lineTo(toX, toY);
-          context.lineTo(toX - 5, toY + 4);
-          context.stroke();
+          const active = step.id === selected || target === selected;
+          if (end.left > start.right) {
+            const bend = (x + toX) / 2;
+            nextEdges.push({
+              key: `${step.id}:${index}:${target}`,
+              d: `M ${x} ${y} C ${bend} ${y}, ${bend} ${toY}, ${toX} ${toY}`,
+              arrow: `M ${toX - 5} ${toY - 4} L ${toX} ${toY} L ${toX - 5} ${toY + 4}`,
+              active,
+              back: false,
+            });
+          } else {
+            const arcOffset = 18 + (backIndex++ % 4) * 12;
+            const topY = Math.max(8, Math.min(start.top, end.top) - bounds.top - arcOffset);
+            nextEdges.push({
+              key: `${step.id}:${index}:${target}`,
+              d: `M ${x} ${y} C ${x + 28} ${y}, ${x + 28} ${topY}, ${(x + toX) / 2} ${topY} S ${toX - 28} ${toY}, ${toX} ${toY}`,
+              arrow: `M ${toX - 5} ${toY - 4} L ${toX} ${toY} L ${toX - 5} ${toY + 4}`,
+              active,
+              back: true,
+            });
+          }
         });
       }
+      setSize({ width: Math.ceil(bounds.width), height: Math.ceil(bounds.height) });
+      setEdges(nextEdges);
     }
     draw();
     const observer = new ResizeObserver(draw);
@@ -96,14 +106,19 @@ function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; sel
         <Icon size={16}/><span><strong>{step.name || 'Etapa sem nome'}</strong><small>{step.id === workflow.start ? 'Início · ' : ''}{step.execution === 'subagent' ? 'Subagente' : step.kind === 'skill' ? 'Skill do catálogo' : 'Texto personalizado'}</small></span>
       </button>
       {outlets(step).map(({ label, target }, index) => <div className="workflow-outlet" key={index} data-outlet>
-        <span>{label}</span><ArrowRight size={12}/><span>{target === ':finish' ? 'Concluir' : target ? byId.get(target)?.name || 'Etapa sem nome' : 'Pausar'}</span>
+        <span title={label}>{label}</span><ArrowRight size={12}/><span title={target === ':finish' ? 'Concluir' : target ? byId.get(target)?.name || 'Etapa sem nome' : 'Pausar'}>{target === ':finish' ? 'Concluir' : target ? byId.get(target)?.name || 'Etapa sem nome' : 'Pausar'}</span>
       </div>)}
       {!step.transitions.length && <div className="workflow-outlet">Concluir após esta etapa</div>}
     </div>;
   }
   return <div className="workflow-graph" aria-label="Diagrama do workflow">
     <div className="workflow-graph-surface" ref={graph}>
-      <canvas ref={canvas} aria-hidden="true"/>
+      <svg className="workflow-edges" width={size.width || undefined} height={size.height || undefined} aria-hidden="true">
+        {edges.map(edge => <g key={edge.key} stroke={edge.active ? '#b9e781' : '#68876a'} strokeWidth="1.5" fill="none" strokeDasharray={edge.back ? '4 3' : undefined}>
+          <path d={edge.d}/>
+          <path d={edge.arrow} strokeDasharray="none"/>
+        </g>)}
+      </svg>
       {columns.map((steps, index) => <div className="workflow-column" key={index}>{steps.map(card)}</div>)}
       {!!disconnected.length && <div className="workflow-column"><p>Etapas sem conexão</p>{disconnected.map(card)}</div>}
     </div>
@@ -151,6 +166,8 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
   workspace: string | null; harnesses: WorkflowHarness[];
 }) {
   const [draft, setDraft] = useState<Workflow>();
+  const [baseline, setBaseline] = useState('');
+  const [pendingSwitch, setPendingSwitch] = useState<{ workflow?: Workflow } | null>(null);
   const [selected, select] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -158,17 +175,33 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
   const [removing, setRemoving] = useState(false);
   const step = draft?.steps.find(item => item.id === selected);
   const usableSkills = skills.filter(skill => skill.usable);
+  const dirty = Boolean(draft && JSON.stringify(draft) !== baseline);
 
-  function open(workflow?: Workflow) {
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  function applyOpen(workflow?: Workflow) {
     if (!workflow) {
       const stage = newStep();
       workflow = { id: crypto.randomUUID(), name: '', start: stage.id, steps: [stage] };
     }
     setDraft(workflow);
+    setBaseline(JSON.stringify(workflow));
     select(workflow.start);
     setError('');
     setNotice('');
     setRemoving(false);
+  }
+
+  function open(workflow?: Workflow) {
+    if (dirty) {
+      setPendingSwitch({ workflow });
+      return;
+    }
+    applyOpen(workflow);
   }
   function updateStep(change: Partial<Step>) {
     setDraft(current => current && ({ ...current, steps: current.steps.map(item => item.id === selected ? { ...item, ...change } : item) }));
@@ -203,7 +236,9 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
     try {
       const items = remove ? await window.arsenal.removeWorkflow(draft.id) : await window.arsenal.saveWorkflow(draft);
       setWorkflows(items);
-      setDraft(items.find(item => item.id === draft.id));
+      const saved = items.find(item => item.id === draft.id);
+      setDraft(saved);
+      setBaseline(saved ? JSON.stringify(saved) : '');
       setNotice(remove ? 'Workflow excluído.' : 'Workflow salvo.');
       setRemoving(false);
     } catch (failure) {
@@ -228,8 +263,8 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
       </select></label>}
       {newWorkflow}
     </div>}
-    {(loadError || (error && !removing)) && <ErrorAlert>{loadError || error}</ErrorAlert>}
-    {notice && <p role="status">{notice}</p>}
+    {(loadError || (error && !removing)) && <ErrorAlert onDismiss={loadError ? undefined : () => setError('')}>{loadError || error}</ErrorAlert>}
+    {notice && <div className="info-banner" role="status">{notice}</div>}
     {draft && step && <fieldset disabled={saving}>
       <div className="workflow-toolbar">
         <label>Nome do workflow<input value={draft.name} maxLength={100} onChange={event => setDraft({ ...draft, name: event.target.value })}/></label>
@@ -281,9 +316,9 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
           </select></label>
           <button type="button" className="context-action" aria-label={`Remover conexão ${index + 1}`} onClick={() => updateStep({ transitions: step.transitions.filter((_, position) => position !== index) })}><X size={15}/></button>
           {transition.target && <div className="workflow-parallel">
-            {(transition.parallel ?? []).map(id => <button key={id} type="button" className="context-action" title="Remover destino paralelo"
+            {(transition.parallel ?? []).map(id => <button key={id} type="button" className="context-action workflow-parallel-chip" title="Remover destino paralelo"
               onClick={() => updateTransition(index, { parallel: transition.parallel?.filter(target => target !== id) })}>
-              {draft.steps.find(item => item.id === id)?.name || 'Etapa sem nome'}<X size={14}/>
+              <span>{draft.steps.find(item => item.id === id)?.name || 'Etapa sem nome'}</span><X size={14}/>
             </button>)}
             <label>Subagentes em paralelo<select value="" onChange={event => updateTransition(index, { parallel: [...(transition.parallel ?? []), event.target.value] })}>
               <option value="" disabled>Adicionar destino paralelo</option>
@@ -294,11 +329,18 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
         </div>)}
       </div>
       <div className="workflow-toolbar workflow-save">
-        <button type="button" className="primary ui-compact" disabled={Boolean(loadError)} onClick={() => void persist(false)}>Salvar workflow</button>
+        <button type="button" className="primary ui-compact" disabled={saving || Boolean(loadError)} onClick={() => void persist(false)}>
+          {saving ? 'Salvando…' : 'Salvar workflow'}
+        </button>
         {workflows.some(item => item.id === draft.id) && <button type="button" className="context-action"
           onClick={() => { setError(''); setRemoving(true); }}>Excluir workflow</button>}
       </div>
     </fieldset>}
+    {pendingSwitch && <ConfirmDialog title="Descartar alterações não salvas?" confirm="Descartar e continuar"
+      onCancel={() => setPendingSwitch(null)}
+      onConfirm={() => { const next = pendingSwitch; setPendingSwitch(null); applyOpen(next.workflow); }}>
+      O workflow atual possui alterações não salvas que serão perdidas se você continuar.
+    </ConfirmDialog>}
     {removing && draft && <ConfirmDialog title="Excluir workflow?" confirm="Excluir workflow" confirming="Excluindo…"
       busy={saving} error={error} onCancel={() => { setRemoving(false); setError(''); }} onConfirm={() => void persist(true)}>
       O workflow “{workflows.find(item => item.id === draft.id)?.name}” será apagado e deixará de estar disponível para novas execuções.
@@ -328,6 +370,6 @@ export function WorkflowStatus({ sessionId, run, editable }: { sessionId: string
       <button type="button" className="context-action" disabled={working} onClick={() => void control('resume')}>{confirming ? 'Confirmar repetição' : 'Retomar etapa'}</button>
       <button type="button" className="context-action" disabled={working} onClick={() => confirming ? setConfirming(false) : void control('cancel')}>{confirming ? 'Voltar' : 'Cancelar workflow'}</button>
     </div>}
-    {error && <p role="alert">{error}</p>}
+    {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
   </div>;
 }

@@ -47,7 +47,7 @@ export function ConfirmDialog({ title, children, confirm, confirming, busy, conf
     <p id={`${id}-description`}>{children}</p>
     {error && <ErrorAlert>{error}</ErrorAlert>}
     <div className="ui-actions">
-      <button ref={cancel} type="button" className="context-action" disabled={busy} onClick={onCancel}>Cancelar</button>
+      <button ref={cancel} type="button" className="ui-secondary context-action" disabled={busy} onClick={onCancel}>Cancelar</button>
       <button type="button" className={`primary ui-compact ${destructive ? 'ui-danger' : ''} ${confirmClassName}`}
         disabled={busy || confirmDisabled} onClick={onConfirm}>{busy && confirming ? confirming : confirm}</button>
     </div>

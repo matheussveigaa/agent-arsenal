@@ -30,13 +30,17 @@ export function GithubSkillsImport({ disabled, onImport }: {
     <label htmlFor="github-skills-repo">IMPORTAR SKILLS DO GITHUB</label>
     <p>Use a conta ativa do GitHub CLI para baixar skills e disponibilizá-las em todos os seus projetos.</p>
     <div>
-      <input id="github-skills-repo" value={repository} onChange={event => setRepository(event.target.value)}
+      <input id="github-skills-repo" value={repository} onChange={event => {
+          setRepository(event.target.value);
+          if (status) setStatus('');
+          if (error) setError('');
+        }}
         placeholder="organização/repositório" autoComplete="off" spellCheck={false} disabled={disabled || pending} />
       <button className="skill-apply" type="submit" disabled={disabled || pending || !repository.trim()}>
         {pending ? 'Importando…' : 'Importar'}
       </button>
     </div>
-    {status && <p role="status">{status}</p>}
-    {error && <ErrorAlert>{error}</ErrorAlert>}
+    {status && <p className="github-skills-status" role="status">{status}</p>}
+    {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
   </form>;
 }

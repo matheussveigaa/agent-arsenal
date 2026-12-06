@@ -4,23 +4,40 @@ import { FitAddon } from '@xterm/addon-fit';
 import { SerializeAddon } from '@xterm/addon-serialize';
 import { ArrowDownToLine } from 'lucide-react';
 import type { AgentSession as Session } from '../orchestrator/agents';
+import { ErrorAlert } from '../../shared/ui/ui';
 import { findTerminalMatches, TerminalSearch } from './terminal-search';
 
 export function Terminal({ session, active, host }: { session: Session; active: boolean; host: Document }) {
+  const pane = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const terminal = useRef<XTerminal>();
   const screen = useRef('');
   const pending = useRef<string>();
   const match = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const bufferVersion = useRef(0);
+  const matchCache = useRef<{ query: string; version: number; matches: { column: number; row: number; length: number }[] }>();
+  const syncScrollRef = useRef<() => void>(() => {});
   const [searching, setSearching] = useState(false);
-  const [menu, setMenu] = useState(false);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [clipboardError, setClipboardError] = useState('');
   const [scrolledBack, setScrolledBack] = useState(false);
   const writable = session.exitCode === undefined && !session.integrated && session.mode === 'interactive';
 
   function search(query: string, step: number) {
     const term = terminal.current;
-    const matches = term ? findTerminalMatches(term, query) : [];
+    let matches: { column: number; row: number; length: number }[];
+    if (!term || !query) {
+      matches = [];
+      matchCache.current = undefined;
+    } else if (matchCache.current && matchCache.current.query === query && matchCache.current.version === bufferVersion.current) {
+      matches = matchCache.current.matches;
+    } else {
+      matches = findTerminalMatches(term, query);
+      matchCache.current = { query, version: bufferVersion.current, matches };
+    }
     match.current = !step || !matches.length ? 0 : (match.current + step + matches.length) % matches.length;
     const result = matches[match.current];
     if (result) {
@@ -31,7 +48,8 @@ export function Terminal({ session, active, host }: { session: Session; active: 
   }
 
   async function copy() {
-    setMenu(false);
+    setMenu(null);
+    setClipboardError('');
     const selection = terminal.current?.getSelection();
     if (!selection) return;
     try { await window.arsenal.copyTerminal(selection); }
@@ -39,7 +57,8 @@ export function Terminal({ session, active, host }: { session: Session; active: 
   }
 
   async function paste() {
-    setMenu(false);
+    setMenu(null);
+    setClipboardError('');
     const term = terminal.current;
     try {
       const text = await window.arsenal.pasteTerminal();
@@ -79,8 +98,9 @@ export function Terminal({ session, active, host }: { session: Session; active: 
       wasScrolledBack = next;
       setScrolledBack(next);
     };
+    syncScrollRef.current = updateScroll;
     const scheduleScrollUpdate = () => {
-      if (scrollFrame !== undefined) return;
+      if (!activeRef.current || scrollFrame !== undefined) return;
       scrollFrame = owner.requestAnimationFrame(() => {
         scrollFrame = undefined;
         updateScroll();
@@ -90,11 +110,14 @@ export function Terminal({ session, active, host }: { session: Session; active: 
     // The viewport can scroll without a buffer scroll notification from xterm.
     element.addEventListener('scroll', scheduleScrollUpdate, true);
     const scroll = term.onScroll(scheduleScrollUpdate);
-    const output = term.onWriteParsed(scheduleScrollUpdate);
+    const output = term.onWriteParsed(() => {
+      bufferVersion.current++;
+      scheduleScrollUpdate();
+    });
     term.attachCustomKeyEventHandler(event => {
       if (event.type !== 'keydown' || !event.ctrlKey || event.altKey || event.metaKey) return true;
       const key = event.key.toLowerCase();
-      if (key === 'f' && !event.shiftKey) setSearching(true);
+      if (key === 'f' && !event.shiftKey) { setMenu(null); setSearching(true); }
       else if (key === 'c' && event.shiftKey) void copy();
       else if (key === 'v' && event.shiftKey) void paste();
       else return true;
@@ -130,23 +153,30 @@ export function Terminal({ session, active, host }: { session: Session; active: 
     });
     window.arsenal.attach(session.id);
     let frame = 0;
+    let resizeTimer: number | undefined;
     let lastSize = '';
     const observer = new owner.ResizeObserver(() => {
       owner.cancelAnimationFrame(frame);
       frame = owner.requestAnimationFrame(() => {
         if (!element.clientWidth || !element.clientHeight) return;
-        addon.fit();
-        updateScroll();
-        const size = term.cols + ':' + term.rows;
+        try { addon.fit(); } catch { return; }
+        if (activeRef.current) updateScroll();
+        const cols = term.cols;
+        const rows = term.rows;
+        const size = cols + ':' + rows;
         if (size !== lastSize) {
           lastSize = size;
-          window.arsenal.resize(session.id, term.cols, term.rows);
+          owner.clearTimeout(resizeTimer);
+          resizeTimer = owner.setTimeout(() => {
+            window.arsenal.resize(session.id, cols, rows);
+          }, 100);
         }
       });
     });
     observer.observe(element);
     return () => {
       owner.cancelAnimationFrame(frame);
+      owner.clearTimeout(resizeTimer);
       observer.disconnect();
       off();
       input.dispose();
@@ -155,6 +185,7 @@ export function Terminal({ session, active, host }: { session: Session; active: 
       element.removeEventListener('scroll', scheduleScrollUpdate, true);
       if (scrollFrame !== undefined) owner.cancelAnimationFrame(scrollFrame);
       reducedMotion.removeEventListener('change', updateCursor);
+      syncScrollRef.current = () => {};
       terminal.current = undefined;
       screen.current = serialize.serialize();
       term.dispose();
@@ -166,28 +197,48 @@ export function Terminal({ session, active, host }: { session: Session; active: 
   }, [session.exitCode, session.integrated, session.mode, host]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setMenu(null);
+      return;
+    }
+    syncScrollRef.current();
     const owner = host.defaultView ?? window;
     const frame = owner.requestAnimationFrame(() => terminal.current?.focus());
     return () => owner.cancelAnimationFrame(frame);
   }, [active, host]);
 
-  return <div className="terminal terminal-output-pane" style={{ display: active ? 'flex' : 'none' }}>
+  useEffect(() => {
+    if (!menu) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) setMenu(null);
+    };
+    host.addEventListener('pointerdown', onPointerDown);
+    return () => host.removeEventListener('pointerdown', onPointerDown);
+  }, [menu, host]);
+
+  return <div ref={pane} className="terminal terminal-output-pane" style={{ display: active ? 'flex' : 'none' }}>
     {active && (searching
-      ? <TerminalSearch search={search} close={() => { setSearching(false); terminal.current?.clearSelection(); terminal.current?.focus(); }}/>
-      : <button className="terminal-find" type="button" title="Ctrl+F" onClick={() => setSearching(true)}>Buscar na saída</button>)}
-    <div className="terminal-screen" ref={root} onContextMenu={event => { event.preventDefault(); setMenu(true); }}/>
+      ? <TerminalSearch search={search} close={() => { setSearching(false); matchCache.current = undefined; terminal.current?.clearSelection(); terminal.current?.focus(); }}/>
+      : <button className="terminal-find" type="button" title="Ctrl+F" onClick={() => { setMenu(null); setSearching(true); }}>Buscar na saída</button>)}
+    <div className="terminal-screen" ref={root} onContextMenu={event => {
+      event.preventDefault();
+      const bounds = pane.current?.getBoundingClientRect();
+      if (!bounds) { setMenu({ x: 8, y: 8 }); return; }
+      const x = Math.max(8, Math.min(event.clientX - bounds.left, Math.max(8, bounds.width - 260)));
+      const y = Math.max(8, Math.min(event.clientY - bounds.top, Math.max(8, bounds.height - 48)));
+      setMenu({ x, y });
+    }}/>
     {active && scrolledBack && !searching && !menu && <button type="button" className="terminal-jump"
       onClick={() => { terminal.current?.scrollToBottom(); terminal.current?.focus(); }}>
       <ArrowDownToLine size={15} aria-hidden="true"/> Ir para o fim
     </button>}
-    {active && menu && <div className="terminal-clipboard" onBlur={event => {
-      if (!event.currentTarget.contains(event.relatedTarget)) setMenu(false);
-    }} onKeyDown={event => { if (event.key === 'Escape') { setMenu(false); terminal.current?.focus(); } }}>
+    {active && menu && <div ref={menuRef} className="terminal-clipboard" style={{ left: menu.x, top: menu.y }} onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setMenu(null);
+    }} onKeyDown={event => { if (event.key === 'Escape') { setMenu(null); terminal.current?.focus(); } }}>
       <button type="button" autoFocus={terminal.current?.hasSelection()} onClick={() => void copy()} disabled={!terminal.current?.hasSelection()}>Copiar seleção</button>
       <button type="button" autoFocus={writable && !terminal.current?.hasSelection()} onClick={() => void paste()} disabled={!writable}>Colar no terminal</button>
-      <button type="button" autoFocus={!writable && !terminal.current?.hasSelection()} onClick={() => { setMenu(false); terminal.current?.focus(); }}>Fechar</button>
+      <button type="button" autoFocus={!writable && !terminal.current?.hasSelection()} onClick={() => { setMenu(null); terminal.current?.focus(); }}>Fechar</button>
     </div>}
-    {active && clipboardError && <p role="alert">{clipboardError}</p>}
+    {active && clipboardError && <div className="terminal-clipboard-error"><ErrorAlert onDismiss={() => setClipboardError('')}>{clipboardError}</ErrorAlert></div>}
   </div>;
 }

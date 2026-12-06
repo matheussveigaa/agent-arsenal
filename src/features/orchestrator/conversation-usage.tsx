@@ -70,7 +70,7 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
           setLinkFailed(false);
           void window.arsenal.openConversationLink(project, accountUrl).catch(() => setLinkFailed(true));
         }}>Abrir painel do provedor <ExternalLink size={12}/></a>
-        {linkFailed && <p role="alert">Não foi possível abrir o painel.</p>}
+        {linkFailed && <p className="conversation-note error" role="alert">Não foi possível abrir o painel.</p>}
       </div>
     </details>
     <div className="conversation-token-counts" aria-label="Tokens registrados">

@@ -1,5 +1,5 @@
 import { Eye, GitBranch, Search, TerminalSquare, Trash2, X } from 'lucide-react';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   DeleteSessionButton,
@@ -59,6 +59,10 @@ export function HiddenSessionsDialog({
   const search = useRef<HTMLInputElement>(null);
   const visible = open && sessions.length > 0;
 
+  useEffect(() => {
+    if (open && sessions.length === 0) onClose();
+  }, [open, sessions.length, onClose]);
+
   useLayoutEffect(() => {
     if (!visible) {
       setQuery('');
@@ -89,7 +93,7 @@ export function HiddenSessionsDialog({
         {session.driver ? <SessionProviderIcon session={session}/> : <TerminalSquare size={15} aria-hidden="true"/>}
         <span className="agent-session-details">
           <strong title={sessionTitle(session)}>{sessionTitle(session)}</strong>
-          {meta && <small>{meta}</small>}
+          {meta && <small title={meta}>{meta}</small>}
         </span>
         <span className={isSessionRunning(session) ? 'agent-status running' : 'agent-status'}>
           {sessionStatus(session)}

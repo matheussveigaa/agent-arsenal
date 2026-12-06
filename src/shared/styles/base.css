@@ -27,9 +27,34 @@
   }
 }
 :root {
+  --bg-app:#101216;
+  --bg-sidebar:#14171b;
+  --bg-panel:#191d1e;
+  --bg-elevated:#1b1f21;
+  --bg-input:#111614;
+  --bg-surface:#151b18;
+  --border-subtle:#272b2e;
+  --border-default:#303633;
+  --border-strong:#435545;
+  --text-primary:#e7ebe8;
+  --text-secondary:#cdd6ce;
+  --text-muted:#929d96;
+  --text-dim:#7d8880;
+  --accent:#c5f477;
+  --accent-soft:#b9e781;
+  --accent-ink:#17210e;
+  --danger-bg:#382525;
+  --danger-border:#674240;
+  --danger-text:#f1c1bd;
+  --radius-sm:6px;
+  --radius-md:7px;
+  --radius-lg:10px;
+  --z-dropdown:20;
+  --z-popover:30;
+  --z-overlay:40;
   font-family:Inter,Segoe UI,sans-serif;
-  color:#e7ebe8;
-  background:#101216;
+  color:var(--text-primary);
+  background:var(--bg-app);
   font-synthesis:none
 }
 * {
@@ -86,11 +111,11 @@ button:disabled {
   letter-spacing:2px;
   margin-top:4px
 }
-.side-label,.section-kicker,label {
+.side-label,.section-kicker,:where(label) {
   font-size:10px;
   letter-spacing:1.4px;
   font-weight:700;
-  color:#7d8880
+  color:var(--text-dim)
 }
 .side-label {
   padding:0 10px;
@@ -148,14 +173,19 @@ main {
   flex:1
 }
 header {
-  height:72px;
-  border-bottom:1px solid #272b2e;
+  min-height:72px;
+  border-bottom:1px solid var(--border-subtle);
   display:flex;
   align-items:center;
   justify-content:space-between;
+  gap:16px;
   padding:0 42px
 }
 .breadcrumb {
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
   font-size:10px;
   letter-spacing:1px;
   font-weight:700;
@@ -167,17 +197,22 @@ header {
 }
 .project-button {
   max-width:350px;
+  min-width:0;
   display:flex;
   align-items:center;
   gap:10px;
   padding:10px 13px;
   border:1px solid #343a38;
-  border-radius:7px;
-  background:#1b1f21;
+  border-radius:var(--radius-md);
+  background:var(--bg-elevated);
   color:#d7ded8;
   font-size:12px
 }
+.project-button svg {
+  flex-shrink:0
+}
 .project-button span {
+  min-width:0;
   overflow:hidden;
   text-overflow:ellipsis;
   white-space:nowrap
@@ -189,9 +224,17 @@ header {
 }
 .heading {
   display:flex;
+  flex-wrap:wrap;
   align-items:center;
   justify-content:space-between;
+  gap:12px;
   margin-bottom:30px
+}
+.heading-actions {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px
 }
 .eyebrow {
   font-size:10px;
@@ -262,10 +305,25 @@ h2 {
   color:#bfe98e;
   border-radius:8px
 }
-label {
+:where(label) {
   display:block;
   font-size:9px;
   margin:18px 0 10px
+}
+.orchestrator-mode {
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  margin:14px 0 0;
+  font-size:12px;
+  font-weight:500;
+  letter-spacing:0;
+  color:var(--text-secondary);
+  cursor:pointer
+}
+.orchestrator-mode input {
+  accent-color:var(--accent-soft);
+  flex-shrink:0
 }
 .harnesses {
   display:grid;
@@ -273,14 +331,15 @@ label {
   gap:9px
 }
 .harness {
+  min-width:0;
   display:flex;
   align-items:center;
   text-align:left;
   gap:10px;
   border:1px solid #343a37;
-  border-radius:7px;
+  border-radius:var(--radius-md);
   background:#1c211f;
-  color:#cdd6ce;
+  color:var(--text-secondary);
   padding:11px
 }
 .harness.chosen {
@@ -294,6 +353,8 @@ label {
 .harness strong {
   display:block;
   font-size:12px;
+  overflow:hidden;
+  text-overflow:ellipsis;
   white-space:nowrap
 }
 .harness small {
@@ -437,8 +498,24 @@ textarea {
 .terminal-head {
   padding:21px 23px;
   display:flex;
+  flex-wrap:wrap;
   justify-content:space-between;
-  align-items:center
+  align-items:center;
+  gap:12px
+}
+.terminal-head>div:first-child {
+  min-width:0;
+  flex:1 1 200px
+}
+.terminal-context-name {
+  display:block;
+  max-width:100%;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  font-size:11px;
+  color:var(--text-muted);
+  margin-top:4px
 }
 .terminal-head h2 span {
   font-size:10px;
@@ -571,16 +648,21 @@ textarea {
 }
 .cards {
   display:grid;
-  grid-template-columns:repeat(3,1fr);
+  grid-template-columns:repeat(3,minmax(0,1fr));
   gap:15px
 }
 .skill {
+  min-width:0;
+  display:flex;
+  flex-direction:column;
   padding:20px;
-  min-height:190px
+  min-height:190px;
+  overflow-wrap:anywhere
 }
 .skill-top {
   display:flex;
-  justify-content:space-between
+  justify-content:space-between;
+  gap:8px
 }
 .badge {
   font-size:10px;
@@ -588,29 +670,33 @@ textarea {
   background:#29382a;
   border-radius:20px;
   padding:5px 9px;
-  align-self:start
+  align-self:start;
+  flex-shrink:0
 }
 .skill h3 {
   font-size:14px;
-  margin:20px 0 7px
+  margin:20px 0 7px;
+  overflow-wrap:anywhere
 }
 .skill p {
   font-size:12px;
-  min-height:42px
+  min-height:42px;
+  overflow-wrap:anywhere
 }
 .skill-meta {
-  border-top:1px solid #303633;
+  border-top:1px solid var(--border-default);
   padding-top:13px;
-  margin-top:15px;
+  margin-top:auto;
   color:#819084;
-  font-size:10px
+  font-size:10px;
+  overflow-wrap:anywhere
 }
 .skill-meta span {
   margin:0 5px
 }
 .empty-page {
   text-align:center;
-  padding:80px;
+  padding:clamp(28px,6vw,80px);
   color:#a5c693
 }
 .empty-page h2 {
@@ -619,21 +705,45 @@ textarea {
 }
 .specs {
   display:grid;
-  gap:14px
+  gap:14px;
+  min-width:0
 }
 .spec {
-  padding:20px
+  min-width:0;
+  padding:20px;
+  overflow-wrap:anywhere
+}
+.spec .spec {
+  padding:12px 0 0 14px
+}
+.spec summary {
+  cursor:pointer;
+  border-radius:6px;
+  padding:4px 6px;
+  margin:-4px -6px;
+  transition:background-color 140ms
+}
+.spec summary:hover {
+  background:#232a25
 }
 .spec h2 {
   display:flex;
+  flex-wrap:wrap;
   gap:10px;
   align-items:center
+}
+.spec code {
+  overflow-wrap:anywhere;
+  word-break:break-word
 }
 .spec .ui-selector {
   margin-top:12px
 }
 .spec pre {
   white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  max-height:min(55vh,480px);
+  overflow:auto;
   color:#c4cec4;
   font-size:12px;
   line-height:1.6;
@@ -645,7 +755,7 @@ textarea {
   grid-template-columns:1fr
 }
 .cards {
-  grid-template-columns:repeat(2,1fr)
+  grid-template-columns:repeat(2,minmax(0,1fr))
 }
 .content {
   padding:30px 25px
@@ -674,6 +784,12 @@ nav button {
   justify-content:center
 }
 .cards {
+  grid-template-columns:minmax(0,1fr)
+}
+
+}
+@media(max-width:480px) {
+  .harnesses {
   grid-template-columns:1fr
 }
 

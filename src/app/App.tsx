@@ -1,5 +1,5 @@
 import { GithubSkillsImport } from '../features/skills/github-skills';
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, Code2, FileText, FolderOpen, GitFork, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, type AgentSession as Session } from '../features/orchestrator/agents';
@@ -25,6 +25,7 @@ declare global {
   }
 }
 const empty: Snapshot = { project: null, harnesses: [], skills: [], openspecPath: null, projects: [], hiddenTerminals: [], selection: {} };
+const brandIconUrl = new URL('../../resources/icon-512.png', import.meta.url).href;
 
 import { Terminal } from '../features/terminal/TerminalView';
 
@@ -223,32 +224,55 @@ export function App() {
     }
   }
   const [closing, setClosing] = useState<string[]>([]);
-  const projectSessions = sessions.filter(session => session.project === snapshot.project);
-  const saved = (contexts.memory?.agents ?? []).filter(agent => !deletedSessions.has(agent.id));
-  const savedById = new Map(saved.map(agent => [agent.id, agent]));
-  const openSessions = projectSessions.filter(session => session.contextId === contexts.selected)
-    .map(session => {
-      const entry = savedById.get(session.id);
-      return { ...session, title: entry?.title ?? session.title, delivery: entry?.delivery, effective: entry?.effective };
-    });
-  const openedIds = new Set(openSessions.map(session => session.id));
-  const names = new Map(saved.map(agent => [agent.id, agent.agent]));
-  const history: Session[] = saved.filter(agent => !openedIds.has(agent.id)).map(agent => ({
-    id: agent.id, driver: agent.driver ?? '', name: agent.agent, title: agent.title,
-    integrated: agent.integrated, delivery: agent.delivery,
-    mode: agent.mode === 'background-subagent' ? 'background-subagent' : 'interactive',
-    project: snapshot.project!, contextId: contexts.selected, task: agent.task, skillName: agent.skillName, model: agent.model, effort: agent.effort,
-    effective: agent.effective,
-    parentId: agent.parentId, parentName: agent.parentName ?? (agent.parentId ? names.get(agent.parentId) : undefined),
-    exitCode: agent.exitCode, interrupted: agent.interrupted, archived: true, nativeResume: agent.nativeResume, workflowChild: agent.workflowChild,
-    live: agent.workflowChild && agent.live,
-  }));
-  const contextSessions = [...openSessions, ...history];
-  const hiddenTerminals = new Set(snapshot.hiddenTerminals);
-  const hiddenSessions = contextSessions.filter(session => hiddenTerminals.has(session.id));
+  const usableSkills = useMemo(() => snapshot.skills.filter(skill => skill.usable), [snapshot.skills]);
+  const projectSessions = useMemo(
+    () => sessions.filter(session => session.project === snapshot.project),
+    [sessions, snapshot.project],
+  );
+  const saved = useMemo(
+    () => (contexts.memory?.agents ?? []).filter(agent => !deletedSessions.has(agent.id)),
+    [contexts.memory?.agents, deletedSessions],
+  );
+  const openSessions = useMemo(() => {
+    const savedById = new Map(saved.map(agent => [agent.id, agent]));
+    return projectSessions.filter(session => session.contextId === contexts.selected)
+      .map(session => {
+        const entry = savedById.get(session.id);
+        return { ...session, title: entry?.title ?? session.title, delivery: entry?.delivery, effective: entry?.effective };
+      });
+  }, [projectSessions, contexts.selected, saved]);
+  const history = useMemo<Session[]>(() => {
+    const openedIds = new Set(openSessions.map(session => session.id));
+    const names = new Map(saved.map(agent => [agent.id, agent.agent]));
+    return saved.filter(agent => !openedIds.has(agent.id)).map(agent => ({
+      id: agent.id, driver: agent.driver ?? '', name: agent.agent, title: agent.title,
+      integrated: agent.integrated, delivery: agent.delivery,
+      mode: agent.mode === 'background-subagent' ? 'background-subagent' : 'interactive',
+      project: snapshot.project!, contextId: contexts.selected, task: agent.task, skillName: agent.skillName, model: agent.model, effort: agent.effort,
+      effective: agent.effective,
+      parentId: agent.parentId, parentName: agent.parentName ?? (agent.parentId ? names.get(agent.parentId) : undefined),
+      exitCode: agent.exitCode, interrupted: agent.interrupted, archived: true, nativeResume: agent.nativeResume, workflowChild: agent.workflowChild,
+      live: agent.workflowChild && agent.live,
+    }));
+  }, [openSessions, saved, snapshot.project, contexts.selected]);
+  const contextSessions = useMemo(() => [...openSessions, ...history], [openSessions, history]);
+  const allContextSessionGroups = useMemo(() => groupSessions(contextSessions), [contextSessions]);
+  const hiddenTerminals = useMemo(() => new Set(snapshot.hiddenTerminals), [snapshot.hiddenTerminals]);
+  const hiddenSessions = useMemo(
+    () => contextSessions.filter(session => hiddenTerminals.has(session.id)),
+    [contextSessions, hiddenTerminals],
+  );
   useEffect(() => { if (hiddenModal && !hiddenSessions.length) setHiddenModal(false); }, [hiddenModal, hiddenSessions.length]);
-  const visibleSessions = contextSessions.filter(session => !hiddenTerminals.has(session.id));
-  const sessionGroups = groupSessions(visibleSessions);
+  useEffect(() => {
+    if (!copiedHandoff) return;
+    const timer = window.setTimeout(() => setCopiedHandoff(''), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copiedHandoff]);
+  const visibleSessions = useMemo(
+    () => contextSessions.filter(session => !hiddenTerminals.has(session.id)),
+    [contextSessions, hiddenTerminals],
+  );
+  const sessionGroups = useMemo(() => groupSessions(visibleSessions), [visibleSessions]);
   const current = visibleSessions.find(session => session.id === active)
     ?? visibleSessions.filter(session => !session.archived).at(-1) ?? visibleSessions[0];
   const hasConversation = current?.integrated || current?.mode === 'background-subagent';
@@ -257,14 +281,20 @@ export function App() {
   const chat = useConversation(hasConversation || hasTerminalUsage ? current : undefined);
   const draft = current ? drafts[current.id] ?? emptyComposerDraft : emptyComposerDraft;
   const canRecoverDraft = !recoveringDraft && !draft.message && !draft.images.length;
-  const resumable = contextSessions.filter(session => session.id !== current?.id && session.mode === 'interactive'
-    && (session.archived ? session.nativeResume || (session.driver === 'codex' && !session.integrated) : session.exitCode === undefined));
+  const resumable = useMemo(
+    () => contextSessions.filter(session => session.id !== current?.id && session.mode === 'interactive'
+      && (session.archived ? session.nativeResume || (session.driver === 'codex' && !session.integrated) : session.exitCode === undefined)),
+    [contextSessions, current?.id],
+  );
   const unresolvedHandoffs = current?.mode === 'interactive'
     ? contextSessions.filter(session => session.parentId === current.id && (session.delivery === 'pending' || session.delivery === 'failed'))
     : [];
   const nextHandoff = unresolvedHandoffs[0];
   const rawVisible = !hasConversation || rawConversation === current?.id;
-  const orchestrators = openSessions.filter(session => session.mode === 'interactive' && session.exitCode === undefined && !closing.includes(session.id));
+  const orchestrators = useMemo(
+    () => openSessions.filter(session => session.mode === 'interactive' && session.exitCode === undefined && !closing.includes(session.id)),
+    [openSessions, closing],
+  );
   const selectedParent = orchestrators.find(session => session.id === parentId)
     ?? orchestrators.find(session => session.id === (current?.parentId ?? current?.id)) ?? orchestrators[0];
 
@@ -426,22 +456,22 @@ export function App() {
 <fieldset className="session-skills" disabled={busy}>
   <legend>SKILLS (OPCIONAL)</legend>
   <p>Selecione quantas precisar. As instruções seguem a ordem de seleção.</p>
-  <div className="session-skills-list">
-    {snapshot.skills.filter(skill => skill.usable).map(skill => {
+  {usableSkills.length > 0 || selectedSkills.length > 0 ? <div className="session-skills-list">
+    {usableSkills.map(skill => {
       const position = selectedSkills.findIndex(item => item.id === skill.id && item.scope === skill.scope);
       return <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked={position >= 0} onChange={() => setSelectedSkills(previous => position >= 0 ? previous.filter(item => item.id !== skill.id || item.scope !== skill.scope) : [...previous, skill])}/><span>{skill.name} ({skill.scope})</span>{position >= 0 && <small>{position + 1}</small>}</label>;
     })}
-    {selectedSkills.filter(skill => !snapshot.skills.some(item => item.usable && item.id === skill.id && item.scope === skill.scope)).map(skill => <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked onChange={() => setSelectedSkills(previous => previous.filter(item => item.id !== skill.id || item.scope !== skill.scope))}/><span>{skill.name} (indisponível — remova para continuar)</span></label>)}
-  </div>
-</fieldset>{snapshot.project && <><label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label><textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/></>}{sessionModels.fields(busy)}<button className="primary" aria-busy={busy} disabled={busy || !snapshot.project || !currentContext || (subagent && (!selectedParent || sessionModels.loading)) || !snapshot.harnesses.some(h => h.id === driver && h.path) || selectedSkills.some(skill => !snapshot.skills.some(item => item.usable && item.id === skill.id && item.scope === skill.scope)) || ((subagent || selectedSkills.length > 0) && !prompt.trim())} onClick={launch}>{busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? 'Iniciando...' : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}</button></section>;
-  return <div className="app"><aside className="sidebar"><div className="brand"><img className="brand-icon" src={new URL('../../resources/icon-512.png', import.meta.url).href} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav aria-label="Espaço de trabalho">
+    {selectedSkills.filter(skill => !usableSkills.some(item => item.id === skill.id && item.scope === skill.scope)).map(skill => <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked onChange={() => setSelectedSkills(previous => previous.filter(item => item.id !== skill.id || item.scope !== skill.scope))}/><span>{skill.name} (indisponível — remova para continuar)</span></label>)}
+  </div> : <p className="hint">Nenhuma skill utilizável disponível neste workspace.</p>}
+</fieldset>{snapshot.project && <><label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label><textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/></>}{sessionModels.fields(busy)}<button className="primary" aria-busy={busy} disabled={busy || !snapshot.project || !currentContext || (subagent && (!selectedParent || sessionModels.loading)) || !snapshot.harnesses.some(h => h.id === driver && h.path) || selectedSkills.some(skill => !usableSkills.some(item => item.id === skill.id && item.scope === skill.scope)) || ((subagent || selectedSkills.length > 0) && !prompt.trim())} onClick={launch}>{busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? 'Iniciando...' : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}</button></section>;
+  return <div className="app"><aside className="sidebar"><div className="brand"><img className="brand-icon" src={brandIconUrl} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav aria-label="Espaço de trabalho">
     {navigation.map(({ id, label, Icon }) => <button key={id} type="button" className={page === id ? 'selected' : ''}
       aria-current={page === id ? 'page' : undefined} onClick={() => setPage(id)}><Icon size={18}/> {label}
       {id === 'skills' && <small>{snapshot.skills.length}</small>}
     </button>)}
   </nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
   <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'workflows' ? 'WORKFLOWS' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
-  <div className="workspace-panes"><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div style={{ display: 'flex', gap: 8 }}><button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
+  <div className="workspace-panes"><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions"><button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
   {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
   {page === 'workflows' && <WorkflowEditor workflows={workflows} skills={snapshot.skills} setWorkflows={setWorkflows}
     loadError={workflowLoadError} workspace={snapshot.project} harnesses={snapshot.harnesses}/>}
@@ -458,10 +488,10 @@ export function App() {
     <div className="dashboard">{snapshot.project && !delegateModal && launchForm}
   {page === 'workspace' && snapshot.project && contexts.memory && <MemoryPanel key={snapshot.project + ":" + contexts.memory.id} project={snapshot.project} memory={contexts.memory}/>}
   </div>
-  {snapshot.project && <AgentTree groups={groupSessions(contextSessions)} currentId={current?.id} select={id => void openFromHistory(id)}
+  {snapshot.project && <AgentTree groups={allContextSessionGroups} currentId={current?.id} select={id => void openFromHistory(id)}
     delegate={delegate} onDelete={requestDelete} closing={closing}/>}
-  </div>{page === 'memory' && <MemoryLibrary key={snapshot.project ?? ''} project={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} memory={contexts.memory}/>}
-  {page === 'workspace' || page === 'memory' ? null : page === 'skills' ? <><GithubSkillsImport disabled={busy} onImport={async repository => { const result = await window.arsenal.importGithubSkills(repository); setSnapshot(result.snapshot); return result; }} />{snapshot.skills.length === 0 ? <EmptyState title="Nenhuma skill disponível">Importe skills do GitHub para usá-las na próxima sessão.</EmptyState> : <div className="cards">{snapshot.skills.map(s => <article className="panel skill" key={s.id}><div className="skill-top"><div className="icon-box"><Blocks size={18}/></div><span className="badge">{s.scope}</span></div><h3>{s.name}</h3><p>{s.description || 'Skill local disponível neste workspace.'}</p><div className="skill-meta">{s.category} <span>·</span> {s.repository ?? s.id}</div>{s.usable ? <button className="skill-apply" disabled={busy} onClick={() => useSkill(s)}>Usar em uma sessão</button> : <p className="skill-unavailable">Sem instruções para sessão</p>}</article>)}</div>}</> : null}
+  </div>{page === 'memory' && <MemoryLibrary key={snapshot.project ?? ''} project={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} memory={contexts.memory} loading={contexts.loading}/>}
+  {page === 'workspace' || page === 'memory' ? null : page === 'skills' ? <><GithubSkillsImport disabled={busy} onImport={async repository => { const result = await window.arsenal.importGithubSkills(repository); setSnapshot(result.snapshot); return result; }} />{snapshot.skills.length === 0 ? <EmptyState title="Nenhuma skill disponível">Importe skills do GitHub para usá-las na próxima sessão.</EmptyState> : <div className="cards">{snapshot.skills.map(s => <article className="panel skill" key={`${s.scope}:${s.id}`}><div className="skill-top"><div className="icon-box"><Blocks size={18}/></div><span className="badge">{s.scope}</span></div><h3>{s.name}</h3><p>{s.description || 'Skill local disponível neste workspace.'}</p><div className="skill-meta">{s.category} <span>·</span> {s.repository ?? s.id}</div>{s.usable ? <button className="skill-apply" disabled={busy} onClick={() => useSkill(s)}>Usar em uma sessão</button> : <p className="skill-unavailable">Sem instruções para sessão</p>}</article>)}</div>}</> : null}
   </div></div>
   {pendingDelete?.session.project === snapshot.project && pendingDelete && (() => {
     const { session, host, error } = pendingDelete;
@@ -500,7 +530,7 @@ export function App() {
     {delegateModal && createPortal(<div className="delegate-backdrop" onClick={() => { if (!busy) setDelegateModal(false); }}>
       <div className="delegate-dialog" role="dialog" aria-modal="true" aria-label="Configurar subagente" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === 'Escape' && !busy) setDelegateModal(false); }}>
         <button type="button" className="delegate-close" aria-label="Fechar" disabled={busy} onClick={() => setDelegateModal(false)}><X size={18}/></button>
-        {error && <p role="alert">{error}</p>}
+        {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
         {launchForm}
       </div>
     </div>, host.body)}
@@ -596,7 +626,7 @@ export function App() {
         provider={current.driver}
         providers={snapshot.harnesses.filter(item => item.path || item.id === current.driver)}
         changingModel={Boolean(chat?.conversation?.changingModel)} changingProvider={Boolean(chat?.conversation?.changingProvider)}
-        skills={snapshot.skills.filter(skill => skill.usable)}
+        skills={usableSkills}
         workflows={workflows} workflow={workflows.find(item => item.id === workflowSelections[current.id])?.id}
         selectWorkflow={id => setWorkflowSelections(previous => ({ ...previous, [current.id]: id }))}/>
       : <ContextFollowup key={current.id} sessionId={current.id}/>)}

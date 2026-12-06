@@ -20,13 +20,18 @@ export function useContexts(project: string | null, onError: (message: string) =
   const [groups, setGroups] = useState<ContextSummary[]>([]);
   const [selected, setSelected] = useState('geral');
   const [record, setRecord] = useState<{project: string; memory: ContextMemory}>();
+  const [loading, setLoading] = useState(Boolean(project));
 
   useEffect(() => {
-    if (!project) return;
+    if (!project) {
+      setLoading(false);
+      return;
+    }
     let alive = true;
     let request = 0;
     const refresh = async () => {
       const revision = ++request;
+      setLoading(true);
       try {
         const next = await window.arsenal.listContexts(project);
         if (!alive || revision !== request) return;
@@ -39,6 +44,8 @@ export function useContexts(project: string | null, onError: (message: string) =
         if (alive && revision === request) setRecord({ project, memory });
       } catch (error) {
         if (alive && revision === request) onError(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (alive && revision === request) setLoading(false);
       }
     };
     const unsubscribe = window.arsenal.onEvent(event => {
@@ -52,6 +59,7 @@ export function useContexts(project: string | null, onError: (message: string) =
     setGroups([]);
     setSelected(contextId);
     setRecord(undefined);
+    setLoading(true);
   }
 
   async function create(name: string) {
@@ -68,6 +76,7 @@ export function useContexts(project: string | null, onError: (message: string) =
     setSelected,
     selectProject,
     create,
+    loading: project ? loading : false,
     memory: record?.project === project && record.memory.id === selected ? record.memory : null,
   };
 }
@@ -118,7 +127,7 @@ export function ContextSwitcher({
       <input id="new-context" autoFocus value={name} maxLength={80} onChange={event => setName(event.target.value)} placeholder="Ex. Migração do checkout" disabled={busy}/>
       <button className="context-action" disabled={busy || !name.trim()}>Criar</button>
       <button type="button" className="context-action" disabled={busy} onClick={cancel}>Cancelar</button>
-      {error && <p role="alert">{error}</p>}
+      {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
     </form>}
     <div className="context-groups">
       {groups.map(group => {
@@ -133,12 +142,13 @@ export function ContextSwitcher({
   </section>;
 }
 
-export function MemoryLibrary({ project, groups, selected, select, memory }: {
+export function MemoryLibrary({ project, groups, selected, select, memory, loading = false }: {
   project: string | null;
   groups: ContextSummary[];
   selected: string;
   select(id: string): void;
   memory: ContextMemory | null;
+  loading?: boolean;
 }) {
   const [query, setQuery] = useState('');
   const filter = query.trim().toLocaleLowerCase('pt-BR');
@@ -156,11 +166,13 @@ export function MemoryLibrary({ project, groups, selected, select, memory }: {
       </li>)}</ul>
       {!visible.length && (filter
         ? <p role="status">Nenhum contexto encontrado. Tente outro termo de busca.</p>
-        : <p role="status">Carregando contextos…</p>)}
+        : loading
+          ? <p role="status">Carregando contextos…</p>
+          : <p role="status">Nenhum contexto disponível.</p>)}
     </aside>
     {memory
       ? <MemoryPanel key={project + ':' + memory.id} project={project} memory={memory} detailed/>
-      : <div className="panel memory-loading" role="status">Carregando memória do contexto…</div>}
+      : <div className="panel memory-loading" role="status">{loading ? 'Carregando memória do contexto…' : 'Nenhuma memória disponível para este contexto.'}</div>}
   </div>;
 }
 
@@ -207,7 +219,7 @@ export function HandoffEditor({ project, contextId, id, initialText, close }: {
     {text !== undefined ? <>
       <label htmlFor={editorId}>Repasse da sessão</label>
       <textarea id={editorId} autoFocus value={text} disabled={saving} onChange={event => setText(event.target.value)}/>
-      <p>{text.length} / 1.500 caracteres</p>
+      <p className={text.length > 1500 ? 'char-count-over' : undefined}>{text.length} / 1.500 caracteres</p>
     </> : !error && <p role="status">Carregando repasse…</p>}
     <div className="ui-actions">
       <button type="submit" className="primary ui-compact" disabled={saving || text === undefined || text.length > 1500}>
@@ -253,10 +265,10 @@ function AgentMemoryContent({ project, contextId, id }: { project: string; conte
       {(Object.keys(archiveViews) as (keyof AgentArchive)[]).map(key => <button key={key} type="button"
         aria-pressed={key === tab} onClick={() => setSelection(key)}>{archiveViews[key].title}</button>)}
     </div>
-    {error ? <p role="alert">{error}</p> : !archive ? <p role="status">Carregando sessão…</p> :
+    {error ? <ErrorAlert>{error}</ErrorAlert> : !archive ? <p role="status">Carregando sessão…</p> :
       <MemoryDocument filename={view.filename.replace('{id}', id)} text={archive[tab]} empty={view.empty}/>}
     {archive && (editing
-      ? <HandoffEditor project={project} contextId={contextId} id={id} close={saved => { setEditing(false); if (saved) setSelection('handoff'); }}/>
+      ? <HandoffEditor project={project} contextId={contextId} id={id} initialText={archive.handoff || archive.result} close={saved => { setEditing(false); if (saved) setSelection('handoff'); }}/>
       : <button className="context-action" type="button" onClick={() => setEditing(true)}>Editar repasse</button>)}
   </>;
 }
@@ -286,7 +298,7 @@ function MemoryContent({ project, memory }: { project: string; memory: ContextMe
       <select id="memory-agent" className="session-skill" value={agent?.id ?? ''} onChange={event => setAgentId(event.target.value)}>
         <option value="">Selecione uma sessão</option>
         {memory.agents.map(item => <option key={item.id} value={item.id}>
-          {item.agent} · {item.task || 'Sessão interativa'} ({item.id.slice(0, 8)})
+          {item.agent} · {item.task ? (item.task.length > 80 ? item.task.slice(0, 79) + '…' : item.task) : 'Sessão interativa'} ({item.id.slice(0, 8)})
         </option>)}
       </select>
       {agent && <AgentMemoryContent key={agent.id} project={project} contextId={memory.id} id={agent.id}/>}
@@ -388,13 +400,15 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
         {run.task && <p>{run.task}</p>}
         {run.parentId && <p>Orquestrador: {memory.agents.find(item => item.id === run.parentId)?.agent ?? run.parentId}</p>}
         <p className="run-handoff">{run.handoff || run.result || 'Nenhum repasse registrado por este agente.'}</p>
-        <button className="context-action" disabled={busy} onClick={() => {
-          setSummaryMessage(undefined);
-          setEditor({ kind: 'handoff', sessionId: run.id, text: run.handoff || run.result });
-        }}>Editar repasse</button>
-        <button className="context-action" disabled={busy} onClick={() => void prepareProjectSummary(run)}>
-          {preparing === run.id ? 'Preparando resumo…' : 'Preparar resumo para o projeto'}
-        </button>
+        <div className="ui-actions context-run-actions">
+          <button className="context-action" disabled={busy} onClick={() => {
+            setSummaryMessage(undefined);
+            setEditor({ kind: 'handoff', sessionId: run.id, text: run.handoff || run.result });
+          }}>Editar repasse</button>
+          <button className="context-action" disabled={busy} onClick={() => void prepareProjectSummary(run)}>
+            {preparing === run.id ? 'Preparando resumo…' : 'Preparar resumo para o projeto'}
+          </button>
+        </div>
         {summaryMessage?.id === run.id && <p role="status">{summaryMessage.text}</p>}
       </details>)}
     </div>
@@ -413,6 +427,7 @@ function MemoryManager({ project, memory }: { project: string; memory: ContextMe
   const [pending, setPending] = useState<MemoryAction | null>(null);
   const [purging, setPurging] = useState<TrashItem | null>(null);
   const [trash, setTrash] = useState<TrashItem[]>([]);
+  const [loadingTrash, setLoadingTrash] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -423,11 +438,14 @@ function MemoryManager({ project, memory }: { project: string; memory: ContextMe
     if (!expanded) return;
     let mounted = true;
     const load = async () => {
+      setLoadingTrash(true);
       try {
         const items = await window.arsenal.listTrash(project);
         if (mounted) setTrash(items);
       } catch (error) {
         if (mounted) setError(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (mounted) setLoadingTrash(false);
       }
     };
     void load();
@@ -477,7 +495,8 @@ function MemoryManager({ project, memory }: { project: string; memory: ContextMe
           : 'O grupo, suas notas e seu histórico irão para a lixeira local.'}
     </ConfirmDialog>}
     <h3>Lixeira local</h3>
-    {trash.length === 0 ? <EmptyState title="Lixeira vazia">Memórias movidas para a lixeira aparecem aqui.</EmptyState> : <ul className="memory-trash">
+    {loadingTrash && trash.length === 0 ? <p role="status">Carregando lixeira…</p>
+      : trash.length === 0 ? <EmptyState title="Lixeira vazia">Memórias movidas para a lixeira aparecem aqui.</EmptyState> : <ul className="memory-trash">
       {trash.map(item => <li key={item.id}>
         <div><strong>{item.name}</strong><small>{new Date(item.removedAt).toLocaleString('pt-BR')}</small></div>
         <div className="trash-actions">
@@ -499,15 +518,17 @@ function MemoryManager({ project, memory }: { project: string; memory: ContextMe
 export function ContextFollowup({ sessionId }: { sessionId: string }) {
   const [task, setTask] = useState('');
   const [status, setStatus] = useState('');
+  const [error, setError] = useState('');
   const [copying, setCopying] = useState(false);
   async function copy() {
     setCopying(true);
     setStatus('');
+    setError('');
     try {
       await window.arsenal.copyFollowup(sessionId, task);
       setStatus('Pedido copiado. Cole no campo de mensagem do agente quando ele estiver pronto.');
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : String(error));
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       setCopying(false);
     }
@@ -515,8 +536,9 @@ export function ContextFollowup({ sessionId }: { sessionId: string }) {
   return <details className="context-followup">
     <summary>Continuar com a memória atualizada</summary>
     <label htmlFor="context-followup-task">Próxima tarefa</label>
-    <textarea id="context-followup-task" value={task} maxLength={10000} placeholder="O que o agente deve fazer agora?" onChange={event => { setTask(event.target.value); setStatus(''); }}/>
+    <textarea id="context-followup-task" value={task} maxLength={10000} placeholder="O que o agente deve fazer agora?" onChange={event => { setTask(event.target.value); setStatus(''); setError(''); }}/>
     <button className="context-action" disabled={copying || !task.trim()} onClick={() => void copy()}><Clipboard size={15}/> Copiar pedido com contexto</button>
     {status && <p role="status">{status}</p>}
+    {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
   </details>;
 }

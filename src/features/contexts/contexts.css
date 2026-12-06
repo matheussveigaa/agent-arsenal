@@ -1,11 +1,7 @@
 .context-switcher { margin-bottom: 18px; padding: 16px 18px; }
-.context-switcher-head, .context-memory-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.context-switcher-head, .context-memory-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+.context-memory-head > div { min-width: 0; flex: 1 1 180px; }
 .context-switcher h2 { display: flex; align-items: center; gap: 9px; margin: 0; }
-.context-action {
-  display: inline-flex; align-items: center; gap: 6px; color: #daefd1; background: #263327;
-  padding: 7px 10px; border: 1px solid #435845; border-radius: 7px; font-size: 11px;
-}
-.context-action:hover:not(:disabled) { background: #354833; }
 .context-groups { display: flex; gap: 8px; margin-top: 12px; padding-bottom: 3px; overflow: auto; }
 .context-groups button {
   display: grid; justify-items: start; gap: 4px; text-align: left; min-width: 136px; max-width: 240px;
@@ -21,7 +17,7 @@
 .context-memory h2 { margin: 0 0 4px; overflow-wrap: anywhere; }
 .context-memory-head svg, .context-switcher h2 svg { color: #b6db8e; flex-shrink: 0; }
 .context-memory h3 { color: #e3eae6; font-size: 12px; margin: 0 0 4px; font-weight: 650; }
-.memory-notes { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 8px; margin: 12px 0; }
+.memory-notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin: 12px 0; }
 .memory-notes > div { border: 1px solid #38443a; border-radius: 7px; padding: 10px; }
 .memory-notes p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 90px; overflow: auto; }
 .memory-notes .context-action { margin-top: 8px; }
@@ -31,12 +27,14 @@
 .delegate-dialog .session-handoff-editor { margin: 0; padding: 18px; }
 .session-handoff-editor > label { margin-top: 0; }
 .session-handoff-editor > p { margin-bottom: 8px; }
+.char-count-over { color: #f1c1bd; font-weight: 600; }
 .context-runs { max-height: 245px; overflow: auto; }
 .context-run { border-bottom: 1px solid #37423a; padding: 8px 0; }
-.context-run summary { cursor: pointer; font-size: 11px; color: #cedad0; }
+.context-run summary { cursor: pointer; font-size: 11px; color: #cedad0; overflow-wrap: anywhere; }
 .context-run summary span { margin-left: 7px; color: #9aa79f; }
 .context-run summary .run-live { color: #bcdf9d; }
 .context-run p { white-space: pre-wrap; overflow-wrap: anywhere; padding: 4px 0 0 10px; }
+.context-run-actions { margin-top: 8px; padding-left: 10px; }
 .run-handoff { color: #b9cdb7; }
 .context-followup { border-top: 1px solid #303c33; padding: 11px 19px; }
 .context-followup summary { cursor: pointer; color: #c2ddb6; font-size: 12px; }
@@ -47,7 +45,8 @@
 .memory-actions { display: flex; flex-wrap: wrap; gap: 7px; margin: 10px 0; }
 .memory-manager h3 { margin-top: 12px; }
 .memory-trash { list-style: none; margin: 0; padding: 0; }
-.memory-trash li { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 6px 0; }
+.memory-trash li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; padding: 6px 0; }
+.memory-trash li > div:first-child { min-width: 0; flex: 1 1 180px; overflow-wrap: anywhere; }
 .memory-trash strong, .memory-trash small { display: block; font-size: 11px; }
 .memory-trash small { color: #98a798; }
 .trash-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
@@ -76,4 +75,7 @@
 .memory-document-name { border-bottom: 1px solid #36483d; padding: 8px 12px; font-size: 11px; color: #bcdbac; overflow-wrap: anywhere; }
 .memory-document pre { margin: 0; padding: 12px; max-height: 52vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.55 ui-monospace, monospace; color: #e0eae3; }
 .memory-document p { margin: 0; padding: 12px; }
-@media (max-width: 900px) { .memory-library { grid-template-columns: 1fr; } }
+@media (max-width: 900px) {
+  .memory-library { grid-template-columns: 1fr; }
+  .memory-index ul { max-height: 220px; overflow-y: auto; }
+}

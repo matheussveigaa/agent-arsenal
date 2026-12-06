@@ -1,5 +1,6 @@
 import { GitBranch, Network, Plus, TerminalSquare, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { ErrorAlert } from '../../shared/ui/ui';
 import { TerminalSearch, textMatches } from '../terminal/terminal-search';
 import type { Delivery } from './orchestrator';
 import { providerIcons, type SessionModel } from './session-models';
@@ -101,8 +102,13 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
       disabled={closing.includes(session.id)} onClick={() => select(session.id)}>
       {session.driver ? <SessionProviderIcon session={session}/> : <TerminalSquare size={15} aria-hidden="true"/>}
       <span className="agent-session-details"><strong title={sessionTitle(session)}>{sessionTitle(session)}</strong>
-        {session.mode === 'background-subagent' ? <small>{subagentModelLabel(session)}</small>
-          : (session.model || session.effort) && <small>{[session.model ?? 'Modelo padrão', session.effort].filter(Boolean).join(' · ')}</small>}</span>
+        {session.mode === 'background-subagent' ? (() => {
+          const subtitle = subagentModelLabel(session);
+          return <small title={subtitle}>{subtitle}</small>;
+        })() : (session.model || session.effort) && (() => {
+          const subtitle = [session.model ?? 'Modelo padrão', session.effort].filter(Boolean).join(' · ');
+          return <small title={subtitle}>{subtitle}</small>;
+        })()}</span>
       <span className={isSessionRunning(session) ? 'agent-status running' : 'agent-status'}>{sessionStatus(session)}</span>
     </button><DeleteSessionButton session={session} disabled={closing.includes(session.id)} onDelete={onDelete}/></div>;
   }
@@ -151,8 +157,12 @@ export function ArchivedOutput({ session }: { session: AgentSession }) {
   useEffect(() => { mark.current?.scrollIntoView({ block: 'nearest' }); }, [selection]);
   useEffect(() => {
     let mounted = true;
+    setOutput(undefined);
+    setError('');
+    setSearching(false);
+    setSelection(undefined);
     window.arsenal.readAgentArchive(session.project, session.contextId, session.id)
-      .then(result => { if (mounted) setOutput(result); })
+      .then(result => { if (mounted) { setError(''); setOutput(result); } })
       .catch(failure => { if (mounted) setError(failure instanceof Error ? failure.message : String(failure)); });
     return () => { mounted = false; };
   }, [session.project, session.contextId, session.id]);
@@ -162,7 +172,7 @@ export function ArchivedOutput({ session }: { session: AgentSession }) {
       setSearching(true);
     }
   }} tabIndex={0}>
-    {error ? <p role="alert">{error}</p> : !output ? <p>Carregando histórico…</p> : <>
+    {error ? <ErrorAlert>{error}</ErrorAlert> : !output ? <p>Carregando histórico…</p> : <>
       {text && (searching
         ? <TerminalSearch search={search} close={() => { setSearching(false); setSelection(undefined); requestAnimationFrame(() => findButton.current?.focus()); }}/>
         : <button ref={findButton} className="terminal-find" type="button" title="Ctrl+F" onClick={() => setSearching(true)}>Buscar na saída</button>)}

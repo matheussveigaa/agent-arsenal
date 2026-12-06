@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Editor, { DiffEditor, type OnMount } from '@monaco-editor/react';
 import {
   ChevronDown,
@@ -21,7 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { ARSENAL_MONACO_THEME, ensureMonacoConfigured } from './monaco-setup';
-import { EmptyState, ErrorAlert } from '../../shared/ui/ui';
+import { ConfirmDialog, EmptyState, ErrorAlert } from '../../shared/ui/ui';
 import './code-viewer.css';
 
 export type WorkspaceEntry = {
@@ -85,10 +85,83 @@ function formatBytes(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function CodeViewer({ project }: { project: string | null }) {
-  ensureMonacoConfigured();
+const FileTreeBranch = memo(function FileTreeBranch({
+  dirPath,
+  depth,
+  treeByDir,
+  expanded,
+  loadingDirs,
+  activePath,
+  dirtySet,
+  onToggleDir,
+  onOpenFile,
+}: {
+  dirPath: string;
+  depth: number;
+  treeByDir: Record<string, WorkspaceEntry[]>;
+  expanded: Record<string, boolean>;
+  loadingDirs: Record<string, boolean>;
+  activePath: string;
+  dirtySet: Set<string>;
+  onToggleDir: (dirPath: string) => void;
+  onOpenFile: (filePath: string) => void;
+}) {
+  const entries = treeByDir[dirPath];
+  if (!entries) {
+    return loadingDirs[dirPath] ? (
+      <div className="code-tree-status" style={{ paddingLeft: 14 + depth * 14 }}>Carregando…</div>
+    ) : null;
+  }
+  if (entries.length === 0) {
+    return <div className="code-tree-status" style={{ paddingLeft: 14 + depth * 14 }}>Pasta vazia</div>;
+  }
+  return <>
+    {entries.map(entry => {
+      const isDir = entry.kind === 'directory';
+      const isOpen = Boolean(expanded[entry.path]);
+      const isActive = !isDir && activePath === entry.path;
+      const isDirty = !isDir && dirtySet.has(entry.path);
+      return (
+        <div key={entry.path}>
+          <button
+            type="button"
+            className={`code-tree-item ${isActive ? 'active' : ''}`}
+            style={{ paddingLeft: 10 + depth * 14 }}
+            title={entry.path}
+            onClick={() => (isDir ? onToggleDir(entry.path) : onOpenFile(entry.path))}
+          >
+            <span className="code-tree-chevron">
+              {isDir ? (isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />) : null}
+            </span>
+            <span className={`code-tree-icon ${isDir ? 'dir' : 'file'}`}>
+              {isDir ? (isOpen ? <FolderOpen size={14} /> : <Folder size={14} />) : <FileCode2 size={14} />}
+            </span>
+            <span className="code-tree-name">{entry.name}</span>
+            {isDirty && <span className="code-dirty-dot" title="Alterações não salvas" />}
+          </button>
+          {isDir && isOpen && (
+            <FileTreeBranch
+              dirPath={entry.path}
+              depth={depth + 1}
+              treeByDir={treeByDir}
+              expanded={expanded}
+              loadingDirs={loadingDirs}
+              activePath={activePath}
+              dirtySet={dirtySet}
+              onToggleDir={onToggleDir}
+              onOpenFile={onOpenFile}
+            />
+          )}
+        </div>
+      );
+    })}
+  </>;
+});
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+export function CodeViewer({ project }: { project: string | null }) {
+  useEffect(() => { ensureMonacoConfigured(); }, []);
+
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 900);
   const [sidebarWidth, setSidebarWidth] = useState(260);
   const [treeByDir, setTreeByDir] = useState<Record<string, WorkspaceEntry[]>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -99,6 +172,7 @@ export function CodeViewer({ project }: { project: string | null }) {
 
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activePath, setActivePath] = useState<string>('');
+  const [pendingCloseTab, setPendingCloseTab] = useState<OpenTab | null>(null);
   const [readOnly, setReadOnly] = useState(false);
   const [minimap, setMinimap] = useState(true);
   const [wordWrap, setWordWrap] = useState(false);
@@ -112,6 +186,15 @@ export function CodeViewer({ project }: { project: string | null }) {
 
   const projectRef = useRef(project);
   projectRef.current = project;
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const cursorDisposableRef = useRef<{ dispose(): void } | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    cursorDisposableRef.current?.dispose();
+    resizeCleanupRef.current?.();
+  }, []);
 
   const activeTab = useMemo(() => tabs.find(tab => tab.path === activePath), [tabs, activePath]);
   const activeDirty = Boolean(activeTab && !activeTab.binary && !activeTab.tooLarge && activeTab.content !== activeTab.savedContent);
@@ -219,7 +302,7 @@ export function CodeViewer({ project }: { project: string | null }) {
     setError('');
     setStatusMessage('');
 
-    const existing = tabs.find(tab => tab.path === filePath);
+    const existing = tabsRef.current.find(tab => tab.path === filePath);
     if (existing && !forceReload) {
       setActivePath(filePath);
       return;
@@ -273,7 +356,7 @@ export function CodeViewer({ project }: { project: string | null }) {
       setError(err instanceof Error ? err.message : String(err));
       setTabs(previous => previous.filter(tab => tab.path !== filePath || !tab.loading));
     }
-  }, [tabs]);
+  }, []);
 
   const saveActiveFile = useCallback(async () => {
     const currentProject = projectRef.current;
@@ -311,12 +394,18 @@ export function CodeViewer({ project }: { project: string | null }) {
     if (position) {
       setCursor({ line: position.lineNumber, column: position.column });
     }
-    editor.onDidChangeCursorPosition(event => {
+    cursorDisposableRef.current?.dispose();
+    cursorDisposableRef.current = editor.onDidChangeCursorPosition(event => {
       setCursor({ line: event.position.lineNumber, column: event.position.column });
     });
   }, []);
 
-  const closeTab = useCallback((targetPath: string) => {
+  const closeTab = useCallback((targetPath: string, force = false) => {
+    const target = tabsRef.current.find(tab => tab.path === targetPath);
+    if (!force && target && !target.binary && !target.tooLarge && target.content !== target.savedContent) {
+      setPendingCloseTab(target);
+      return;
+    }
     setTabs(previous => {
       const index = previous.findIndex(tab => tab.path === targetPath);
       if (index < 0) return previous;
@@ -349,19 +438,62 @@ export function CodeViewer({ project }: { project: string | null }) {
 
   const startResize = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = event.clientX;
     const startWidth = sidebarWidth;
+    document.body.classList.add('code-resizing');
     const onMove = (moveEvent: MouseEvent) => {
       const nextWidth = Math.min(480, Math.max(180, startWidth + moveEvent.clientX - startX));
       setSidebarWidth(nextWidth);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      document.body.classList.remove('code-resizing');
+      resizeCleanupRef.current = null;
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
   }, [sidebarWidth]);
+
+  const dirtySet = useMemo(
+    () => new Set(tabs.filter(tab => !tab.binary && !tab.tooLarge && tab.content !== tab.savedContent).map(tab => tab.path)),
+    [tabs],
+  );
+
+  const openFileFromTree = useCallback((filePath: string) => {
+    void openFile(filePath);
+    if (window.innerWidth <= 900) setSidebarOpen(false);
+  }, [openFile]);
+
+  const diffEditorOptions = useMemo(() => ({
+    readOnly: true,
+    renderSideBySide: true,
+    useInlineViewWhenSpaceIsLimited: true,
+    minimap: { enabled: minimap },
+    wordWrap: (wordWrap ? 'on' : 'off') as 'on' | 'off',
+    fontFamily: 'Cascadia Code, Consolas, monospace',
+    fontSize: 13,
+    lineHeight: 20,
+    automaticLayout: true,
+    scrollBeyondLastLine: false,
+  }), [minimap, wordWrap]);
+
+  const editorOptions = useMemo(() => ({
+    readOnly,
+    minimap: { enabled: minimap },
+    wordWrap: (wordWrap ? 'on' : 'off') as 'on' | 'off',
+    fontFamily: 'Cascadia Code, Consolas, monospace',
+    fontSize: 13,
+    lineHeight: 20,
+    tabSize: 2,
+    automaticLayout: true,
+    scrollBeyondLastLine: false,
+    smoothScrolling: true,
+    cursorBlinking: 'smooth' as const,
+    renderWhitespace: 'selection' as const,
+  }), [readOnly, minimap, wordWrap]);
 
   if (!project) {
     return (
@@ -372,49 +504,6 @@ export function CodeViewer({ project }: { project: string | null }) {
       </div>
     );
   }
-
-  const dirtySet = new Set(
-    tabs.filter(tab => !tab.binary && !tab.tooLarge && tab.content !== tab.savedContent).map(tab => tab.path),
-  );
-
-  const renderTree = (dirPath: string, depth: number) => {
-    const entries = treeByDir[dirPath];
-    if (!entries) {
-      return loadingDirs[dirPath] ? (
-        <div className="code-tree-status" style={{ paddingLeft: 14 + depth * 14 }}>Carregando…</div>
-      ) : null;
-    }
-    if (entries.length === 0 && depth === 0) {
-      return <div className="code-tree-status">Pasta vazia</div>;
-    }
-    return entries.map(entry => {
-      const isDir = entry.kind === 'directory';
-      const isOpen = Boolean(expanded[entry.path]);
-      const isActive = !isDir && activePath === entry.path;
-      const isDirty = !isDir && dirtySet.has(entry.path);
-      return (
-        <div key={entry.path}>
-          <button
-            type="button"
-            className={`code-tree-item ${isActive ? 'active' : ''}`}
-            style={{ paddingLeft: 10 + depth * 14 }}
-            title={entry.path}
-            onClick={() => (isDir ? toggleDirectory(entry.path) : void openFile(entry.path))}
-          >
-            <span className="code-tree-chevron">
-              {isDir ? (isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />) : null}
-            </span>
-            <span className={`code-tree-icon ${isDir ? 'dir' : 'file'}`}>
-              {isDir ? (isOpen ? <FolderOpen size={14} /> : <Folder size={14} />) : <FileCode2 size={14} />}
-            </span>
-            <span className="code-tree-name">{entry.name}</span>
-            {isDirty && <span className="code-dirty-dot" title="Alterações não salvas" />}
-          </button>
-          {isDir && isOpen && renderTree(entry.path, depth + 1)}
-        </div>
-      );
-    });
-  };
 
   return (
     <section className="code-workbench" aria-label="Visualização de código">
@@ -451,8 +540,8 @@ export function CodeViewer({ project }: { project: string | null }) {
               )}
             </div>
             <div className="code-tree" role="tree">
-              {searchResults !== null ? (
-                searching ? (
+              {searchQuery.trim() ? (
+                searching || searchResults === null ? (
                   <div className="code-tree-status">Buscando…</div>
                 ) : searchResults.length === 0 ? (
                   <div className="code-tree-status">Nenhum arquivo encontrado</div>
@@ -463,7 +552,7 @@ export function CodeViewer({ project }: { project: string | null }) {
                       type="button"
                       className={`code-tree-item search-result ${activePath === entry.path ? 'active' : ''}`}
                       title={entry.path}
-                      onClick={() => void openFile(entry.path)}
+                      onClick={() => openFileFromTree(entry.path)}
                     >
                       <span className="code-tree-icon file"><FileCode2 size={14} /></span>
                       <span className="code-tree-result-text">
@@ -474,7 +563,17 @@ export function CodeViewer({ project }: { project: string | null }) {
                   ))
                 )
               ) : (
-                renderTree('', 0)
+                <FileTreeBranch
+                  dirPath=""
+                  depth={0}
+                  treeByDir={treeByDir}
+                  expanded={expanded}
+                  loadingDirs={loadingDirs}
+                  activePath={activePath}
+                  dirtySet={dirtySet}
+                  onToggleDir={toggleDirectory}
+                  onOpenFile={openFileFromTree}
+                />
               )}
             </div>
           </aside>
@@ -638,17 +737,7 @@ export function CodeViewer({ project }: { project: string | null }) {
                 language={activeTab.language}
                 original={diffOriginal?.content ?? ''}
                 modified={activeTab.content}
-                options={{
-                  readOnly: true,
-                  renderSideBySide: true,
-                  minimap: { enabled: minimap },
-                  wordWrap: wordWrap ? 'on' : 'off',
-                  fontFamily: 'Cascadia Code, Consolas, monospace',
-                  fontSize: 13,
-                  lineHeight: 20,
-                  automaticLayout: true,
-                  scrollBeyondLastLine: false,
-                }}
+                options={diffEditorOptions}
               />
             )
           ) : (
@@ -665,20 +754,7 @@ export function CodeViewer({ project }: { project: string | null }) {
                   previous.map(tab => (tab.path === activeTab.path ? { ...tab, content: value } : tab)),
                 );
               }}
-              options={{
-                readOnly,
-                minimap: { enabled: minimap },
-                wordWrap: wordWrap ? 'on' : 'off',
-                fontFamily: 'Cascadia Code, Consolas, monospace',
-                fontSize: 13,
-                lineHeight: 20,
-                tabSize: 2,
-                automaticLayout: true,
-                scrollBeyondLastLine: false,
-                smoothScrolling: true,
-                cursorBlinking: 'smooth',
-                renderWhitespace: 'selection',
-              }}
+              options={editorOptions}
             />
           )}
         </div>
@@ -703,6 +779,20 @@ export function CodeViewer({ project }: { project: string | null }) {
           </div>
         </footer>
       </div>
+      {pendingCloseTab && (
+        <ConfirmDialog
+          title="Fechar arquivo sem salvar?"
+          confirm="Descartar alterações"
+          onCancel={() => setPendingCloseTab(null)}
+          onConfirm={() => {
+            const target = pendingCloseTab;
+            setPendingCloseTab(null);
+            closeTab(target.path, true);
+          }}
+        >
+          O arquivo <strong>{pendingCloseTab.name}</strong> possui alterações não salvas que serão perdidas.
+        </ConfirmDialog>
+      )}
     </section>
   );
 }

@@ -105,11 +105,11 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
     )}
     </div>
     {!!activeGroup?.children.length && <div className="tabs terminal-session-members" role="group" aria-label="Terminais da sessão selecionada">
-      {activeGroup.root && <button type="button" className={current?.id === activeGroup.root.id ? 'active' : ''}
-        aria-pressed={current?.id === activeGroup.root.id} onClick={() => select(activeGroup.root!.id)}>Orquestrador</button>}
+      {activeGroup.root && <TerminalTab active={current?.id === activeGroup.root.id}
+        select={() => select(activeGroup.root!.id)} title="Orquestrador">Orquestrador</TerminalTab>}
       {activeGroup.children.map(child => <TerminalTab active={current?.id === child.id} key={child.id}
         select={() => select(child.id)} title={`${sessionTitle(child)} · ${subagentModelLabel(child)}`} close={() => close(child)} closing={closing.includes(child.id)}>
-        <GitBranch size={13}/><SessionDot session={child} running/><SessionProviderIcon session={child}/>
+        <GitBranch size={13}/><SessionDot session={child} running={activity[child.id]?.running ?? Boolean(child.live)}/><SessionProviderIcon session={child}/>
         <span className="terminal-session-task">{sessionTitle(child)}</span>
         <small className="terminal-session-model">{subagentModelLabel(child)}</small>
         {child.interrupted ? <small>Interrompido</small> : child.exitCode !== undefined && child.exitCode !== 0 ? <small>Saída {child.exitCode}</small> : null}

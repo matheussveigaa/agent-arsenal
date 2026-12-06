@@ -61,10 +61,10 @@ export function Specifications({ workspace, emptyContent }: { workspace: string 
     <div className="context-switcher-head">
       <p>{groups && (groups.length === 1 ? '1 projeto com OpenSpec' : groups.length + ' projetos com OpenSpec')}</p>
       <button className="context-action" type="button" disabled={loading} onClick={() => setRevision(value => value + 1)}>
-        <RefreshCw size={15}/> Atualizar
+        <RefreshCw size={15} className={loading ? 'spin' : undefined}/> {loading ? 'Atualizando…' : 'Atualizar'}
       </button>
     </div>
-    {loading && !groups && <p role="status">Procurando especificações no workspace…</p>}
+    {loading && !groups && <p className="ui-actions" role="status"><span className="loading-ring" aria-hidden="true"/> Procurando especificações no workspace…</p>}
     {error && <ErrorAlert>{error}</ErrorAlert>}
     {!loading && !error && groups?.length === 0 && emptyContent}
     {groups?.map((group, index) => <details className="panel spec" key={group.directory} open={index === 0 || undefined}>

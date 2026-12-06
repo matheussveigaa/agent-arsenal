@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { ErrorAlert } from '../../shared/ui/ui';
 
 export type CliDiagnostic = { path: string | null; version: string | null; auth: 'authenticated' | 'unauthenticated' | 'unknown' };
 
@@ -9,18 +10,24 @@ export function CliDiagnostics({ driver }: { driver: string }) {
   const { name, login } = driver === 'antigravity' ? { name: 'Antigravity', login: 'agy' }
     : driver === 'claude' ? { name: 'Claude Code', login: 'claude auth login' } : { name: 'Codex', login: 'codex login' };
 
+  useEffect(() => {
+    setResult(undefined);
+    setError('');
+  }, [driver]);
+
   async function check() {
     setLoading(true);
     setError('');
+    setResult(undefined);
     try { setResult(await window.arsenal.harnessDiagnostic(driver)); }
     catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
     finally { setLoading(false); }
   }
 
   return <div className="cli-diagnostics">
-    <button type="button" disabled={loading} onClick={() => void check()}>{loading ? 'Verificando…' : 'Verificar CLI'}</button>
+    <button type="button" className="context-action" disabled={loading} onClick={() => void check()}>{loading ? 'Verificando…' : 'Verificar CLI'}</button>
     <div role="status">
-      {error && <p>{error}</p>}
+      {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
       {result && (result.path ? <>
         <p><code>{result.path}</code></p>
         <p>{result.version ?? 'Versão indisponível'} · {result.auth === 'authenticated' ? 'Autenticado'

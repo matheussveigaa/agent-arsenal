@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { ChevronDown, FolderOpen, Plus, X } from 'lucide-react';
 import './projects.css';
 
@@ -14,6 +14,21 @@ export function Projects({ items, selected, busy, select, add, remove }: {
   remove(directory: string): void;
 }) {
   const menu = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const close = () => { if (menu.current) menu.current.open = false; };
+    const onPointerDown = (event: PointerEvent) => {
+      if (menu.current?.open && !menu.current.contains(event.target as Node)) close();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && menu.current?.open) close();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
   function act(action: () => void) {
     if (menu.current) menu.current.open = false;
     action();

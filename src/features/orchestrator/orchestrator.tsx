@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, GitBranch, LoaderCircle, MessageSquare, Terminal, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -6,7 +6,7 @@ import TextareaAutosize from 'react-textarea-autosize';
 import { subagentModelLabel, type AgentSession } from './agents';
 import { ActivityGroup, type ActivityEntry } from './conversation-activity';
 import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
-import { providerIcons, type HarnessModel, type SessionModel } from './session-models';
+import { levelLabels, providerIcons, type HarnessModel, type SessionModel } from './session-models';
 import imageLimits from '../../../shared/limits.json';
 import providerMetadata from '../../../shared/providers.json';
 import './orchestrator.css';
@@ -70,35 +70,42 @@ function groupActivity(entries: Entry[]) {
   return groups;
 }
 
-function ConversationMarkdown({ text, project }: { text: string; project: string }) {
+const markdownPlugins = [remarkGfm];
+const markdownUrlTransform = (url: string, key: string) => {
+  if (key !== 'href' || /^[#]|^[\\/]{2}/.test(url)) return '';
+  if (/^(?:https?|file):\/\/|^[a-z]:(?:[\\/]|%5c)/i.test(url)) return url;
+  return /^[a-z][a-z\d+.-]*:/i.test(url.replace(/:\d+(?::\d+)?$/, '')) ? '' : url;
+};
+
+const ConversationMarkdown = memo(function ConversationMarkdown({ text, project }: { text: string; project: string }) {
   const [linkError, setLinkError] = useState(false);
 
-  async function openLink(href: string) {
+  const openLink = useCallback(async (href: string) => {
     setLinkError(false);
     try { await window.arsenal.openConversationLink(project, href); }
     catch { setLinkError(true); }
-  }
+  }, [project]);
 
-  return <div className="conversation-markdown">
-    <ReactMarkdown skipHtml disallowedElements={['img']} remarkPlugins={[remarkGfm]}
-      urlTransform={(url, key) => {
-        if (key !== 'href' || /^[#]|^[\\/]{2}/.test(url)) return '';
-        if (/^(?:https?|file):\/\/|^[a-z]:(?:[\\/]|%5c)/i.test(url)) return url;
-        return /^[a-z][a-z\d+.-]*:/i.test(url.replace(/:\d+(?::\d+)?$/, '')) ? '' : url;
-      }}
-      components={{
-        a: ({ href, children, title }) => href ? <a href={href} title={title} target="_blank" rel="noreferrer"
+  const components = useMemo(() => ({
+    a: ({ href, children, title }: { href?: string; children?: React.ReactNode; title?: string }) => href
+      ? <a href={href} title={title} target="_blank" rel="noreferrer"
           onClick={event => { event.preventDefault(); void openLink(href); }}
           onAuxClick={event => {
             event.preventDefault();
             if (event.button === 1) void openLink(href);
-          }}>{children}</a> : <span>{children}</span>,
-      }}>{text}</ReactMarkdown>
+          }}>{children}</a>
+      : <span>{children}</span>,
+  }), [openLink]);
+
+  return <div className="conversation-markdown">
+    <ReactMarkdown skipHtml disallowedElements={['img']} remarkPlugins={markdownPlugins}
+      urlTransform={markdownUrlTransform}
+      components={components}>{text}</ReactMarkdown>
     {linkError && <p className="conversation-note error" role="alert">Não foi possível abrir o destino do link.</p>}
   </div>;
-}
+});
 
-function Message({ entry, agent, project, prepareHandoff }: {
+const Message = memo(function Message({ entry, agent, project, prepareHandoff }: {
   entry: Entry; agent: string; project: string; prepareHandoff(text: string): void;
 }) {
   if (entry.kind === 'error' || entry.kind === 'notice') {
@@ -123,7 +130,7 @@ function Message({ entry, agent, project, prepareHandoff }: {
       Usar como repasse
     </button>}
   </article>;
-}
+});
 
 function ConversationModel({ session, conversation, openPanel, closePanel, compact = false }: {
   session: AgentSession; conversation?: Conversation; openPanel: boolean; closePanel(): void; compact?: boolean;
@@ -209,7 +216,7 @@ function ConversationModel({ session, conversation, openPanel, closePanel, compa
         <label>Esforço
           <select className="session-skill" value={draft.effort ?? ''} onChange={event => setDraft({ ...draft, effort: event.target.value || undefined })}>
             <option value="">Padrão</option>
-            {Array.from(new Set([...levels, ...(draft.effort ? [draft.effort] : [])])).map(level => <option key={level}>{level}</option>)}
+            {Array.from(new Set([...levels, ...(draft.effort ? [draft.effort] : [])])).map(level => <option key={level} value={level}>{levelLabels[level] ?? level}</option>)}
           </select>
         </label>
       </div>
@@ -301,8 +308,8 @@ function QuestionCard({ question, respond }: { question: Question; respond(answe
           }}/>
       </label>}
     </fieldset>)}
-    <button type="submit" disabled={sending || answers.some(answer => !answer.length)}>Enviar respostas</button>
-    <button type="button" disabled={sending} onClick={() => void send(null)}>Dispensar pergunta</button>
+    <button type="submit" className="approval-allow" disabled={sending || answers.some(answer => !answer.length)}>Enviar respostas</button>
+    <button type="button" className="approval-deny" disabled={sending} onClick={() => void send(null)}>Dispensar pergunta</button>
     {error && <p className="conversation-note error" role="alert">{error}</p>}
   </form>;
 }
@@ -340,6 +347,7 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const scroll = useRef<HTMLDivElement>(null);
+  const autoScrolling = useRef(false);
   useEffect(() => window.arsenal.onEvent(event => {
     if (event.id === session.id && event.type === 'conversation-preview' && event.preview) setPreview(event.preview);
   }), [session.id]);
@@ -349,13 +357,17 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
     if (historyPage && scroll.current) scroll.current.scrollTop = 0;
   }, [historyPage, raw]);
   useLayoutEffect(() => {
-    if (!historyPage && following && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    if (!historyPage && following && scroll.current) {
+      autoScrolling.current = true;
+      scroll.current.scrollTop = scroll.current.scrollHeight;
+      requestAnimationFrame(() => { autoScrolling.current = false; });
+    }
   }, [historyPage, conversation, live, following, raw]);
 
   const visiblePage = historyPage ?? conversation;
   const olderCursor = visiblePage?.before;
   const entries = visiblePage?.entries ?? [];
-  const activity = groupActivity(entries);
+  const activity = useMemo(() => groupActivity(entries), [entries]);
   const waiting = conversation?.running;
   const commandTitle = live?.tools.map(tool => tool.title).join(' · ') || 'Em execução';
   const queued = conversation?.queued ?? 0;
@@ -410,9 +422,9 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
         {request.cwd && <div>{request.cwd}</div>}
         {request.reason && <p>{request.reason}</p>}
         <pre tabIndex={request.detail.length > 280 ? 0 : undefined}>{request.detail}</pre>
-        <button type="button" disabled={Boolean(responding)} onClick={() => void decide(request.id, false)}>Negar</button>
-        <button type="button" disabled={Boolean(responding)} onClick={() => void decide(request.id, true)}>Permitir uma vez</button>
-        {request.canRemember && <button type="button" disabled={Boolean(responding)}
+        <button type="button" className="approval-deny" disabled={Boolean(responding)} onClick={() => void decide(request.id, false)}>Negar</button>
+        <button type="button" className="approval-allow" disabled={Boolean(responding)} onClick={() => void decide(request.id, true)}>Permitir uma vez</button>
+        {request.canRemember && <button type="button" className="approval-allow" disabled={Boolean(responding)}
           title="Lembrar este comando neste provedor para todos os projetos"
           onClick={() => void decide(request.id, true, true)}>Permitir e lembrar</button>}
       </section>)}
@@ -439,7 +451,8 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
         onClick={() => void openHistory([])}><ArrowDown size={14}/> Voltar à conversa recente</button>}
       {loadingHistory && <span role="status">Carregando histórico…</span>}
     </nav>}
-    {!raw && <div className="conversation-scroll" ref={scroll} onScroll={event => {
+    {!raw && <div className="conversation-scroll-wrap"><div className="conversation-scroll" ref={scroll} onScroll={event => {
+      if (autoScrolling.current) return;
       const node = event.currentTarget;
       if (!historyPage) setFollowing(node.scrollHeight - node.scrollTop - node.clientHeight < 52);
     }}>
@@ -490,8 +503,9 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
         </article>}
         {requests}
       </div>
+    </div>
+    {!historyPage && !following && <button type="button" className="conversation-latest" onClick={() => setFollowing(true)}><ArrowDown size={14}/> Ir ao fim</button>}
     </div>}
-    {!raw && !historyPage && !following && <button type="button" className="conversation-latest" onClick={() => setFollowing(true)}><ArrowDown size={14}/> Ir ao fim</button>}
     {panel === 'resume' && <ResumePicker sessions={resumable} resume={resume} close={closePanel}/>}
     {panel === 'status' && <div className="conversation-panel" aria-label="Estado da sessão">
       <span>{session.name} · {waiting ? 'Em execução' : 'Ocioso'} · {queued} na fila · {approvals.length} permissões · {questions.length} perguntas</span>
@@ -837,6 +851,6 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
         </div>
       </div>
     </div>
-    {error && <p role="alert">{error}</p>}
+    {error && <p className="orchestrator-error" role="alert">{error}</p>}
   </form></div>;
 }

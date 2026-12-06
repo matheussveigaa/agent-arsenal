@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { Braces, ChevronRight, FileCode2, TerminalSquare } from 'lucide-react';
 
 type FileChange = {
@@ -94,12 +94,20 @@ function readCode(body: string, format: FileChange['format']): CodeLine[] {
 
 const operations: Record<string, string> = { add: 'Criação', delete: 'Exclusão', update: 'Edição', write: 'Gravação' };
 
-function FileActivity({ file, text }: { file: FileChange; text: string }) {
+const FileActivity = memo(function FileActivity({ file, text }: { file: FileChange; text: string }) {
   const [open, setOpen] = useState(false);
-  const lines = readCode(text.slice(file.path.length + 1), file.format);
-  const added = lines.filter(line => line.kind === 'add').length;
-  const removed = lines.filter(line => line.kind === 'remove').length;
-  const numbered = lines.some(line => line.before !== undefined || line.after !== undefined);
+  const { lines, added, removed, numbered } = useMemo(() => {
+    const parsed = readCode(text.slice(file.path.length + 1), file.format);
+    let addCount = 0;
+    let removeCount = 0;
+    let hasNumbers = false;
+    for (const line of parsed) {
+      if (line.kind === 'add') addCount++;
+      else if (line.kind === 'remove') removeCount++;
+      if (!hasNumbers && (line.before !== undefined || line.after !== undefined)) hasNumbers = true;
+    }
+    return { lines: parsed, added: addCount, removed: removeCount, numbered: hasNumbers };
+  }, [text, file.path.length, file.format]);
   const label = file.status === 'failed' ? 'Falhou' : file.status === 'declined' ? 'Negada'
     : operations[file.operation ?? ''] ?? 'Alteração';
 
@@ -124,12 +132,12 @@ function FileActivity({ file, text }: { file: FileChange; text: string }) {
       {file.truncated && <p className="activity-empty">Prévia limitada aos primeiros 48.000 caracteres.</p>}
     </>}
   </details>;
-}
+});
 
-export function ActivityGroup({ entries }: { entries: ActivityEntry[] }) {
+export const ActivityGroup = memo(function ActivityGroup({ entries }: { entries: ActivityEntry[] }) {
   const [open, setOpen] = useState(false);
-  const items = entries.flatMap(activityItems);
-  const changes = items.filter(({ file }) => file);
+  const items = useMemo(() => entries.flatMap(activityItems), [entries]);
+  const changes = useMemo(() => items.filter(({ file }) => file), [items]);
   const activity = items.length - changes.length;
   const title = activity ? (activity === 1 ? '1 atividade do CLI' : `${activity} atividades do CLI`) : 'Alterações de arquivos';
   const preview = changes[0]?.file?.path ?? entries[0]?.summary;
@@ -149,4 +157,4 @@ export function ActivityGroup({ entries }: { entries: ActivityEntry[] }) {
       </details>}
     </li>)}</ul>}
   </details>;
-}
+});
