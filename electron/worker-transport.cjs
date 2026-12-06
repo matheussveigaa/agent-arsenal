@@ -4,7 +4,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { claudeLimits, trackWorkerUsage } = require('./provider-usage.cjs');
 
-function startWorker(command, args, cwd, driver, adapter, commandApprovals, usageOptions) {
+function startWorker(command, args, cwd, driver, adapter, commandApprovals, usageOptions, isAutonomous) {
   const windows = process.platform === 'win32';
   const processHandle = spawn(command, args, {
     cwd,
@@ -50,6 +50,10 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
     }
     for (const part of update?.parts ?? (update ? [update] : [])) output(part.output, part.kind, part.final);
   }
+  function acceptAutomatically(preview, reply) {
+    reply(true);
+    output(`Permissão aprovada automaticamente pelo modo autônomo · ${preview.title}`, 'notice');
+  }
   const io = {
     event(event) { usage.event(event); publish(event); },
     output,
@@ -77,6 +81,10 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
     send(value) { if (!stopping && !processHandle.stdin.destroyed) processHandle.stdin.write(JSON.stringify(value) + '\n'); },
     approve(key, preview, reply, shellCommand) {
       if (closed || stopping || finishing !== undefined || approvals.has(key)) return;
+      if (isAutonomous?.()) {
+        acceptAutomatically(preview, reply);
+        return;
+      }
       const canRemember = Boolean(commandApprovals && typeof shellCommand === 'string' && shellCommand.trim());
       if (canRemember && commandApprovals.has(driver.id, shellCommand)) {
         reply(true);
@@ -210,8 +218,10 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
           try { commandApprovals.remember(driver.id, entry.shellCommand); }
           catch { throw new Error('Não foi possível salvar a aprovação no histórico do Agent Arsenal.'); }
         }
+        const automatic = allowed && !remember && isAutonomous?.();
         io.cancel(key);
-        entry.reply(allowed);
+        if (automatic) acceptAutomatically(entry.preview, entry.reply);
+        else entry.reply(allowed);
         if (remember) output('Comando permitido e salvo no histórico do Agent Arsenal.\n' + entry.shellCommand, 'notice');
         return true;
       }

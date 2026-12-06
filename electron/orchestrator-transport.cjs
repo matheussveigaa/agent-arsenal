@@ -18,13 +18,15 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   let paused = false;
   let interrupted = false;
   let changingModel = false;
+  let providerChange;
+  let autonomous = false;
   let effective = {};
   const emptyPreview = { drafts: [], tools: [] };
 
   function state() {
     return {
       running, queued: queue.length, approvals: workers().flatMap(active => active.approvals()), questions: workers().flatMap(active => active.questions()),
-      configuration, effective, changingModel, workflow: workflowSummary(workflow),
+      configuration, effective, changingModel, changingProvider: Boolean(providerChange), autonomous, workflow: workflowSummary(workflow),
       pendingMessages: queue.filter(turn => !turn.handoff && !turn.change && !turn.workflow && !turn.workflowControl).map(({ id, message, images }) =>
         ({ id, message, ...(images?.length ? { imageCount: images.length } : {}) })),
     };
@@ -52,14 +54,14 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         if (closing || interrupted) throw new Error('Execução interrompida.');
         const args = configuredArgs(driver.getPromptArgs(prompt, driver.id === 'claude' ? randomUUID() : undefined), driver.id, options);
         const adapter = approvalAdapter(driver.id, { args, cwd, configuration: options, prompt, images });
-        child = startWorker(command, [...prefix, ...adapter.args], cwd, driver, adapter, commandApprovals);
+        child = startWorker(command, [...prefix, ...adapter.args], cwd, driver, adapter, commandApprovals, undefined, () => autonomous);
         children.add(child);
         child.onApproval(() => events.emit('state'));
         child.onLimits((windows, replace) => events.emit('limits', windows, replace));
         done = new Promise(resolve => child.onExit(result => resolve({ step, result, interrupted: closing || interrupted })));
         return child;
       };
-      if (launchWorkflowChild) await launchWorkflowChild({ name: `${run.name} · ${step.name}`, message: run.message, options, start });
+      if (launchWorkflowChild) await launchWorkflowChild({ name: `${run.name} · ${step.name}`, message: run.message, driver: driver.id, options, start });
       else start();
       const outcome = await done;
       if (outcome.result.report) {
@@ -98,7 +100,9 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           continue;
         }
         const settings = change?.configuration ?? configuration;
-        if (change && (settings.model === configuration.model || (driver.id === 'antigravity' && !nativeId))) {
+        const target = change?.target;
+        const turnDriver = target?.driver ?? driver;
+        if (change && !target && (settings.model === configuration.model || (driver.id === 'antigravity' && !nativeId))) {
           if (settings.model !== configuration.model || settings.effort !== configuration.effort) {
             await change.save(settings, nativeId);
             effective = { model: settings.model === configuration.model ? effective.model : undefined };
@@ -108,14 +112,14 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           continue;
         }
         if (start && await start() === false) continue;
-        const { prompt, images } = change && driver.id !== 'antigravity' ? await change.prepare()
+        const { prompt, images } = change && (target || turnDriver.id !== 'antigravity') ? await change.prepare()
           : mainStep ? workflowInput(activeWorkflow, mainStep) : input;
         if (activeWorkflow) {
           await checkpoint({ ...activeWorkflow, status: 'running', uncertain: true });
         }
         if (closing || interrupted) {
           if (activeWorkflow) await checkpoint({ ...activeWorkflow, status: 'interrupted' });
-          change?.reject(new Error('Troca de modelo interrompida.'));
+          change?.reject(new Error('Transferência de contexto interrompida.'));
           if (finish) await finish('pending');
           if (closing) break;
           continue;
@@ -127,19 +131,20 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         }
         if (!batch || mainStep) {
           const resumeId = change ? undefined : nativeId;
-          const freshId = change && driver.id === 'claude' ? randomUUID() : newIdentity;
+          const freshId = change && turnDriver.id === 'claude' ? randomUUID() : newIdentity;
           const args = resumeId
-            ? driver.getResumeArgs({ nativeId: resumeId, background: true, prompt })
-            : driver.getPromptArgs(prompt, freshId);
-          const baseArgs = handoff || (change && driver.id === 'claude') ? driver.reportOnlyArgs(args) : args;
-          const configured = configuredArgs(baseArgs, driver.id, settings);
-          const adapter = !handoff && approvalAdapter(driver.id, { args: configured, cwd, configuration: settings,
-            nativeId: change && driver.id === 'antigravity' ? nativeId : resumeId,
-            prompt, images, bootstrap: Boolean(change), reportOnlyArgs: args => driver.reportOnlyArgs(args) });
+            ? turnDriver.getResumeArgs({ nativeId: resumeId, background: true, prompt })
+            : turnDriver.getPromptArgs(prompt, freshId);
+          const baseArgs = handoff || (change && turnDriver.id === 'claude') ? turnDriver.reportOnlyArgs(args) : args;
+          const configured = configuredArgs(baseArgs, turnDriver.id, settings);
+          const adapter = !handoff && approvalAdapter(turnDriver.id, { args: configured, cwd, configuration: settings,
+            nativeId: change && !target && turnDriver.id === 'antigravity' ? nativeId : resumeId,
+            prompt, images, bootstrap: Boolean(change), transfer: Boolean(target),
+            reportOnlyArgs: args => turnDriver.reportOnlyArgs(args) });
           const recorded = usage.total;
           const previousNativeTotal = change ? undefined : usage.nativeTotal;
-          worker = startWorker(command, [...prefix, ...(adapter ? adapter.args : configured)], cwd, driver, adapter, commandApprovals,
-            { resumed: Boolean(resumeId), nativeTotal: previousNativeTotal });
+          worker = startWorker(target?.command ?? command, [...(target?.prefix ?? prefix), ...(adapter ? adapter.args : configured)],
+            cwd, turnDriver, adapter, commandApprovals, { resumed: Boolean(resumeId), nativeTotal: previousNativeTotal }, () => !target && autonomous);
           dispatched = true;
           if (!change) {
             usage = { total: recorded, nativeTotal: previousNativeTotal };
@@ -153,7 +158,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
               events.emit('usage', usage);
             }
           });
-          worker.onLimits((windows, replace) => events.emit('limits', windows, replace));
+          worker.onLimits((windows, replace) => { if (!target) events.emit('limits', windows, replace); });
           events.emit('data', '\r\n' + (change ? '[Transferindo contexto para a nova sessão]' : label) + '\r\n');
           if (activeWorkflow && !batch) {
             if (turn.initial) events.emit('activity', { kind: 'user', text: message, images });
@@ -189,17 +194,24 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           }
           if (mainStep && result.exitCode === 0 && !mainInterrupted) activity('notice', `${activeWorkflow.name} · ${mainStep.name} · Turno concluído`);
           if (change) {
-            if (interrupted || closing) throw new Error('Troca de modelo interrompida.');
+            if (interrupted || closing) throw new Error('Transferência de contexto interrompida.');
             if (result.exitCode !== 0 || !candidateId || candidateId === nativeId) {
               throw new Error('O provedor não concluiu a transferência para uma nova sessão.');
             }
-            await change.save(settings, candidateId);
+            const nextUsage = measured ?? { total: recorded };
+            await change.save(settings, candidateId, nextUsage, candidateModel);
+            if (target) {
+              ({ driver, command, prefix } = target);
+              newIdentity = undefined;
+              autonomous = false;
+            }
             configuration = settings;
             nativeId = candidateId;
-            usage = measured ?? { total: recorded };
+            usage = nextUsage;
             events.emit('usage', usage);
             effective = candidateModel;
-            activity('notice', 'Nova sessão iniciada com ' + (effective.model ?? settings.model ?? 'o modelo padrão do provedor') + '.');
+            activity('notice', target ? `Provedor alterado para ${driver.displayName}. Contexto transferido.`
+              : 'Nova sessão iniciada com ' + (effective.model ?? settings.model ?? 'o modelo padrão do provedor') + '.');
             change.resolve();
           } else if (interrupted) {
             activity('notice', 'Execução interrompida.');
@@ -224,6 +236,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         events.emit('preview');
         if (change) {
           changingModel = false;
+          providerChange = undefined;
           events.emit('state');
         }
       }
@@ -266,6 +279,16 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     return { ...flags, workflow: run, prompt: step.prompt, message: run.message,
       images: run.position === 1 ? run.images : [], label: `[${run.name} · ${step.name}]` };
   }
+  function enqueueChange(next, message) {
+    if (closing || changingModel || queue.length >= 32) throw new Error(message);
+    changingModel = true;
+    providerChange = next.target;
+    return new Promise((resolve, reject) => {
+      queue.push({ change: { ...next, resolve, reject } });
+      if (running) events.emit('state');
+      else void drain();
+    });
+  }
   return {
     startWorkflow(run) {
       if (!canRunWorkflow()) throw new Error('Aguarde o chat ficar livre para iniciar o workflow.');
@@ -290,13 +313,10 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       return true;
     },
     changeModel(configuration, prepare, save) {
-      if (closing || changingModel || queue.length >= 32) throw new Error('A troca de modelo está indisponível neste momento.');
-      changingModel = true;
-      return new Promise((resolve, reject) => {
-        queue.push({ change: { configuration, prepare, save, resolve, reject } });
-        if (running) events.emit('state');
-        else void drain();
-      });
+      return enqueueChange({ configuration, prepare, save }, 'A troca de modelo está indisponível neste momento.');
+    },
+    changeProvider(target, prepare, save) {
+      return enqueueChange({ configuration: {}, prepare, save, target }, 'A troca de provedor está indisponível neste momento.');
     },
     removeMessage(id) {
       const index = queue.findIndex(turn => !turn.handoff && !turn.change && turn.id === id);
@@ -315,6 +335,21 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     onPreview: callback => subscribe('preview', callback),
     preview: () => worker?.preview() ?? emptyPreview,
     state,
+    setAutonomous(enabled) {
+      if (closing) return false;
+      const next = Boolean(enabled);
+      if (autonomous === next) return true;
+      autonomous = next;
+      if (autonomous) {
+        for (const active of workers()) {
+          for (const approval of active.approvals()) {
+            active.decide(approval.id, true);
+          }
+        }
+      }
+      events.emit('state');
+      return true;
+    },
     decide: (id, allowed, remember) => !closing && !interrupted && workers().some(active => active.decide(id, allowed, remember)),
     answer: (id, answers) => !closing && !interrupted && workers().some(active => active.answer(id, answers)),
     interrupt() {

@@ -72,6 +72,9 @@ test('Antigravity persiste apenas a aprovação do comando exato e captura repas
   const handoff = run(t, cwd, { prompt: 'handoff', headless: true });
   assert.equal((await handoff.done).report, 'handoff');
   assert.equal(handoff.usage.current, 11);
+  const breakdown = run(t, cwd, { prompt: 'handoff-breakdown', headless: true });
+  assert.equal((await breakdown.done).report, 'handoff-breakdown');
+  assert.equal(breakdown.usage.current, 11);
   assert.deepEqual(antigravityLimits({ command: { data: { groups: [{ buckets: [
     { id: 'short', name: 'Gemini', remaining_fraction: 0.42, reset_time: '2026-12-06T12:00:00Z', window: '5h' },
   ] }] } } }), [{ id: 'agy:0:short', name: 'Gemini', remaining: 42, resetsAt: 1796558400, minutes: 300 }]);
@@ -96,9 +99,30 @@ test('Antigravity executa workflow com etapa delegada, modelo próprio e imagens
   assert.ok(messages.some(text => text.includes('image/png / gemini-flash / low')));
 });
 
-test('Antigravity salva o ID publicado pela linha de status sem cruzar dois terminais', { timeout: 10000 }, async () => {
+test('Antigravity soma os tokens dos turnos ACP e preserva o total ao retomar', { timeout: 10000 }, async t => {
+  const cwd = await temp(t);
+  const terminal = startOrchestrator({ command: process.execPath, prefix: [fixture], cwd, driver,
+    configuration: {}, nativeId, usage: { total: 40 } });
+  t.after(() => terminal.kill());
+  const values = [];
+  terminal.onUsage(({ current, total }) => values.push([current, total]));
+  for (const prompt of ['usage-breakdown', 'usage-total']) {
+    const completed = new Promise(resolve => {
+      const listener = terminal.onState(() => {
+        if (terminal.state().running) return;
+        listener.dispose();
+        resolve();
+      });
+    });
+    assert.equal(terminal.push({ prompt, message: prompt }), true);
+    await completed;
+  }
+  assert.deepEqual(values, [[undefined, 40], [24, 64], [undefined, 64], [20, 84]]);
+});
+
+test('Antigravity registra ID e tokens da linha de status sem cruzar dois terminais', { timeout: 10000 }, async () => {
   const ids = [[], []];
-  const trackers = ids.map(saved => trackAntigravityTerminal(process.execPath, process.env, id => saved.push(id)));
+  const trackers = ids.map(saved => trackAntigravityTerminal(process.execPath, process.env, status => saved.push(status)));
   const other = '87654321-1234-1234-1234-123456789abc';
   try {
     await Promise.all(trackers.map((tracker, index) => new Promise((resolve, reject) => {
@@ -108,8 +132,9 @@ test('Antigravity salva o ID publicado pela linha de status sem cruzar dois term
       const child = spawn(shell, args, { env: tracker.env, stdio: ['pipe', 'ignore', 'ignore'] });
       child.once('error', reject);
       child.once('exit', code => code === 0 ? resolve() : reject(new Error('Falha ao registrar o ID.')));
-      child.stdin.end(JSON.stringify({ conversation_id: [nativeId, other][index] }));
+      child.stdin.end(JSON.stringify({ conversation_id: [nativeId, other][index],
+        context_window: { total_input_tokens: 100 + index, total_output_tokens: 7, current_usage: { input_tokens: 90 } } }));
     })));
   } finally { await Promise.all(trackers.map(tracker => tracker.close())); }
-  assert.deepEqual(ids, [[nativeId], [other]]);
+  assert.deepEqual(ids, [[{ id: nativeId, total: 107 }], [{ id: other, total: 108 }]]);
 });

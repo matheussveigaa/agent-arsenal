@@ -6,13 +6,13 @@
 .agent-branch { border: 1px solid #38443c; border-radius: 8px; padding: 10px; margin-top: 9px; background: #1c2420; }
 .agent-root-label { display: flex; align-items: center; justify-content: space-between; gap: 9px; margin-bottom: 6px; }
 .agent-root-label > span, .agent-role { color: #bbceaa; font-size: 10px; font-weight: 650; }
-.agent-session-row, .terminal-hidden li { display: flex; align-items: center; gap: 6px; }
+.agent-session-row { display: flex; align-items: center; gap: 6px; }
 .agent-session-row .agent-open { flex: 1; min-width: 0; }
-.session-delete, .terminal-hidden .session-delete {
+.session-delete {
   flex: none; display: grid; place-items: center; width: 32px; min-height: 32px;
   padding: 0; border: 1px solid #684943; border-radius: 6px; color: #ffb8ae; background: #302522;
 }
-.session-delete:not(:disabled):hover, .terminal-hidden .session-delete:not(:disabled):hover { background: #49302b; }
+.session-delete:not(:disabled):hover { background: #49302b; }
 .session-delete:disabled { opacity: .45; }
 .agent-open {
   display: flex; width: 100%; align-items: center; gap: 10px; text-align: left; border: 1px solid #354039;

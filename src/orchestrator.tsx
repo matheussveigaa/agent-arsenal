@@ -26,7 +26,7 @@ type ConversationPage = { entries: Entry[]; before?: number };
 export type Conversation = ConversationPage & { running: boolean; queued: number; configuration?: SessionModel;
   workflow?: WorkflowRun;
   usage?: TokenUsage; limits?: ProviderLimit[];
-  effective?: SessionModel; changingModel?: boolean; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
+  effective?: SessionModel; changingModel?: boolean; changingProvider?: boolean; autonomous?: boolean; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
   pendingMessages?: { id: string; message: string; imageCount?: number }[] };
 export type SessionActivity = { running: boolean; queued: number; approvals: number; questions?: number };
 export type ComposerDraft = { message: string; images: string[] };
@@ -136,7 +136,7 @@ function ConversationModel({ session, conversation, openPanel, closePanel }: {
       void window.arsenal.harnessModels(session.project, session.driver).then(setModels, () => setModels([]));
     }
   }
-  useEffect(() => { if (openPanel && editable && !draft && !conversation?.changingModel) open(); }, [openPanel, editable]);
+  useEffect(() => { if (openPanel && editable && !draft && !conversation?.changingModel) open(); }, [openPanel, editable, conversation?.changingModel]);
 
   function close() {
     setDraft(undefined);
@@ -470,7 +470,7 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
         {questions.length > 0 && <span>Aguardando resposta ({questions.length})</span>}
         {queued > 0 && <span>{queued} na fila</span>}
       </div>
-      <ConversationModel key={session.id} session={session} conversation={conversation} openPanel={panel === 'model'} closePanel={closePanel}/>
+      <ConversationModel key={session.driver} session={session} conversation={conversation} openPanel={panel === 'model'} closePanel={closePanel}/>
     </div>
   </section>;
 }
@@ -489,13 +489,19 @@ function imageBytes(url: string) {
   return base64Length * 3 / 4 - (url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0);
 }
 
-export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPanel, entries, running, recovering, workflows, workflow, selectWorkflow }: {
-  id: string; draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
-  openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean;
+export function OrchestratorComposer({ id, project, contextId, draft, updateDraft, delegate, openPanel, entries, running, recovering,
+  autonomous, provider, providers, changingModel, changingProvider, workflows, workflow, selectWorkflow }: {
+  id: string; project: string; contextId: string; draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
+  openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean; autonomous: boolean;
+  provider: string; providers: { id: string; name: string }[]; changingModel: boolean; changingProvider: boolean;
   workflows: Workflow[]; workflow?: string; selectWorkflow(id?: string): void;
 }) {
   const { message, images } = draft;
   const [sending, setSending] = useState(false);
+  const [requestedProvider, setRequestedProvider] = useState<string>();
+  const [canContinue, setCanContinue] = useState(false);
+  const switching = Boolean(requestedProvider) || changingProvider;
+  const [togglingAutonomous, setTogglingAutonomous] = useState(false);
   const [pasting, setPasting] = useState(false);
   const [error, setError] = useState('');
   const [menuIndex, setMenuIndex] = useState(0);
@@ -554,6 +560,18 @@ export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPan
     catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
   }
 
+  async function toggleAutonomous(enabled: boolean) {
+    setTogglingAutonomous(true);
+    setError('');
+    try {
+      await window.arsenal.setAutonomous(project, contextId, id, enabled);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setTogglingAutonomous(false);
+    }
+  }
+
   function recall(direction: number) {
     if (!history.current && direction < 0) {
       history.current = { index: -1, original: message,
@@ -566,8 +584,22 @@ export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPan
     setMenuDismissed(true);
   }
 
+  async function switchProvider(target: string) {
+    setRequestedProvider(target);
+    setError('');
+    try {
+      await window.arsenal.changeSessionProvider(project, contextId, id, target);
+      setCanContinue(true);
+      input.current?.focus();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setRequestedProvider(undefined);
+    }
+  }
+
   async function send(value = message) {
-    if ((!value.trim() && !images.length) || sending || pasting || recovering) return;
+    if ((!value.trim() && !images.length) || sending || pasting || recovering || switching) return;
     const [, name, args] = value.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/) ?? [];
     const command = commands.find(command => command.name === name?.toLowerCase());
     if (command) {
@@ -583,7 +615,8 @@ export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPan
     setSending(true);
     setError('');
     try {
-      await window.arsenal.sendPrompt(id, message, images, workflow);
+      await window.arsenal.sendPrompt(id, value, images, workflow);
+      setCanContinue(false);
       if (workflow) selectWorkflow();
       history.current = undefined;
       updateDraft(current => ({
@@ -598,12 +631,32 @@ export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPan
   }
 
   return <form className="orchestrator-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
-    <label className="workflow-chat-picker">Workflow da próxima tarefa
-      <select value={workflow ?? ''} disabled={sending || !workflows.length} onChange={event => selectWorkflow(event.target.value || undefined)}>
-        <option value="">Sem workflow</option>
-        {workflows.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-      </select>
-    </label>
+    <div className="orchestrator-composer-options">
+      {providers.length > 1 && providers.some(item => item.id === provider) &&
+        <label className="workflow-chat-picker">Provedor do chat
+          <select aria-label="Provedor do chat" value={provider} disabled={switching || changingModel || sending || togglingAutonomous}
+            onChange={event => void switchProvider(event.target.value)}>
+            {providers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+        </label>}
+      <label className="workflow-chat-picker">Workflow da próxima tarefa
+        <select value={workflow ?? ''} disabled={sending || !workflows.length} onChange={event => selectWorkflow(event.target.value || undefined)}>
+          <option value="">Sem workflow</option>
+          {workflows.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select>
+      </label>
+      <label className="autonomous-chat-toggle" title="Aprova automaticamente qualquer solicitação de permissão do provedor nesta conversa">
+        <input type="checkbox" checked={autonomous} disabled={togglingAutonomous || switching}
+          onChange={event => void toggleAutonomous(event.target.checked)}/>
+        <span>Modo autônomo</span>
+      </label>
+      {canContinue && !message.trim() && !images.length && !workflow && entries.some(entry => entry.kind === 'user') &&
+        <button type="button" className="context-action" disabled={sending || switching || recovering}
+          onClick={() => void send('Continue a tarefa em andamento de onde parou, considerando o progresso e as pendências da conversa.')}>
+          Continuar tarefa
+        </button>}
+    </div>
+    {switching && <p role="status">Troca de provedor solicitada. As mensagens na fila serão concluídas antes da transferência.</p>}
     {!!matches.length && <ul className="orchestrator-commands" id={menuId} role="listbox" aria-label="Comandos do chat">
       {matches.map(({ name, label }, index) => <li key={name} role="option" id={`${menuId}-${index}`} aria-selected={index === selection}
         onMouseDown={event => event.preventDefault()} onClick={() => void send('/' + name)}>
@@ -670,7 +723,7 @@ export function OrchestratorComposer({ id, draft, updateDraft, delegate, openPan
       }}/>
       {running && <button type="button" className="orchestrator-stop" title="Interromper execução (Esc ou Ctrl+C)" onClick={() => void interrupt()}>Parar</button>}
       <button type="submit" className="orchestrator-send" title={running ? 'Enviar para a fila' : 'Enviar mensagem'}
-        disabled={sending || pasting || recovering || (!message.trim() && !images.length)}>
+        disabled={sending || pasting || recovering || switching || (!message.trim() && !images.length)}>
         <ArrowUp size={16}/> <span>Enviar</span>
       </button>
     </div>

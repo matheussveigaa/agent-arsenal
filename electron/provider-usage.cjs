@@ -68,6 +68,16 @@ function wireTokens(usage, fields) {
   return tokenCount(counts.reduce((sum, count) => sum + (count ?? 0), 0));
 }
 
+function antigravityTurnTokens(usage, acp = false) {
+  const [total, input, output, ...extra] = acp
+    ? ['totalTokens', 'inputTokens', 'outputTokens', 'thoughtTokens', 'cachedReadTokens', 'cachedWriteTokens']
+    : ['total_tokens', 'input_tokens', 'output_tokens'];
+  const reported = tokenCount(usage?.[total]);
+  if (reported !== undefined) return reported;
+  if (tokenCount(usage?.[input]) === undefined || tokenCount(usage?.[output]) === undefined) return;
+  return wireTokens(usage, [input, output, ...extra]);
+}
+
 function trackWorkerUsage(driver, { nativeTotal, resumed = false } = {}, publish) {
   const messages = new Map();
   const streams = new Map();
@@ -108,7 +118,7 @@ function trackWorkerUsage(driver, { nativeTotal, resumed = false } = {}, publish
     event(event) {
       if (driver === 'claude') claude(event);
       else if (driver === 'antigravity' && event.event === 'result') {
-        const total = tokenCount(event.result?.usage?.total_tokens);
+        const total = antigravityTurnTokens(event.result?.usage);
         if (total !== undefined) notify(total);
       }
       else if (event.type === 'turn.completed') {
@@ -127,4 +137,4 @@ function trackWorkerUsage(driver, { nativeTotal, resumed = false } = {}, publish
   };
 }
 
-module.exports = { tokenSnapshot, claudeLimits, codexLimits, antigravityLimits, mergeLimits, trackWorkerUsage };
+module.exports = { tokenCount, tokenSnapshot, claudeLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage };

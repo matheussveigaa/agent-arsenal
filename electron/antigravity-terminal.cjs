@@ -1,16 +1,20 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { tokenCount } = require('./provider-usage.cjs');
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const windowsStatus = Buffer.from([
   "$ErrorActionPreference = 'Stop'",
   "$ProgressPreference = 'SilentlyContinue'",
-  '$id = ([Console]::In.ReadToEnd() | ConvertFrom-Json).conversation_id',
-  "if ($id -match '^[a-f0-9-]{36}$') { [IO.File]::WriteAllText($env:ARSENAL_AGY_STATUS_SESSION, $id) }",
+  '$status = [Console]::In.ReadToEnd() | ConvertFrom-Json',
+  "if ($status.conversation_id -match '^[a-f0-9-]{36}$') {",
+  '  $snapshot = @{ id = $status.conversation_id; inputTokens = $status.context_window.total_input_tokens; outputTokens = $status.context_window.total_output_tokens }',
+  '  [IO.File]::WriteAllText($env:ARSENAL_AGY_STATUS_SESSION, ($snapshot | ConvertTo-Json -Compress))',
+  '}',
 ].join('\n'), 'utf16le').toString('base64');
 
-function trackAntigravityTerminal(executable, baseEnv, saveIdentity) {
+function trackAntigravityTerminal(executable, baseEnv, onStatus) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'arsenal-agy-'));
   const filename = path.join(directory, 'session');
   const env = { ...baseEnv, ARSENAL_AGY_EXECUTABLE: executable,
@@ -22,13 +26,17 @@ function trackAntigravityTerminal(executable, baseEnv, saveIdentity) {
   let saved;
   let pending = Promise.resolve();
   const check = () => {
-    let id;
-    try { id = fs.readFileSync(filename, 'utf8').trim(); } catch { return; }
-    if (!idPattern.test(id) || id === saved) return;
-    saved = id;
-    pending = pending.then(() => saveIdentity(id)).catch(error => {
-      if (saved === id) saved = undefined;
-      console.warn('Antigravity session identity:', error.message);
+    let status;
+    try { status = JSON.parse(fs.readFileSync(filename, 'utf8')); } catch { return; }
+    const { id, inputTokens, outputTokens } = status ?? {};
+    if (typeof id !== 'string' || !idPattern.test(id)) return;
+    const total = tokenCount(tokenCount(inputTokens) + tokenCount(outputTokens));
+    if (id === saved?.id && (total === undefined || total <= saved.total)) return;
+    const snapshot = { id, total };
+    saved = snapshot;
+    pending = pending.then(() => onStatus(snapshot)).catch(error => {
+      if (saved === snapshot) saved = undefined;
+      console.warn('Antigravity session status:', error.message);
     });
   };
   const timer = setInterval(check, 500);

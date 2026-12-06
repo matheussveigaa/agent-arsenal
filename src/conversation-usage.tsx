@@ -7,6 +7,7 @@ export type ProviderLimit = { id: string; name?: string; minutes?: number; month
   remaining: number; resetsAt?: number; updatedAt: number };
 
 const numbers = new Intl.NumberFormat('pt-BR');
+const formatTokens = (value?: number) => value === undefined ? '—' : numbers.format(value);
 const percentages = new Intl.NumberFormat('pt-BR', { style: 'percent', maximumFractionDigits: 1 });
 const dateTime = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
 const time = new Intl.DateTimeFormat('pt-BR', { timeStyle: 'short' });
@@ -48,7 +49,6 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
   const lowest = active.reduce<ProviderLimit | undefined>((selected, limit) =>
     !selected || limit.remaining < selected.remaining ? limit : selected, undefined);
   const remaining = (limit: ProviderLimit) => percentages.format(limit.remaining / 100);
-  const formatTokens = (value?: number) => value === undefined ? '—' : numbers.format(value);
   const accountUrl = driver === 'claude' ? 'https://claude.ai/settings/usage'
     : driver === 'antigravity' ? 'https://antigravity.google.com/' : 'https://chatgpt.com/codex/settings/usage';
 
@@ -77,6 +77,14 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
       <span>{running ? 'Tarefa atual' : 'Última tarefa'} <strong>{formatTokens(usage?.current)}</strong></span>
       <span>Total registrado <strong>{formatTokens(usage?.total)}</strong></span>
       <span>tokens</span>
+    </div>
+  </div>;
+}
+
+export function TerminalUsage({ total }: { total?: number }) {
+  return <div className="conversation-usage">
+    <div className="conversation-token-counts" aria-label="Tokens da sessão">
+      <span>Tokens da sessão <strong>{formatTokens(total)}</strong></span>
     </div>
   </div>;
 }

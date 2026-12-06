@@ -230,6 +230,28 @@
 }
 
 .orchestrator-composer { position: relative; flex: 0 0 auto; padding: 6px 12px; background: #151c17; }
+.orchestrator-composer-options {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 6px;
+}
+.orchestrator-composer-options .workflow-chat-picker { min-width: 0; max-width: 100%; margin-bottom: 0; }
+.orchestrator-composer-options .workflow-chat-picker select { max-width: min(55%, 220px); text-overflow: ellipsis; }
+.autonomous-chat-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: #aebbb1;
+  font-size: 11px;
+  letter-spacing: 0;
+  cursor: pointer;
+  user-select: none;
+}
+.autonomous-chat-toggle input { width: auto; margin: 0; accent-color: #7cc47f; cursor: pointer; }
 .orchestrator-commands {
   position: absolute;
   bottom: 100%;

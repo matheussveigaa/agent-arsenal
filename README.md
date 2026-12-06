@@ -20,7 +20,15 @@ As dependências transitivas `tar` e `minimatch` têm versões corrigidas fixada
 
 As sessões usam os CLIs locais e suas autenticações. No modo integrado, **Permitir e lembrar** registra a aprovação no perfil do Agent Arsenal e aprova automaticamente o mesmo comando, com os mesmos argumentos, quando o mesmo provedor voltar a solicitá-lo em qualquer projeto ou contexto. **Permitir uma vez** vale para a solicitação atual. O terminal nativo recebe as aprovações diretamente no CLI. Cada subagente usa um processo separado e não interativo (`claude -p`, `codex exec` ou `agy -p`) com saída estruturada para que o aplicativo capture o repasse final. No Windows, atalhos npm reconhecidos são executados pelo Node.js com argumentos separados. As permissões e o sandbox são os configurados no CLI.
 
+No chat integrado, marque **Modo autônomo** para aprovar automaticamente as permissões pendentes e as que o provedor solicitar durante a sessão. O chat registra cada aprovação automática e continua pedindo resposta às perguntas do agente. Ao desmarcar, voltam a valer as aprovações manuais e as já salvas no perfil. A opção começa desativada ao abrir ou reabrir uma sessão.
+
 No chat, **Limites da conta** mostra as janelas informadas pelo provedor, o saldo percentual e o horário de renovação. O Codex consulta a conta conectada periodicamente com o chat aberto e recebe atualizações durante a execução. O Claude Code fornece os limites por eventos do CLI durante as tarefas. O painel oferece um atalho para a página de uso da conta. Os contadores mostram os tokens da tarefa e o total registrado na conversa pelo Agent Arsenal, incluindo os tokens em cache informados pelo provedor.
+
+Use **Provedor do chat** para alternar entre os CLIs disponíveis de Claude Code, Codex e Antigravity (`agy`).
+O Agent Arsenal conclui os turnos que já estão na fila e transfere o histórico, as imagens enviadas e os
+repasses vinculados para uma nova conversa no provedor escolhido. O chat, o rascunho e os vínculos locais
+continuam na mesma sessão. Envie o rascunho ou use **Continuar tarefa** para prosseguir. O modo autônomo
+volta a ficar desativado após a troca.
 
 O Antigravity usa o login local do `agy`. O modo integrado usa `agy acp`, e o painel consulta `agy usage --json`. Use Antigravity CLI 1.5.25 ou posterior. No modo headless, operações que exigem confirmação são tratadas pelo CLI.
 

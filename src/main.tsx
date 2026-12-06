@@ -9,11 +9,13 @@ import { Activity, ArrowDownToLine, Blocks, BookOpen, CheckCircle2, ChevronDown,
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import './motion.css';
-import { AgentTree, ArchivedOutput, DeleteSessionButton, groupSessions, SessionProviderIcon, sessionTitle, type AgentSession as Session } from './agents';
+import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, type AgentSession as Session } from './agents';
+import { HiddenSessionsDialog } from './hidden-sessions';
 import { Projects, type ProjectItem } from './projects';
 import { Specifications, type SpecProject } from './specifications';
 import { TerminalLayout } from './terminal-layout';
 import { TerminalSessions } from './terminal-sessions';
+import { TerminalUsage } from './conversation-usage';
 import { emptyComposerDraft, OrchestratorComposer, OrchestratorView, useConversation, type ChatPanel,
   type ComposerDraft, type Conversation, type ConversationPreview, type SessionActivity } from './orchestrator';
 import { CliDiagnostics, type CliDiagnostic } from './cli-diagnostics';
@@ -26,8 +28,10 @@ import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from './ui';
 type Harness = { id: string; name: string; path: string | null };
 type Skill = { id: string; name: string; description: string; category: string; scope: string; usable: boolean; repository?: string };
 type Snapshot = { project: string | null; harnesses: Harness[]; skills: Skill[]; openspecPath: string | null; projects: ProjectItem[]; hiddenTerminals: string[]; selection: { contextId?: string; agentId?: string } };
-type Event = { type: string; id?: string; data?: string; text?: string; exitCode?: number; activity?: SessionActivity; preview?: ConversationPreview };
+type Event = { type: string; id?: string; data?: string; text?: string; exitCode?: number; activity?: SessionActivity; preview?: ConversationPreview;
+  provider?: Pick<Session, 'driver' | 'name' | 'model' | 'effort' | 'nativeResume'> };
 interface ArsenalApiExtras {
+  changeSessionProvider(project: string, context: string, id: string, provider: string): Promise<void>;
   listWorkflows(): Promise<Workflow[]>;
   saveWorkflow(workflow: Workflow): Promise<Workflow[]>;
   removeWorkflow(id: string): Promise<Workflow[]>;
@@ -41,7 +45,7 @@ interface ArsenalApiExtras {
   pasteTerminal(): Promise<string>;
   harnessDiagnostic(id: string): Promise<CliDiagnostic>;
 }
-declare global { interface Window { arsenal: ArsenalApiExtras & { chooseProject(): Promise<Snapshot>; selectProject(project: string): Promise<Snapshot>; removeProject(project: string): Promise<Snapshot>; rememberSelection(project: string, context: string, agent?: string): Promise<void>; setTerminalHidden(project: string, id: string, hidden: boolean): Promise<void>; deleteAgent(project: string, context: string, id: string): Promise<void>; readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>; readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>; resumeAgent(options: {project: string; contextId: string; id: string; fresh: boolean; integrated?: boolean}): Promise<Session>; snapshot(): Promise<Snapshot>; importGithubSkills(repository: string): Promise<{repository: string; count: number; snapshot: Snapshot}>; workspaceSpecs(project: string): Promise<SpecProject[]>; initializeOpenSpec(project: string): Promise<{status: 'created' | 'existing'; snapshot: Snapshot}>; harnessModels(project: string, driver: string): Promise<HarnessModel[]>; changeSessionModel(project: string, context: string, id: string, options: SessionModel): Promise<void>; launch(options: SessionModel & {driver: string; integrated?: boolean; mode: string; project: string; prompt: string; skills?: {id: string; scope: string}[]; contextId: string; parentId?: string}): Promise<Session>; listContexts(project: string): Promise<ContextSummary[]>; readContext(project: string, id: string): Promise<ContextMemory>; createContext(project: string, name: string): Promise<ContextSummary>; saveMemory(project: string, id: string, kind: 'context' | 'project', text: string): Promise<void>; saveHandoff(project: string, id: string, session: string, text: string): Promise<void>; listTrash(project: string): Promise<TrashItem[]>; archiveMemory(project: string, id: string, action: MemoryAction): Promise<void>; restoreMemory(project: string, trashId: string): Promise<void>; purgeMemory(project: string, trashId: string): Promise<void>; copyFollowup(id: string, task: string): Promise<void>; copyHandoff(project: string, context: string, id: string): Promise<void>; sendPrompt(id: string, text: string, images?: string[], workflow?: string): Promise<void>; interrupt(id: string): Promise<void>; decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>; attach(id: string): void; written(id: string): void; detach(id: string): void; write(id: string, data: string): void; resize(id: string, cols: number, rows: number): void; stop(id: string): Promise<void>; onEvent(fn: (event: Event) => void): () => void } } }
+declare global { interface Window { arsenal: ArsenalApiExtras & { chooseProject(): Promise<Snapshot>; selectProject(project: string): Promise<Snapshot>; removeProject(project: string): Promise<Snapshot>; rememberSelection(project: string, context: string, agent?: string): Promise<void>; setTerminalHidden(project: string, id: string, hidden: boolean): Promise<void>; deleteAgent(project: string, context: string, id: string): Promise<void>; readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>; readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>; resumeAgent(options: {project: string; contextId: string; id: string; fresh: boolean; integrated?: boolean}): Promise<Session>; snapshot(): Promise<Snapshot>; importGithubSkills(repository: string): Promise<{repository: string; count: number; snapshot: Snapshot}>; workspaceSpecs(project: string): Promise<SpecProject[]>; initializeOpenSpec(project: string): Promise<{status: 'created' | 'existing'; snapshot: Snapshot}>; harnessModels(project: string, driver: string): Promise<HarnessModel[]>; changeSessionModel(project: string, context: string, id: string, options: SessionModel): Promise<void>; launch(options: SessionModel & {driver: string; integrated?: boolean; mode: string; project: string; prompt: string; skills?: {id: string; scope: string}[]; contextId: string; parentId?: string}): Promise<Session>; listContexts(project: string): Promise<ContextSummary[]>; readContext(project: string, id: string): Promise<ContextMemory>; createContext(project: string, name: string): Promise<ContextSummary>; saveMemory(project: string, id: string, kind: 'context' | 'project', text: string): Promise<void>; saveHandoff(project: string, id: string, session: string, text: string): Promise<void>; listTrash(project: string): Promise<TrashItem[]>; archiveMemory(project: string, id: string, action: MemoryAction): Promise<void>; restoreMemory(project: string, trashId: string): Promise<void>; purgeMemory(project: string, trashId: string): Promise<void>; copyFollowup(id: string, task: string): Promise<void>; copyHandoff(project: string, context: string, id: string): Promise<void>; sendPrompt(id: string, text: string, images?: string[], workflow?: string): Promise<void>; interrupt(id: string): Promise<void>; decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>; setAutonomous(project: string, context: string, id: string, enabled: boolean): Promise<void>; attach(id: string): void; written(id: string): void; detach(id: string): void; write(id: string, data: string): void; resize(id: string, cols: number, rows: number): void; stop(id: string): Promise<void>; onEvent(fn: (event: Event) => void): () => void } } }
 const empty: Snapshot = { project: null, harnesses: [], skills: [], openspecPath: null, projects: [], hiddenTerminals: [], selection: {} };
 
 function Terminal({ session, active, host }: { session: Session; active: boolean; host: Document }) {
@@ -236,6 +240,8 @@ function App() {
   const [sessions, setSessions] = useState<Session[]>([]); const [active, setActive] = useState(''); const [prompt, setPrompt] = useState(''); const [subagent, setSubagent] = useState(false); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notices, setNotices] = useState<Record<string, boolean>>({});
   const [parentId, setParentId] = useState('');
   const [delegateModal, setDelegateModal] = useState(false);
+  const [hiddenModal, setHiddenModal] = useState(false);
+  const [pendingPurge, setPendingPurge] = useState<{ sessions: Session[]; host: Document; error?: string }>();
   const [integrated, setIntegrated] = useState(true);
   const [rawConversation, setRawConversation] = useState('');
   const [copiedHandoff, setCopiedHandoff] = useState('');
@@ -266,6 +272,10 @@ function App() {
         setActivity(previous => ({ ...previous, [id]: activity }));
       }
       if (event.type === 'workspace-changed') void refresh();
+      if (event.type === 'session-provider' && event.provider) {
+        const { id, provider } = event;
+        setSessions(previous => previous.map(session => session.id === id ? { ...session, ...provider } : session));
+      }
       if (event.type === 'exit') setSessions(previous => previous.map(session => session.id === event.id ? { ...session, exitCode: event.exitCode } : session));
       if (event.type === 'notice' && event.id) setNotices(previous => ({ ...previous, [event.id!]: true }));
       if (event.type === 'session-error') setError(event.text || 'Falha de comunicação com o terminal.');
@@ -361,6 +371,17 @@ function App() {
     }
   }
 
+  async function restoreHiddenSessions(ids: string[]) {
+    if (!snapshot.project || !ids.length) return;
+    const directory = snapshot.project;
+    const idSet = new Set(ids);
+    setClosing(previous => [...previous, ...ids]);
+    const results = await Promise.allSettled(ids.map(id => setTerminalHidden(directory, id, false)));
+    setClosing(previous => previous.filter(id => !idSet.has(id)));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) setError(failure.reason instanceof Error ? failure.reason.message : String(failure.reason));
+  }
+
   async function launch() {
     if (!snapshot.project) return;
     setBusy(true);
@@ -414,12 +435,14 @@ function App() {
   const contextSessions = [...openSessions, ...history];
   const hiddenTerminals = new Set(snapshot.hiddenTerminals);
   const hiddenSessions = contextSessions.filter(session => hiddenTerminals.has(session.id));
+  useEffect(() => { if (hiddenModal && !hiddenSessions.length) setHiddenModal(false); }, [hiddenModal, hiddenSessions.length]);
   const visibleSessions = contextSessions.filter(session => !hiddenTerminals.has(session.id));
   const sessionGroups = groupSessions(visibleSessions);
   const current = visibleSessions.find(session => session.id === active)
     ?? visibleSessions.filter(session => !session.archived).at(-1) ?? visibleSessions[0];
   const hasConversation = current?.integrated || current?.mode === 'background-subagent';
-  const chat = useConversation(hasConversation ? current : undefined);
+  const hasTerminalUsage = !hasConversation && current?.driver === 'antigravity';
+  const chat = useConversation(hasConversation || hasTerminalUsage ? current : undefined);
   const draft = current ? drafts[current.id] ?? emptyComposerDraft : emptyComposerDraft;
   const canRecoverDraft = !recoveringDraft && !draft.message && !draft.images.length;
   const resumable = contextSessions.filter(session => session.id !== current?.id && session.mode === 'interactive'
@@ -530,20 +553,27 @@ function App() {
     setPendingDelete({ session, host });
   }
 
+  function removeDeletedSessions(targets: Session[]) {
+    const ids = new Set(targets.map(item => item.id));
+    setDeletedSessions(previous => new Set([...previous, ...ids]));
+    setSessions(previous => previous.filter(item => !ids.has(item.id)));
+    setActive(previous => ids.has(previous) ? '' : previous);
+    for (const item of targets) updateDraft(item.id, () => emptyComposerDraft);
+    const project = targets[0]?.project;
+    setSnapshot(previous => previous.project === project ? {
+      ...previous,
+      hiddenTerminals: previous.hiddenTerminals.filter(item => !ids.has(item)),
+      selection: previous.selection.agentId && ids.has(previous.selection.agentId)
+        ? { ...previous.selection, agentId: undefined } : previous.selection,
+    } : previous);
+  }
+
   async function deleteSession(session: Session) {
     const { id } = session;
     setClosing(previous => [...previous, id]);
     try {
       await window.arsenal.deleteAgent(session.project, session.contextId, id);
-      setDeletedSessions(previous => new Set(previous).add(id));
-      setSessions(previous => previous.filter(item => item.id !== id));
-      setActive(previous => previous === id ? '' : previous);
-      updateDraft(id, () => emptyComposerDraft);
-      setSnapshot(previous => previous.project === session.project ? {
-        ...previous,
-        hiddenTerminals: previous.hiddenTerminals.filter(item => item !== id),
-        selection: previous.selection.agentId === id ? { ...previous.selection, agentId: undefined } : previous.selection,
-      } : previous);
+      removeDeletedSessions([session]);
       setPendingDelete(undefined);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -551,6 +581,23 @@ function App() {
     } finally {
       setClosing(previous => previous.filter(item => item !== id));
     }
+  }
+
+  async function purgeHiddenSessions(targets: Session[]) {
+    const ids = new Set(targets.map(item => item.id));
+    setClosing(previous => [...previous, ...ids]);
+    const results = await Promise.allSettled(targets.map(async item => window.arsenal.deleteAgent(item.project, item.contextId, item.id)));
+    const deleted = targets.filter((_, index) => results[index].status === 'fulfilled');
+    if (deleted.length) removeDeletedSessions(deleted);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) {
+      const error = failure.reason instanceof Error ? failure.reason.message : String(failure.reason);
+      const failed = targets.filter((_, index) => results[index].status === 'rejected');
+      setPendingPurge(previous => previous && { ...previous, sessions: failed, error });
+    } else {
+      setPendingPurge(undefined);
+    }
+    setClosing(previous => previous.filter(id => !ids.has(id)));
   }
   const launchForm = <section className="panel launch"><div className="panel-heading"><div><div className="section-kicker">01 / NOVA SESSÃO</div><h2>Inicie um agente</h2>{currentContext && <p className="terminal-context-name">Contexto: {currentContext.name}</p>}</div><div className="icon-box"><Plus size={18}/></div></div><label>HARNESS</label><div className="harnesses">{snapshot.harnesses.map(h => <button key={h.id} className={`harness ${driver === h.id ? 'chosen' : ''}`} onClick={() => setDriver(h.id)}><span className={`harness-logo ${h.id}`}>{providerIcons[h.id]}</span><span><strong>{h.name}</strong><small><i className={h.path ? 'available' : ''}/>{h.path ? 'Disponível' : 'Não encontrado'}</small></span>{driver === h.id && <CheckCircle2 size={16}/>}</button>)}</div><CliDiagnostics key={driver} driver={driver}/><label>TIPO DE SESSÃO</label><div className="switch"><button disabled={delegateModal} className={!subagent ? 'on' : ''} onClick={() => setSubagent(false)}>Orquestrador</button><button className={subagent ? 'on' : ''} onClick={() => setSubagent(true)}>Subagente</button></div>
 {subagent && <>
@@ -618,6 +665,18 @@ function App() {
       {session.mode === 'interactive' && ' Os subagentes vinculados serão preservados.'}
     </ConfirmDialog>;
   })()}
+  {pendingPurge && pendingPurge.sessions[0]?.project === snapshot.project && (() => {
+    const { sessions: targets, host, error } = pendingPurge;
+    const purging = targets.some(item => closing.includes(item.id));
+    return <ConfirmDialog host={host.defaultView && !host.defaultView.closed ? host : document}
+      title="Excluir sessões arquivadas?" confirm={`Excluir ${targets.length}`} confirming="Excluindo…"
+      className="session-delete-dialog" confirmClassName="session-delete-confirm"
+      busy={purging} confirmDisabled={busy} error={error}
+      onCancel={() => setPendingPurge(undefined)} onConfirm={() => void purgeHiddenSessions(targets)}>
+      <strong>{targets.length} {targets.length === 1 ? 'sessão arquivada será excluída' : 'sessões arquivadas serão excluídas'}</strong><br/>
+      O histórico e os repasses dessas sessões no Agent Arsenal serão apagados de forma irreversível.
+    </ConfirmDialog>;
+  })()}
   <TerminalLayout onError={setError}>{host => (
   <section className="terminal-panel">
     {current && handoffDraft?.id === current.id && createPortal(<div className="delegate-backdrop">
@@ -662,13 +721,15 @@ function App() {
       </div>
     </div>
     <TerminalSessions groups={sessionGroups} current={current} delegate={openDelegate} select={selectAgent} closing={closing}
-      activity={activity} close={session => void hideSession(session)}/>
-    {!!hiddenSessions.length && <details className="terminal-hidden">
-      <summary>Abas ocultas ({hiddenSessions.length})</summary>
-      <ul>{hiddenSessions.map(session => <li key={session.id}><button type="button" disabled={closing.includes(session.id)} onClick={() => void openFromHistory(session.id)}>
-        <SessionProviderIcon session={session}/> {sessionTitle(session)}
-      </button><DeleteSessionButton session={session} disabled={busy || closing.includes(session.id)} onDelete={requestDelete}/></li>)}</ul>
-    </details>}
+      activity={activity} close={session => void hideSession(session)}
+      hiddenCount={hiddenSessions.length} hiddenRunning={hiddenSessions.some(isSessionRunning)}
+      openHidden={() => setHiddenModal(true)}/>
+    <HiddenSessionsDialog sessions={hiddenSessions} host={host.body.ownerDocument} closing={closing} busy={busy}
+      open={hiddenModal} onClose={() => setHiddenModal(false)}
+      onRestore={id => void openFromHistory(id)}
+      onRestoreAll={ids => void restoreHiddenSessions(ids)}
+      onDelete={requestDelete}
+      onDeleteArchived={(targets, targetHost) => setPendingPurge({ sessions: targets, host: targetHost })}/>
     {pendingClose?.project === snapshot.project && pendingClose && <ConfirmDialog host={host}
       title="Encerrar sessão?" confirm="Encerrar sessão" onCancel={() => setPendingClose(undefined)}
       onConfirm={() => { setPendingClose(undefined); void closeSession(pendingClose); }}>
@@ -693,6 +754,7 @@ function App() {
       </button>
     </div>}
     {current && !current.archived && notices[current.id] && <div className="notice"><ShieldCheck size={15}/>Confira a possível solicitação de permissão no terminal.<button aria-label="Dispensar aviso" onClick={() => setNotices(previous => ({ ...previous, [current.id]: false }))}><X size={14}/></button></div>}
+    {hasTerminalUsage && <TerminalUsage total={chat?.conversation?.usage?.total}/>}
     <div className={'terminal-body' + (hasConversation ? ' has-conversation' : '')}>
       {current && hasConversation && <OrchestratorView key={current.terminalKey ?? current.id} session={current}
         prepareHandoff={text => setHandoffDraft({ id: current.id, text })}
@@ -712,10 +774,14 @@ function App() {
     {current?.archived && current.mode === 'background-subagent' && current.exitCode !== 0 && !orchestrators.some(agent => agent.id === current.parentId)
       && <div className="terminal-footer">Reabra o orquestrador original para retomar este subagente.</div>}
     {current?.mode === 'interactive' && !current.archived && current.exitCode === undefined && (current.integrated
-      ? <OrchestratorComposer key={current.id} id={current.id} draft={draft}
+      ? <OrchestratorComposer key={current.id} id={current.id} project={current.project} contextId={current.contextId} draft={draft}
         updateDraft={update => updateDraft(current.id, update)} delegate={task => openDelegate(current.id, task)}
         openPanel={panel => setChatPanel({ id: current.id, panel })} entries={chat?.conversation?.entries ?? []}
         running={activity[current.id]?.running ?? chat?.conversation?.running ?? false} recovering={recoveringDraft === current.id}
+        autonomous={Boolean(chat?.conversation?.autonomous)}
+        provider={current.driver}
+        providers={snapshot.harnesses.filter(item => item.path || item.id === current.driver)}
+        changingModel={Boolean(chat?.conversation?.changingModel)} changingProvider={Boolean(chat?.conversation?.changingProvider)}
         workflows={workflows} workflow={workflows.find(item => item.id === workflowSelections[current.id])?.id}
         selectWorkflow={id => setWorkflowSelections(previous => ({ ...previous, [current.id]: id }))}/>
       : <ContextFollowup key={current.id} sessionId={current.id}/>)}

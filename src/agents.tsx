@@ -49,15 +49,15 @@ export function subagentModelLabel(session: AgentSession) {
   return `${model ?? 'Modelo padrão do provedor'} · esforço ${effort ?? 'padrão do provedor'}`;
 }
 
-const running = (session: AgentSession) => (!session.archived || session.live) && session.exitCode === undefined;
+export const isSessionRunning = (session: AgentSession) => (!session.archived || session.live) && session.exitCode === undefined;
 
-function status(session: AgentSession) {
+export function sessionStatus(session: AgentSession) {
   if (session.delivery === 'answered') return 'Repasse respondido';
   if (session.delivery === 'sending') return 'Enviando repasse';
   if (session.delivery === 'pending') return 'Repasse disponível';
   if (session.delivery === 'failed') return 'Repasse sem resposta';
   if (session.interrupted) return 'Interrompido';
-  if (running(session)) return 'Em execução';
+  if (isSessionRunning(session)) return 'Em execução';
   if (session.archived && session.exitCode === undefined) return 'Histórico';
   return session.exitCode === 0 ? 'Concluído' : 'Saída ' + session.exitCode;
 }
@@ -103,14 +103,14 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
       <span className="agent-session-details"><strong title={sessionTitle(session)}>{sessionTitle(session)}</strong>
         {session.mode === 'background-subagent' ? <small>{subagentModelLabel(session)}</small>
           : (session.model || session.effort) && <small>{[session.model ?? 'Modelo padrão', session.effort].filter(Boolean).join(' · ')}</small>}</span>
-      <span className={running(session) ? 'agent-status running' : 'agent-status'}>{status(session)}</span>
+      <span className={isSessionRunning(session) ? 'agent-status running' : 'agent-status'}>{sessionStatus(session)}</span>
     </button><DeleteSessionButton session={session} disabled={closing.includes(session.id)} onDelete={onDelete}/></div>;
   }
 
   return <section className="panel agent-tree" aria-label="Orquestração do contexto">
     <div className="agent-tree-heading">
       <h2><Network size={18}/> Orquestração do contexto</h2>
-      <span>{groups.filter(group => group.root && running(group.root)).length} orquestradores e {groups.flatMap(group => group.children).filter(running).length} subagentes em execução</span>
+      <span>{groups.filter(group => group.root && isSessionRunning(group.root)).length} orquestradores e {groups.flatMap(group => group.children).filter(isSessionRunning).length} subagentes em execução</span>
     </div>
     {!groups.length && <p>Abra um orquestrador neste contexto para lançar subagentes vinculados.</p>}
     {groups.map(group => <div className="agent-branch" key={group.id}>

@@ -1,4 +1,4 @@
-import { GitBranch, Plus, X } from 'lucide-react';
+import { EyeOff, GitBranch, Plus, X } from 'lucide-react';
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { SessionProviderIcon, sessionTitle, subagentModelLabel, type AgentSession, type SessionGroup } from './agents';
 import type { SessionActivity } from './orchestrator';
@@ -24,7 +24,7 @@ function TerminalTab({ children, active, title, select, close, closing }: {
   </div>;
 }
 
-export function TerminalSessions({ groups, current, select, close, closing, delegate, activity }: {
+export function TerminalSessions({ groups, current, select, close, closing, delegate, activity, hiddenCount = 0, hiddenRunning = false, openHidden }: {
   groups: SessionGroup[];
   current?: AgentSession;
   select(id: string): void;
@@ -32,6 +32,9 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
   closing: string[];
   delegate(id: string): void;
   activity: Record<string, SessionActivity>;
+  hiddenCount?: number;
+  hiddenRunning?: boolean;
+  openHidden?: () => void;
 }) {
   const navigation = useRef<HTMLDivElement>(null);
   const activeId = current?.mode === 'background-subagent' ? current.parentId ?? '' : current?.id;
@@ -66,7 +69,7 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
     return () => observer.disconnect();
   }, [groupId, sessionId, groupCount, memberCount]);
 
-  if (!groups.length) return null;
+  if (!groups.length && !hiddenCount) return null;
 
   return <div className="terminal-session-navigation" ref={navigation}>
     <div className="terminal-session-row">
@@ -93,6 +96,13 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
     </div>
     {activeGroup?.root && !activeGroup.root.archived && activeGroup.root.exitCode === undefined && !closing.includes(activeGroup.root.id) &&
       <button type="button" className="terminal-delegate" onClick={() => delegate(activeGroup.root!.id)}><Plus size={14} aria-hidden="true"/><span>Novo subagente</span></button>}
+    {hiddenCount > 0 && openHidden && (
+      <button type="button" className="terminal-hidden-trigger" onClick={openHidden}
+        title="Abrir gerenciador de abas ocultas" aria-label={`Abas ocultas (${hiddenCount})`}>
+        {hiddenRunning ? <span className="tab-dot working" aria-hidden="true"/> : <EyeOff size={13} aria-hidden="true"/>}
+        <span>Ocultas ({hiddenCount})</span>
+      </button>
+    )}
     </div>
     {!!activeGroup?.children.length && <div className="tabs terminal-session-members" role="group" aria-label="Terminais da sessão selecionada">
       {activeGroup.root && <button type="button" className={current?.id === activeGroup.root.id ? 'active' : ''}

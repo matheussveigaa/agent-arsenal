@@ -85,14 +85,19 @@
 .delegate-dialog { position: relative; width: min(560px, 100%); max-height: 90vh; overflow: auto; background: #151b18; border: 1px solid #465642; border-radius: 12px; }
 .delegate-dialog .launch { border: 0; }
 .delegate-close { position: absolute; right: 12px; top: 12px; z-index: 1; }
-.terminal-delegate {
+.terminal-delegate, .terminal-hidden-trigger {
   display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: 5px;
   margin: 3px 8px; padding: 5px 8px; border: 1px solid #405342; border-radius: 5px;
   background: #263529; color: #d4ebc9; font-size: 11px; line-height: 1.2; white-space: nowrap;
 }
+.terminal-hidden-trigger {
+  margin-left: 0; background: #202823; border-color: #3a463d; color: #d3e0d3;
+}
 .terminal-delegate:hover { background: #344b35; }
-.terminal-delegate:focus-visible { outline: 2px solid #b9e781; outline-offset: 1px; }
-.terminal-delegate svg { flex: none; }
+.terminal-hidden-trigger:hover { background: #2a362e; }
+.terminal-delegate:focus-visible, .terminal-hidden-trigger:focus-visible { outline: 2px solid #b9e781; outline-offset: 1px; }
+.terminal-delegate svg, .terminal-hidden-trigger svg { flex: none; }
+.terminal-hidden-trigger .tab-dot { margin: 0; }
 .terminal-output-pane { flex-direction: column; min-height: 0; position: relative; }
 .terminal-screen { flex: 1; min-height: 0; }
 .terminal-jump {
@@ -128,9 +133,9 @@
   border-radius: 4px;
   padding: 4px 6px;
 }
-.terminal-search span, .terminal-hidden, .conversation-queue { font-size: 11px; }
+.terminal-search span, .conversation-queue { font-size: 11px; }
 .terminal-find, .terminal-search button, .terminal-clipboard button,
-.terminal-hidden button, .conversation-queue button, .cli-diagnostics button {
+.conversation-queue button, .cli-diagnostics button {
   color: #d3e0d3;
   background: #262d29;
   border: 1px solid #3d4840;
@@ -140,12 +145,47 @@
 }
 .terminal-find { align-self: flex-end; margin-bottom: 4px; }
 .terminal-clipboard { position: absolute; z-index: 2; right: 0; top: 28px; }
-.terminal-hidden, .conversation-queue { padding: 5px 12px; background: #181e1b; }
-.terminal-hidden summary, .conversation-queue summary { cursor: pointer; }
-.terminal-hidden ul, .conversation-queue ul { max-height: 130px; overflow: auto; margin: 4px 0; padding: 0; list-style: none; }
-.terminal-hidden li, .conversation-queue li { padding: 3px 0; }
+.conversation-queue { padding: 5px 12px; background: #181e1b; }
+.conversation-queue summary { cursor: pointer; }
+.conversation-queue ul { max-height: 130px; overflow: auto; margin: 4px 0; padding: 0; list-style: none; }
+.conversation-queue li { padding: 3px 0; }
 .conversation-queue li { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .conversation-queue li span { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .conversation-queue li button { flex-shrink: 0; }
+.terminal-hidden-dialog {
+  flex-direction: column; width: min(620px, calc(100% - 40px)); max-height: 82vh;
+  overflow: hidden; padding: 18px; color: inherit;
+}
+.terminal-hidden-dialog[open] { display: flex; }
+.terminal-hidden-dialog::backdrop { background: #000a; }
+.terminal-hidden-header {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-right: 36px; margin-bottom: 12px;
+}
+.terminal-hidden-header h3 { margin: 0; font-size: 15px; color: #e6f0e5; }
+.terminal-hidden-subtitle { margin: 3px 0 0; font-size: 11px; color: #a7b4aa; }
+.terminal-hidden-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px;
+}
+.terminal-hidden-search {
+  display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 0;
+  padding: 5px 9px; border: 1px solid #3b473e; border-radius: 6px; background: #111614; color: #a7b4aa;
+}
+.terminal-hidden-search input {
+  width: 100%; min-width: 0; border: 0; outline: 0; background: transparent; color: #dfebde; font-size: 12px;
+}
+.terminal-hidden-batch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.terminal-hidden-batch button { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 6px 9px; border-radius: 6px; }
+.terminal-hidden-purge {
+  border: 1px solid #684943; background: #302522; color: #ffb8ae;
+}
+.terminal-hidden-purge:not(:disabled):hover { background: #49302b; }
+.terminal-hidden-purge:disabled { opacity: .45; }
+.terminal-hidden-list {
+  flex: 1 1 auto; min-height: 0; overflow: auto; padding-right: 2px;
+}
+.terminal-hidden-list .agent-branch:first-child { margin-top: 0; }
+.terminal-hidden-empty {
+  margin: 18px 0; text-align: center; font-size: 12px; color: #a7b4aa;
+}
 .cli-diagnostics { margin-top: 8px; overflow-wrap: anywhere; }
 .cli-diagnostics p { font-size: 11px; margin-top: 4px; }

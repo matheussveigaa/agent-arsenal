@@ -193,10 +193,37 @@ function run(prompt, resumed, images = []) {
     return;
   }
   if (prompt.includes('Assimile o contexto da sessão anterior')) {
+    if (prompt.includes('provider-switch-work: ')) {
+      append({ providerSwitch: true, prompt, images, resumed, model, threadId });
+      if (resumed || fs.existsSync(path.join(__dirname, 'fail-provider-switch'))) process.exit(2);
+      issue('Context transferred to ' + name);
+      return;
+    }
     append({ transfer: true, prompt, images, resumed, model, effort, threadId });
     if (model === 'unavailable-model') process.exit(2);
     if (resumed) process.exit(3);
     issue('Context transferred');
+    return;
+  }
+  if (prompt.endsWith('provider-switch-work: ' + name)) {
+    append('provider-switch-working');
+    const timer = setInterval(() => {
+      if (!fs.existsSync(path.join(__dirname, 'finish-provider-switch-' + name))) return;
+      clearInterval(timer);
+      issue('Progresso registrado por ' + name);
+    }, 25);
+    return;
+  }
+  if (prompt.endsWith('Imagem do trabalho atual')) {
+    if (!resumed || !images.length) process.exit(3);
+    issue('Imagem analisada por ' + name);
+    return;
+  }
+  if (prompt.endsWith('Continue a tarefa em andamento de onde parou, considerando o progresso e as pendências da conversa.')
+    || prompt.endsWith('Retomar trabalho após reiniciar')) {
+    append({ providerContinuation: true, threadId, resumed, model });
+    if (!resumed) process.exit(3);
+    issue('Trabalho retomado por ' + name);
     return;
   }
   if (prompt.endsWith('Continuar após a troca')) {

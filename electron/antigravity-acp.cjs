@@ -1,4 +1,5 @@
 const { version } = require('../package.json');
+const { antigravityTurnTokens } = require('./provider-usage.cjs');
 
 const rpc = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
 const initialize = () => rpc(1, 'initialize', { protocolVersion: 1,
@@ -37,7 +38,7 @@ function questionForm(params) {
   if (prompts.every(Boolean)) return prompts;
 }
 
-function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [], bootstrap, showFileChange, editPreview }) {
+function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [], bootstrap, transfer, showFileChange, editPreview }) {
   const tools = new Map();
   let sessionId;
   let text = '';
@@ -63,7 +64,7 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
     io.event({ event: 'init', conversation_id: sessionId, init: {
       model: category(options, 'model')?.currentValue, effort: category(options, 'thought_level')?.currentValue,
     } });
-    if (bootstrap) { io.send(rpc(5, 'session/close', { sessionId })); return; }
+    if (bootstrap && !transfer) { io.send(rpc(5, 'session/close', { sessionId })); return; }
     const content = images.flatMap(url => {
       const match = /^data:(image\/[\w.+-]+);base64,(.+)$/.exec(url);
       return match ? [{ type: 'image', mimeType: match[1], data: match[2] }] : [];
@@ -81,7 +82,7 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
         const reject = params.options?.find(option => option.kind === 'reject_once');
         const answer = option => respond({ outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } });
         const tool = params.toolCall;
-        if (!prompting || params.sessionId !== sessionId || !allow || !tool) answer(reject);
+        if (transfer || !prompting || params.sessionId !== sessionId || !allow || !tool) answer(reject);
         else {
           const command = tool.name === 'run_command' ? tool.rawInput?.CommandLine : undefined;
           io.approve(id, { title: typeof command === 'string' ? 'Executar comando' : 'Autorizar ferramenta',
@@ -89,7 +90,7 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
           allowed => answer(allowed ? allow : reject), command);
         }
       } else if (method === 'elicitation/create') {
-        const prompts = prompting && params.sessionId === sessionId && questionForm(params);
+        const prompts = !transfer && prompting && params.sessionId === sessionId && questionForm(params);
         if (!prompts) respond({ action: 'decline' });
         else io.question(id, prompts, answers => respond(answers ? { action: 'accept', content: Object.fromEntries(prompts.map(
           ({ key, multiple }, index) => [key, multiple ? answers[index] : answers[index][0]])) } : { action: 'cancel' }));
@@ -112,7 +113,7 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
       io.completeText('answer');
       io.event({ event: 'result', result: { conversation_id: sessionId, response: text,
         status: success ? 'SUCCESS' : 'ERROR', error: success ? undefined : `Turno encerrado pelo Antigravity (${result?.stopReason ?? 'motivo indisponível'}).`,
-        usage: { total_tokens: result?.usage?.totalTokens } } });
+        usage: { total_tokens: antigravityTurnTokens(result?.usage, true) } } });
       io.send(rpc(5, 'session/close', { sessionId }));
       if (!success) io.finish(1);
     } else if (prompting && method === 'session/update' && params.sessionId === sessionId) {

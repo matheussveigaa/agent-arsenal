@@ -1,7 +1,11 @@
 const assert = require('node:assert/strict');
 const readline = require('node:readline');
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const args = process.argv.slice(2);
-const sessionId = '12345678-1234-1234-1234-123456789abc';
+const switchFixture = path.basename(__filename) === 'agy.cjs';
+const sessionId = switchFixture ? randomUUID() : '12345678-1234-1234-1234-123456789abc';
 const forkId = '87654321-1234-1234-1234-123456789abc';
 const send = value => console.log(JSON.stringify(value));
 let id = sessionId, model = 'gemini-pro', effort = 'high';
@@ -19,13 +23,17 @@ if (args.includes('-p')) {
     assert.ok(args.includes('--disable-slash-commands'));
   }
   send({ event: 'init', conversation_id: sessionId, init: { model } });
-  send({ event: 'result', result: { conversation_id: sessionId, status: 'SUCCESS', response: report, usage: { total_tokens: 11 } } });
+  const usage = report === 'handoff-breakdown'
+    ? { input_tokens: 8, output_tokens: 3, thinking_tokens: 2, cache_read_tokens: 5 } : { total_tokens: 11 };
+  send({ event: 'result', result: { conversation_id: sessionId, status: 'SUCCESS', response: report, usage } });
 } else {
   assert.deepEqual(args, ['acp']);
   const update = value => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: id, update: value } });
   const complete = (request, text) => {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
-    send({ jsonrpc: '2.0', id: request, result: { stopReason: 'end_turn', usage: { totalTokens: 20 } } });
+    const usage = text.startsWith('usage-breakdown')
+      ? { inputTokens: 13, outputTokens: 3, thoughtTokens: 2, cachedReadTokens: 5, cachedWriteTokens: 1 } : { totalTokens: 20 };
+    send({ jsonrpc: '2.0', id: request, result: { stopReason: 'end_turn', usage } });
   };
   let request;
   readline.createInterface({ input: process.stdin }).on('line', line => {
@@ -46,7 +54,16 @@ if (args.includes('-p')) {
       assert.equal(params.sessionId, id);
       const text = params.prompt[0].text;
       const command = /^approval (.+)$/.exec(text)?.[1];
-      if (command) {
+      if (switchFixture && text.includes('Assimile o contexto da sessão anterior')) {
+        fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity',
+          value: { providerSwitch: true, prompt: text, images: params.prompt.slice(1), threadId: id } }) + '\n');
+        if (fs.existsSync(path.join(__dirname, 'fail-provider-switch'))) process.exit(2);
+        complete(rpcId, 'Context transferred to antigravity');
+      } else if (switchFixture && text.endsWith('considerando o progresso e as pendências da conversa.')) {
+        fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity',
+          value: { providerContinuation: true, threadId: id } }) + '\n');
+        complete(rpcId, 'Trabalho retomado por antigravity');
+      } else if (command) {
         request = rpcId;
         send({ jsonrpc: '2.0', id: 'approval', method: 'session/request_permission', params: { sessionId: id,
           toolCall: { name: 'run_command', rawInput: { CommandLine: command } },

@@ -448,8 +448,8 @@ async function startRun(project, id, run) {
       entry.nativeId = value;
       await write(file, JSON.stringify(entry, null, 2));
     }),
-    model: (configuration, nativeId, history) => serialize(async () => {
-      const next = { ...entry, ...configuration, nativeId };
+    model: (configuration, nativeId, history, provider) => serialize(async () => {
+      const next = { ...entry, ...configuration, nativeId, ...provider };
       await write(conversation, JSON.stringify(history));
       await write(file, JSON.stringify(next, null, 2));
       Object.assign(entry, next);

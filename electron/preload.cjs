@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('arsenal', {
   refreshSessionLimits: (project, context, id) => ipcRenderer.invoke('session:refresh-limits', project, context, id),
   openConversationLink: (project, href) => ipcRenderer.invoke('conversation:open-link', project, href),
   resumeAgent: (options) => ipcRenderer.invoke('agent:resume', options),
+  changeSessionProvider: (project, context, id, provider) => ipcRenderer.invoke('session:provider', project, context, id, provider),
   snapshot: () => ipcRenderer.invoke('workspace:snapshot'),
   importGithubSkills: repository => ipcRenderer.invoke('skills:import-github', repository),
   workspaceSpecs: (project) => ipcRenderer.invoke('openspec:workspace', project),
@@ -40,6 +41,8 @@ contextBridge.exposeInMainWorld('arsenal', {
   interrupt: (id) => ipcRenderer.invoke('session:interrupt', id),
   decideApproval: (project, context, id, request, allowed, remember) =>
     ipcRenderer.invoke('session:approval', project, context, id, request, allowed, remember),
+  setAutonomous: (project, context, id, enabled) =>
+    ipcRenderer.invoke('session:autonomous', project, context, id, enabled),
   launch: (options) => ipcRenderer.invoke('session:launch', options),
   harnessModels: (project, driver) => ipcRenderer.invoke('harness:models', project, driver),
   changeSessionModel: (project, context, id, options) => ipcRenderer.invoke('session:model', project, context, id, options),

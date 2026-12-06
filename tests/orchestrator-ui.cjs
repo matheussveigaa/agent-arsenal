@@ -678,12 +678,14 @@ async function verifyChatHistory(app, task) {
       await waitFor(() => app.run('document.querySelector(".conversation-queue")?.textContent.includes("Mensagem que será removida")'));
       await fill('.orchestrator-composer textarea', 'Meu rascunho');
       await app.run(`document.querySelector(${JSON.stringify(activeTab + ' .terminal-tab-close')}).click()`);
-      await waitFor(() => app.run('Boolean(document.querySelector(".terminal-hidden button"))'));
+      await waitFor(() => app.run('Boolean(document.querySelector(".terminal-hidden-trigger"))'));
       if (parent === 'codex') {
         await app.run('document.querySelector(".terminal-session-groups .terminal-tab-select").click()');
         assert.equal(await app.run('document.querySelector(".orchestrator-composer textarea").value'), '');
       }
-      await app.run('document.querySelector(".terminal-hidden button").click()');
+      await app.run('document.querySelector(".terminal-hidden-trigger").click()');
+      await waitFor(() => app.run('Boolean(document.querySelector(".terminal-hidden-dialog .terminal-hidden-open"))'));
+      await app.run('document.querySelector(".terminal-hidden-dialog .terminal-hidden-open").click()');
       await waitFor(() => app.run('document.querySelector(".conversation-approval")?.textContent.includes("mkdir test-example")'));
       assert.equal(await app.run('document.querySelector(".orchestrator-composer textarea").value'), 'Meu rascunho');
       await app.run('document.querySelector(".terminal-actions button").click()');
@@ -915,7 +917,10 @@ async function verifyChatHistory(app, task) {
     }
     } catch (error) {
       console.log(await app.run('Array.from(document.querySelectorAll(".terminal")).map(node => [node.style.display, node.querySelector(".xterm-rows")?.textContent])'));
-      console.log(await fs.readFile(path.join(fixtureBin,"events.log"),"utf8"));
+      console.log(await fs.readFile(path.join(fixtureBin, 'events.log'), 'utf8').catch(failure => {
+        if (failure.code !== 'ENOENT') throw failure;
+        return 'Nenhum evento dos CLIs foi registrado.';
+      }));
       await shutdown(first);
       throw error;
     }
@@ -974,6 +979,134 @@ async function verifyChatHistory(app, task) {
     console.log('Claude e Codex: links web, arquivos, pastas e destinos inválidos verificados.');
     console.log('Claude e Codex: colagem, prévia, remoção, envio e persistência das imagens verificados.');
     console.log('Claude e Codex: modelo ativo, transferência de contexto, recuperação de falha e persistência da troca verificados.');
+    const providerSwitches = [];
+    const chatProvider = '[aria-label="Provedor do chat"]';
+    const providerValue = () => app.run(`document.querySelector('${chatProvider}')?.value`);
+    const sendChat = () => app.run('document.querySelector(".orchestrator-composer button[type=submit]").click()');
+    const chatContains = (value) => app.run(`document.querySelector('.conversation-history')?.textContent.includes(${JSON.stringify(value)})`);
+    const fixtureEvents = async () => (await fs.readFile(path.join(fixtureBin, 'events.log'), 'utf8')).trim().split('\n').map(JSON.parse);
+    const agyFixture = path.join(fixtureBin, 'agy.cjs');
+    const agyCli = await fs.readFile(path.join(__dirname, 'fixtures', 'antigravity-cli.cjs'), 'utf8');
+    await fs.writeFile(agyFixture, windows ? agyCli : `#!${process.execPath}\n${agyCli}`, { mode: 0o755 });
+    await main.run(`(() => {
+      const { AntigravityDriver } = process.mainModule.require('./drivers.cjs');
+      AntigravityDriver.prototype.detectBinaryPath = async () => ${JSON.stringify(windows ? agyFixture + '.cmd' : agyFixture)};
+      AntigravityDriver.prototype.getNpmShimInvocation = async (_, args) => ({
+        command: ${JSON.stringify(process.execPath)}, commandArgs: [${JSON.stringify(agyFixture)}, ...args],
+      });
+      const { BrowserWindow } = process.mainModule.require('electron');
+      for (const window of BrowserWindow.getAllWindows()) window.webContents.send('arsenal:event', { type: 'workspace-changed' });
+    })()`);
+    for (const [source, target] of [['claude', 'codex'], ['codex', 'claude']]) {
+      const task = 'provider-switch-work: ' + source;
+      const handoff = 'Progresso revisado de ' + source;
+      await app.run('document.querySelector(".switch button").click()');
+      await chooseHarness(source);
+      await fill('#session-task', task);
+      await waitFor(() => app.run('document.querySelector(".launch .primary")?.disabled === false'));
+      await app.run('document.querySelector(".launch .primary").click()');
+      const original = await waitFor(async () => (await readAgentMemory()).agents.find(agent => agent.task === task && agent.nativeResume));
+      await waitFor(async () => (await providerValue()) === source);
+      await app.run(`window.arsenal.saveHandoff(${JSON.stringify(alpha)}, 'geral', '${original.id}', '${handoff}')`);
+      await pasteImage();
+      await fill(composer, 'Imagem do trabalho atual');
+      await sendChat();
+      await waitFor(() => app.run('document.querySelector(".conversation-queue")?.textContent.includes("Imagem do trabalho atual")'));
+      await fill(composer, 'Meu rascunho de continuação');
+      await app.run('document.querySelector(".autonomous-chat-toggle input").click()');
+      await waitFor(() => app.run('document.querySelector(".autonomous-chat-toggle input").checked'));
+      const failSwitch = path.join(fixtureBin, 'fail-provider-switch');
+      await fs.writeFile(failSwitch, '');
+      await fill(chatProvider, target, 'change');
+      await waitFor(() => app.run('document.querySelector(".orchestrator-composer [role=status]")?.textContent.includes("Troca de provedor solicitada")'));
+      assert.equal(await providerValue(), source);
+      assert(!(await fixtureEvents()).some(event => event.name === target && event.value.providerSwitch));
+      await fs.writeFile(path.join(fixtureBin, 'finish-provider-switch-' + source), '');
+      await waitFor(() => app.run('document.querySelector(".orchestrator-composer [role=alert]")?.textContent.includes("não concluiu a transferência")'));
+      assert.equal(await providerValue(), source);
+      assert.equal((await readAgentMemory()).agents.find(agent => agent.id === original.id).driver, source);
+      assert(await chatContains('Imagem analisada por ' + source));
+      await fs.unlink(failSwitch);
+
+      await fill(chatProvider, target, 'change');
+      await waitFor(async () => (await providerValue()) === target &&
+        await chatContains('Contexto transferido.') &&
+        await app.run('!document.querySelector(".autonomous-chat-toggle input").checked'));
+      const transferred = (await fixtureEvents()).filter(event => event.name === target && event.value.providerSwitch).at(-1).value;
+      for (const expected of [task, handoff, 'Progresso registrado por ' + source, 'Imagem analisada por ' + source, projectNotes, 'PROJECT_RULE_MARKER']) {
+        assert(transferred.prompt.includes(expected), expected);
+      }
+      assert.equal(transferred.images.length, 1);
+      assert.equal(transferred.model, undefined);
+      assert.equal(transferred.resumed, false);
+      assert.equal(await app.run(`document.querySelector('${composer}').value`), 'Meu rascunho de continuação');
+      assert(!(await chatContains('Context transferred to ' + target)));
+      assert(await chatContains('Progresso registrado por ' + source));
+      const switched = (await readAgentMemory()).agents.filter(agent => agent.task === task);
+      assert.deepEqual(switched.map(({ id, driver, nativeResume }) => ({ id, driver, nativeResume })),
+        [{ id: original.id, driver: target, nativeResume: true }]);
+      await fill(composer, '');
+      await app.run(`Array.from(document.querySelectorAll('.orchestrator-composer button')).find(button => button.textContent.trim() === 'Continuar tarefa').click()`);
+      await waitFor(() => chatContains('Trabalho retomado por ' + target));
+      const continuation = (await fixtureEvents()).filter(event => event.name === target && event.value.providerContinuation).at(-1).value;
+      assert.equal(continuation.threadId, transferred.threadId);
+      assert.equal(continuation.resumed, true);
+
+      assert.deepEqual(await app.run(`Array.from(document.querySelector('${chatProvider}').options, option => option.value)`),
+        ['claude', 'codex', 'antigravity']);
+      assert(await app.run(`(() => {
+        const bar = document.querySelector('.orchestrator-composer-options');
+        const [provider, workflow] = bar.querySelectorAll('.workflow-chat-picker');
+        bar.style.width = '100%';
+        const aligned = provider.offsetTop === workflow.offsetTop &&
+          workflow.getBoundingClientRect().left - provider.getBoundingClientRect().right <= 16;
+        bar.style.width = '300px';
+        const wraps = workflow.offsetTop > provider.offsetTop &&
+          Array.from(bar.children).every(item => item.getBoundingClientRect().right <= bar.getBoundingClientRect().right);
+        bar.style.removeProperty('width');
+        return aligned && wraps;
+      })()`));
+      await fill(composer, 'Rascunho para o Antigravity');
+      await fs.writeFile(failSwitch, '');
+      await fill(chatProvider, 'antigravity', 'change');
+      await waitFor(() => app.run('document.querySelector(".orchestrator-composer [role=alert]")?.textContent.includes("não concluiu a transferência")'));
+      assert.equal(await providerValue(), target);
+      assert.equal((await readAgentMemory()).agents.find(agent => agent.id === original.id).driver, target);
+      await fs.unlink(failSwitch);
+      await fill(chatProvider, 'antigravity', 'change');
+      await waitFor(async () => (await providerValue()) === 'antigravity' && await chatContains('Provedor alterado para Antigravity.'))
+        .catch(async error => {
+          const chatState = await app.run(`({
+            provider: document.querySelector('${chatProvider}')?.value,
+            composer: document.querySelector('.orchestrator-composer')?.textContent,
+            recent: document.querySelector('.conversation-history')?.textContent.slice(-500),
+          })`);
+          const { output } = await app.run(`window.arsenal.readAgentArchive(${JSON.stringify(alpha)}, 'geral', '${original.id}')`);
+          throw new Error(error.message + '\n' + JSON.stringify(chatState) + '\n' + output.slice(-2200), { cause: error });
+        });
+      const agyEvents = (await fixtureEvents()).filter(event => event.name === 'antigravity');
+      const agyTransfer = agyEvents.at(-1).value;
+      assert.equal(agyTransfer.providerSwitch, true);
+      assert(agyTransfer.prompt.includes(handoff));
+      assert(agyTransfer.prompt.includes('Trabalho retomado por ' + target));
+      assert.equal(agyTransfer.images[0].mimeType, 'image/png');
+      assert.equal(await app.run(`document.querySelector('${composer}').value`), 'Rascunho para o Antigravity');
+      assert.equal((await readAgentMemory()).agents.find(agent => agent.id === original.id).driver, 'antigravity');
+      await fill(composer, '');
+      await app.run(`Array.from(document.querySelectorAll('.orchestrator-composer button')).find(button => button.textContent.trim() === 'Continuar tarefa').click()`);
+      await waitFor(() => chatContains('Trabalho retomado por antigravity'));
+      const agyContinuation = (await fixtureEvents()).filter(event => event.name === 'antigravity').at(-1).value;
+      assert.equal(agyContinuation.providerContinuation, true);
+      assert.equal(agyContinuation.threadId, agyTransfer.threadId);
+
+      await fill(chatProvider, target, 'change');
+      await waitFor(async () => (await providerValue()) === target);
+      const returnTransfer = (await fixtureEvents()).filter(event => event.name === target && event.value.providerSwitch).at(-1).value;
+      assert(returnTransfer.prompt.includes('Trabalho retomado por antigravity'));
+      assert.equal(returnTransfer.images.length, 1);
+      providerSwitches.push({ id: original.id, driver: target });
+    }
+    console.log('Claude, Codex e Antigravity: troca no chat com fila, rascunho, histórico, imagens, falha recuperável e continuação.');
     await app.run('document.querySelector(".switch button").click()');
     await waitFor(() => app.run('Boolean(document.querySelector(".orchestrator-mode input"))'));
     await app.run('document.querySelector(".orchestrator-mode input").click()');
@@ -1087,9 +1220,11 @@ async function verifyChatHistory(app, task) {
           await app.run('Array.from(document.querySelectorAll(".terminal-actions button")).find(button => button.textContent.trim() === "Encerrar").click()');
           await app.run('document.querySelector("dialog.ui-confirm[open] button.ui-danger").click()');
           await waitFor(() => app.run(`window.arsenal.snapshot().then(state => state.hiddenTerminals.includes(${JSON.stringify(id)}))`));
-          await app.run('document.querySelector(".terminal-hidden").open = true');
+          await waitFor(() => app.run('Boolean(document.querySelector(".terminal-hidden-trigger"))'));
+          await app.run('document.querySelector(".terminal-hidden-trigger").click()');
+          await waitFor(() => app.run('Boolean(document.querySelector(".terminal-hidden-dialog"))'));
         }
-        const selector = `${hidden ? '.terminal-hidden' : '.agent-tree'} .session-delete[aria-label$="${task}"]`;
+        const selector = `${hidden ? '.terminal-hidden-dialog' : '.agent-tree'} .session-delete[aria-label$="${task}"]`;
         const clickDelete = () => app.run(`document.querySelector(${JSON.stringify(selector)}).click()`);
         await waitFor(() => app.run(`Boolean(document.querySelector(${JSON.stringify(selector)}))`));
         await clickDelete();
@@ -1161,12 +1296,94 @@ async function verifyChatHistory(app, task) {
     await fill('#session-task', 'Liste os arquivos do README');
     await expectPreset(app, presets[1]);
     assert.equal(await app.run('document.querySelector(".model-toolbar input").checked'), false);
+    await app.run('document.querySelectorAll(".switch button")[0].click()');
+    const hiddenBatch = new Map();
+    const batchTab = driver => `Array.from(document.querySelectorAll(".terminal-session-groups .terminal-tab")).find(tab => tab.textContent.includes("Ocultar em lote ${driver}"))`;
+    const hiddenCount = count => waitFor(() => app.run(`document.querySelector(".terminal-hidden-trigger")?.textContent.trim() === "Ocultas (${count})"`));
+    const openHidden = async () => {
+      await app.run('document.querySelector(".terminal-hidden-trigger").click()');
+      await waitFor(() => app.run('Boolean(document.querySelector(".terminal-hidden-dialog[open]"))'));
+    };
+    for (const driver of ['claude', 'codex']) {
+      const task = `Ocultar em lote ${driver}`;
+      await chooseHarness(driver);
+      await fill('#session-task', task);
+      await waitFor(() => app.run('!document.querySelector(".launch .primary")?.disabled'));
+      await app.run('document.querySelector(".launch .primary").click()');
+      await waitFor(() => app.run(`${batchTab(driver)}?.querySelector('[aria-pressed="true"]') && Boolean(document.querySelector(".conversation-approval"))`));
+      const agent = await waitFor(async () => (await readAgentMemory()).agents.find(item => item.task === task));
+      hiddenBatch.set(driver, agent.id);
+      await app.run(`${batchTab(driver)}.querySelector(".terminal-tab-close").click()`);
+      await waitFor(() => app.run(`!${batchTab(driver)}`));
+    }
+    await hiddenCount(2);
+    assert(await app.run('Boolean(document.querySelector(".terminal-hidden-trigger .tab-dot.working"))'));
+    await openHidden();
+    assert(await app.run('document.activeElement.matches(".terminal-hidden-search input")'));
+    assert.equal(await app.run('document.querySelectorAll(".terminal-hidden-dialog .terminal-hidden-open").length'), 2);
+    assert.equal(await app.run('Boolean(document.querySelector(".terminal-hidden-purge"))'), false);
+    await fill('.terminal-hidden-search input', 'codex');
+    await waitFor(() => app.run('document.querySelectorAll(".terminal-hidden-dialog .terminal-hidden-open").length === 1 && document.querySelector(".terminal-hidden-batch button")?.textContent.includes("Restaurar filtradas (1)")'));
+    await app.run('document.querySelector(".terminal-hidden-batch button").click()');
+    await hiddenCount(1);
+    assert(await app.run(`Boolean(${batchTab('codex')}) && !${batchTab('claude')}`));
+    await app.run(`${batchTab('codex')}.querySelector(".terminal-tab-close").click()`);
+    await hiddenCount(2);
+    await openHidden();
+    assert.equal(await app.run('document.querySelector(".terminal-hidden-search input").value'), '');
+    await app.run('document.querySelector(".terminal-hidden-batch button").click()');
+    await waitFor(() => app.run('!document.querySelector(".terminal-hidden-dialog") && !document.querySelector(".terminal-hidden-trigger")'));
+    for (const driver of ['claude', 'codex']) {
+      await app.run(`${batchTab(driver)}.querySelector(".terminal-tab-select").click()`);
+      const end = 'Array.from(document.querySelectorAll(".terminal-actions button")).find(button => button.textContent.trim() === "Encerrar")';
+      await waitFor(() => app.run(`Boolean(${end})`));
+      await app.run(`${end}.click()`);
+      await waitFor(() => app.run('Boolean(document.querySelector("dialog.ui-confirm[open] button.ui-danger"))'));
+      await app.run('document.querySelector("dialog.ui-confirm[open] button.ui-danger").click()');
+      await waitFor(() => app.run(`!${batchTab(driver)}`));
+    }
+    await hiddenCount(2);
+    await openHidden();
+    await waitFor(() => app.run('document.querySelector(".terminal-hidden-purge")?.textContent.includes("(2)")'));
+    await app.run('document.querySelector(".terminal-hidden-purge").click()');
+    await waitFor(() => app.run('document.querySelector(".session-delete-confirm")?.textContent === "Excluir 2"'));
+    await first.main.run(`(() => {
+      const handlers = process.mainModule.require('electron').ipcMain._invokeHandlers;
+      const remove = handlers.get('agent:delete');
+      handlers.set('agent:delete', (event, project, context, id) => {
+        if (id !== ${JSON.stringify(hiddenBatch.get('codex'))}) return remove(event, project, context, id);
+        handlers.set('agent:delete', remove);
+        throw new Error('Falha simulada na exclusão em lote');
+      });
+    })()`);
+    await app.run('document.querySelector(".session-delete-confirm").click()');
+    await waitFor(() => app.run('document.querySelector(".session-delete-dialog [role=alert]")?.textContent.includes("Falha simulada na exclusão em lote") && document.querySelector(".session-delete-confirm")?.textContent === "Excluir 1"'));
+    await hiddenCount(1);
+    const partiallyPurged = (await readAgentMemory()).agents;
+    assert(!partiallyPurged.some(agent => agent.id === hiddenBatch.get('claude')));
+    assert(partiallyPurged.some(agent => agent.id === hiddenBatch.get('codex')));
+    await app.run('document.querySelector(".session-delete-dialog .session-delete-confirm").click()');
+    await waitFor(() => app.run('!document.querySelector(".session-delete-dialog") && !document.querySelector(".terminal-hidden-trigger")'));
     await app.run('localStorage.setItem("arsenal-terminal-layout", JSON.stringify({ placement: "overlay", height: 310 }))');
     await shutdown(first);
     const restarted = await open();
     assert.equal((await terminalSplit(restarted.app)).terminalHeight, 310);
     await installModelCatalog(restarted.main);
     const afterRestart = await readAgentMemory(restarted.app);
+    for (const { id, driver } of providerSwitches) {
+      assert.equal(afterRestart.agents.find(agent => agent.id === id).driver, driver);
+      const connection = restarted.app;
+      const identity = `${JSON.stringify(alpha)}, 'geral', '${id}'`;
+      const chat = await connection.run(`window.arsenal.readConversation(${identity})`);
+      assert(chat.entries.some(entry => entry.text === 'Trabalho retomado por ' + driver));
+      const resumed = await connection.run(`window.arsenal.resumeAgent({ project: ${JSON.stringify(alpha)}, contextId: 'geral', id: '${id}', fresh: false })`);
+      assert.equal(resumed.driver, driver);
+      await connection.run(`window.arsenal.sendPrompt('${id}', 'Retomar trabalho após reiniciar')`);
+      await waitFor(async () => (await connection.run(`window.arsenal.readConversation(${identity})`))
+        .entries.filter(entry => entry.text === 'Trabalho retomado por ' + driver).length === 2);
+    }
+    assert(!afterRestart.agents.some(agent => [...hiddenBatch.values()].includes(agent.id)));
+    console.log('Claude e Codex: abas ocultas, restauração filtrada e em lote, recuperação de falha de exclusão e persistência após reiniciar.');
     for (const { driver, title } of titledConversations) {
       await verifySessionTitle(restarted.app, '.terminal-session-groups', driver, title, false);
     }
@@ -1217,6 +1434,51 @@ async function verifyChatHistory(app, task) {
         ${JSON.stringify(`Launch defaults: ${preset.driver} ${preset.model} ${preset.effort}`)})`));
     }
     await approvalsIn(restarted.app, false);
+    for (const provider of ['claude', 'codex']) {
+      await restarted.app.run(`(() => {
+        document.querySelector('.switch button').click();
+        document.querySelector('.orchestrator-mode input:not(:checked)')?.click();
+        Array.from(document.querySelectorAll('.harness'))
+          .find(button => button.textContent.toLowerCase().includes(${JSON.stringify(provider)})).click();
+        const task = document.querySelector('#session-task');
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+          .set.call(task, ${JSON.stringify('Verificar padrões da nova sessão autônoma ' + provider)});
+        task.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await waitFor(() => restarted.app.run('!document.querySelector(".launch .primary")?.disabled'));
+      await restarted.app.run('document.querySelector(".launch .primary").click()');
+      await waitFor(() => restarted.app.run(`document.querySelector('.conversation-history')?.textContent.includes(${JSON.stringify('Launch defaults: ' + provider)}) &&
+        !document.querySelector('.orchestrator-stop')`));
+      await waitFor(() => restarted.app.run('document.querySelector(".autonomous-chat-toggle input[type=checkbox]")?.checked === false'));
+      await restarted.app.run('document.querySelector(".autonomous-chat-toggle input[type=checkbox]").click()');
+      await waitFor(() => restarted.app.run('document.querySelector(".autonomous-chat-toggle input[type=checkbox]")?.checked === true'));
+      await restarted.app.run(`(() => {
+        const input = document.querySelector('.orchestrator-composer textarea');
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+          .set.call(input, ${JSON.stringify('approval-test ' + JSON.stringify({ command: 'echo ui-auto-' + provider, variant: 'extra' }))});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await waitFor(() => restarted.app.run('document.querySelector(".orchestrator-send")?.disabled === false'));
+      await restarted.app.run('document.querySelector(".orchestrator-send").click()');
+      await waitFor(() => restarted.app.run(`(() => {
+        const history = document.querySelector('.conversation-history')?.textContent ?? '';
+        return history.includes('modo autônomo') && history.includes('Permission granted')
+          && !document.querySelector('.conversation-approval');
+      })()`));
+      await restarted.app.run('document.querySelector(".autonomous-chat-toggle input[type=checkbox]").click()');
+      await waitFor(() => restarted.app.run('document.querySelector(".autonomous-chat-toggle input[type=checkbox]")?.checked === false'));
+      await restarted.app.run(`(() => {
+        const input = document.querySelector('.orchestrator-composer textarea');
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+          .set.call(input, ${JSON.stringify('approval-test ' + JSON.stringify({ command: 'echo ui-manual-' + provider }))});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await waitFor(() => restarted.app.run('document.querySelector(".orchestrator-send")?.disabled === false'));
+      await restarted.app.run('document.querySelector(".orchestrator-send").click()');
+      await waitFor(() => restarted.app.run('Boolean(document.querySelector(".conversation-approval"))'));
+      await restarted.app.run('Array.from(document.querySelectorAll(".conversation-approval button")).find(button => button.textContent === "Permitir uma vez").click()');
+      await waitFor(() => restarted.app.run('!document.querySelector(".conversation-approval")'));
+    }
     await verifyWorkflowUi(restarted.app, restarted.main);
     await shutdown(restarted);
     console.log('Claude e Codex: criação, seleção e acompanhamento visual do workflow.');
