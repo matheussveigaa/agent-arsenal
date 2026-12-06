@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import { Terminal as XTerminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SerializeAddon } from '@xterm/addon-serialize';
-import { Activity, ArrowDownToLine, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, FileText, FolderOpen, GitFork, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
+import { Activity, ArrowDownToLine, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, Code2, FileText, FolderOpen, GitFork, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import './motion.css';
@@ -23,6 +23,7 @@ import { findTerminalMatches, TerminalSearch } from './terminal-search';
 import { providerIcons, useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from './session-models';
 import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from './contexts';
 import { WorkflowEditor, type Workflow } from './workflows';
+import { CodeViewer, type GitOriginalResult, type WorkspaceDirResult, type WorkspaceEntry, type WorkspaceFileResult } from './code-viewer';
 import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from './ui';
 
 type Harness = { id: string; name: string; path: string | null };
@@ -45,6 +46,11 @@ interface ArsenalApiExtras {
   copyTerminal(text: string): Promise<void>;
   pasteTerminal(): Promise<string>;
   harnessDiagnostic(id: string): Promise<CliDiagnostic>;
+  listWorkspaceDir(project: string, relativePath?: string): Promise<WorkspaceDirResult>;
+  searchWorkspaceFiles(project: string, query?: string): Promise<WorkspaceEntry[]>;
+  readWorkspaceFile(project: string, relativePath: string): Promise<WorkspaceFileResult>;
+  writeWorkspaceFile(project: string, relativePath: string, content: string): Promise<{ path: string; size: number; mtimeMs: number }>;
+  readGitOriginal(project: string, relativePath: string): Promise<GitOriginalResult>;
 }
 declare global { interface Window { arsenal: ArsenalApiExtras & { chooseProject(): Promise<Snapshot>; selectProject(project: string): Promise<Snapshot>; removeProject(project: string): Promise<Snapshot>; rememberSelection(project: string, context: string, agent?: string): Promise<void>; setTerminalHidden(project: string, id: string, hidden: boolean): Promise<void>; deleteAgent(project: string, context: string, id: string): Promise<void>; readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>; readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>; resumeAgent(options: {project: string; contextId: string; id: string; fresh: boolean; integrated?: boolean}): Promise<Session>; snapshot(): Promise<Snapshot>; importGithubSkills(repository: string): Promise<{repository: string; count: number; snapshot: Snapshot}>; workspaceSpecs(project: string): Promise<SpecProject[]>; initializeOpenSpec(project: string): Promise<{status: 'created' | 'existing'; snapshot: Snapshot}>; harnessModels(project: string, driver: string): Promise<HarnessModel[]>; changeSessionModel(project: string, context: string, id: string, options: SessionModel): Promise<void>; launch(options: SessionModel & {driver: string; integrated?: boolean; mode: string; project: string; prompt: string; skills?: {id: string; scope: string}[]; contextId: string; parentId?: string}): Promise<Session>; listContexts(project: string): Promise<ContextSummary[]>; readContext(project: string, id: string): Promise<ContextMemory>; createContext(project: string, name: string): Promise<ContextSummary>; saveMemory(project: string, id: string, kind: 'context' | 'project', text: string): Promise<void>; saveHandoff(project: string, id: string, session: string, text: string): Promise<void>; listTrash(project: string): Promise<TrashItem[]>; archiveMemory(project: string, id: string, action: MemoryAction): Promise<void>; restoreMemory(project: string, trashId: string): Promise<void>; purgeMemory(project: string, trashId: string): Promise<void>; copyFollowup(id: string, task: string): Promise<void>; copyHandoff(project: string, context: string, id: string): Promise<void>; interrupt(id: string): Promise<void>; decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>; setAutonomous(project: string, context: string, id: string, enabled: boolean): Promise<void>; attach(id: string): void; written(id: string): void; detach(id: string): void; write(id: string, data: string): void; resize(id: string, cols: number, rows: number): void; stop(id: string): Promise<void>; onEvent(fn: (event: Event) => void): () => void } } }
 const empty: Snapshot = { project: null, harnesses: [], skills: [], openspecPath: null, projects: [], hiddenTerminals: [], selection: {} };
@@ -225,6 +231,7 @@ function Terminal({ session, active, host }: { session: Session; active: boolean
 }
 const navigation = [
   { id: 'workspace', label: 'Central de agentes', Icon: TerminalSquare },
+  { id: 'code', label: 'Código', Icon: Code2 },
   { id: 'memory', label: 'Memórias', Icon: BookOpen },
   { id: 'specs', label: 'Especificações', Icon: Layers3 },
   { id: 'skills', label: 'Skills', Icon: Blocks },
@@ -634,8 +641,8 @@ function App() {
       {id === 'skills' && <small>{snapshot.skills.length}</small>}
     </button>)}
   </nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
-  <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'workflows' ? 'WORKFLOWS' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
-  <div className="workspace-panes"><div className="workspace-scroll"><div className="content"><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button>}</div>
+  <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'workflows' ? 'WORKFLOWS' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
+  <div className="workspace-panes"><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div style={{ display: 'flex', gap: 8 }}><button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
   {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
   {page === 'workflows' && <WorkflowEditor workflows={workflows} skills={snapshot.skills} setWorkflows={setWorkflows}
     loadError={workflowLoadError} workspace={snapshot.project} harnesses={snapshot.harnesses}/>}

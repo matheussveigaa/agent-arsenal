@@ -1,0 +1,326 @@
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+
+const execFileAsync = promisify(execFile);
+
+const MAX_FILE_SIZE = 2 * 1024 * 1024;
+const MAX_SEARCH_VISITED = 5000;
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  '.next',
+  'coverage',
+  'release',
+  '.linux-build',
+  '.cache',
+  '.turbo',
+  '__pycache__',
+  '.venv',
+  'venv',
+]);
+
+const EXTENSION_LANGUAGES = {
+  '.ts': 'typescript',
+  '.tsx': 'typescript',
+  '.mts': 'typescript',
+  '.cts': 'typescript',
+  '.js': 'javascript',
+  '.jsx': 'javascript',
+  '.mjs': 'javascript',
+  '.cjs': 'javascript',
+  '.json': 'json',
+  '.jsonc': 'json',
+  '.css': 'css',
+  '.scss': 'scss',
+  '.less': 'less',
+  '.html': 'html',
+  '.htm': 'html',
+  '.xml': 'xml',
+  '.svg': 'xml',
+  '.md': 'markdown',
+  '.mdx': 'markdown',
+  '.yml': 'yaml',
+  '.yaml': 'yaml',
+  '.py': 'python',
+  '.rs': 'rust',
+  '.go': 'go',
+  '.java': 'java',
+  '.kt': 'kotlin',
+  '.cs': 'csharp',
+  '.cpp': 'cpp',
+  '.cc': 'cpp',
+  '.cxx': 'cpp',
+  '.hpp': 'cpp',
+  '.c': 'c',
+  '.h': 'c',
+  '.sql': 'sql',
+  '.sh': 'shell',
+  '.bash': 'shell',
+  '.zsh': 'shell',
+  '.ps1': 'powershell',
+  '.psm1': 'powershell',
+  '.bat': 'bat',
+  '.cmd': 'bat',
+  '.rb': 'ruby',
+  '.php': 'php',
+  '.swift': 'swift',
+  '.ini': 'ini',
+  '.toml': 'ini',
+  '.env': 'ini',
+  '.dockerfile': 'dockerfile',
+  '.graphql': 'graphql',
+  '.gql': 'graphql',
+  '.lua': 'lua',
+  '.r': 'r',
+  '.dart': 'dart',
+};
+
+const FILENAME_LANGUAGES = {
+  dockerfile: 'dockerfile',
+  makefile: 'plaintext',
+  '.gitignore': 'ini',
+  '.gitattributes': 'ini',
+  '.editorconfig': 'ini',
+  '.env': 'ini',
+  '.npmrc': 'ini',
+};
+
+function toPosix(relativePath) {
+  return relativePath.split(path.sep).join('/');
+}
+
+function detectLanguage(filePath) {
+  const base = path.basename(filePath).toLowerCase();
+  if (FILENAME_LANGUAGES[base]) return FILENAME_LANGUAGES[base];
+  if (base.startsWith('.env.')) return 'ini';
+  const ext = path.extname(base);
+  return EXTENSION_LANGUAGES[ext] || 'plaintext';
+}
+
+function isInsideRoot(root, target) {
+  const relative = path.relative(root, target);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+async function resolveWithinRoot(projectRoot, relativePath = '', { mustExist = true } = {}) {
+  if (!projectRoot || typeof projectRoot !== 'string') {
+    throw new Error('Projeto inválido.');
+  }
+  const normalizedRel = typeof relativePath === 'string' ? relativePath.trim() : '';
+  if (path.isAbsolute(normalizedRel)) {
+    throw new Error('Caminho fora do projeto não é permitido.');
+  }
+  const realRoot = await fs.realpath(projectRoot);
+  const candidate = path.resolve(realRoot, normalizedRel);
+  if (!isInsideRoot(realRoot, candidate)) {
+    throw new Error('Caminho fora do projeto não é permitido.');
+  }
+  if (mustExist) {
+    const realTarget = await fs.realpath(candidate);
+    if (!isInsideRoot(realRoot, realTarget)) {
+      throw new Error('Link simbólico fora do projeto não é permitido.');
+    }
+    return { realRoot, target: realTarget, relative: toPosix(path.relative(realRoot, realTarget)) };
+  }
+  const parent = path.dirname(candidate);
+  const realParent = await fs.realpath(parent);
+  if (!isInsideRoot(realRoot, realParent)) {
+    throw new Error('Caminho fora do projeto não é permitido.');
+  }
+  const target = path.join(realParent, path.basename(candidate));
+  try {
+    const stat = await fs.lstat(target);
+    if (stat.isSymbolicLink()) {
+      const realTarget = await fs.realpath(target);
+      if (!isInsideRoot(realRoot, realTarget)) {
+        throw new Error('Link simbólico fora do projeto não é permitido.');
+      }
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  return { realRoot, target, relative: toPosix(path.relative(realRoot, target)) };
+}
+
+function isBinaryBuffer(buffer) {
+  const sampleLength = Math.min(buffer.length, 8192);
+  for (let i = 0; i < sampleLength; i++) {
+    if (buffer[i] === 0) return true;
+  }
+  return false;
+}
+
+async function listWorkspaceDir(projectRoot, relativePath = '') {
+  const { realRoot, target, relative } = await resolveWithinRoot(projectRoot, relativePath);
+  const dirents = await fs.readdir(target, { withFileTypes: true });
+  const entries = [];
+  for (const dirent of dirents) {
+    if (dirent.isDirectory() && IGNORED_DIRS.has(dirent.name)) continue;
+    const entryFull = path.join(target, dirent.name);
+    let kind = dirent.isDirectory() ? 'directory' : dirent.isFile() ? 'file' : null;
+    if (!kind && dirent.isSymbolicLink()) {
+      try {
+        const realEntry = await fs.realpath(entryFull);
+        if (!isInsideRoot(realRoot, realEntry)) continue;
+        const stat = await fs.stat(realEntry);
+        kind = stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : null;
+      } catch {
+        continue;
+      }
+    }
+    if (!kind) continue;
+    if (kind === 'directory' && IGNORED_DIRS.has(dirent.name)) continue;
+    const entryRel = relative ? `${relative}/${dirent.name}` : dirent.name;
+    entries.push({ name: dirent.name, path: entryRel, kind });
+  }
+  entries.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  });
+  return { path: relative, entries };
+}
+
+async function searchWorkspaceFiles(projectRoot, query = '', limit = 80) {
+  const { realRoot } = await resolveWithinRoot(projectRoot, '');
+  const needle = String(query || '').trim().toLowerCase();
+  const matches = [];
+  const queue = [''];
+  let visited = 0;
+
+  while (queue.length > 0 && visited < MAX_SEARCH_VISITED) {
+    const currentRel = queue.shift();
+    const currentDir = currentRel ? path.join(realRoot, currentRel) : realRoot;
+    let dirents;
+    try {
+      dirents = await fs.readdir(currentDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const dirent of dirents) {
+      if (visited >= MAX_SEARCH_VISITED) break;
+      visited++;
+      if (dirent.isDirectory()) {
+        if (IGNORED_DIRS.has(dirent.name)) continue;
+        queue.push(currentRel ? `${currentRel}/${dirent.name}` : dirent.name);
+        continue;
+      }
+      if (!dirent.isFile()) continue;
+      const entryRel = currentRel ? `${currentRel}/${dirent.name}` : dirent.name;
+      const lowerRel = entryRel.toLowerCase();
+      const lowerName = dirent.name.toLowerCase();
+      if (!needle) {
+        matches.push({ name: dirent.name, path: entryRel, score: 3 });
+        continue;
+      }
+      if (lowerName === needle) {
+        matches.push({ name: dirent.name, path: entryRel, score: 0 });
+      } else if (lowerName.startsWith(needle)) {
+        matches.push({ name: dirent.name, path: entryRel, score: 1 });
+      } else if (lowerName.includes(needle)) {
+        matches.push({ name: dirent.name, path: entryRel, score: 2 });
+      } else if (lowerRel.includes(needle)) {
+        matches.push({ name: dirent.name, path: entryRel, score: 3 });
+      }
+    }
+  }
+
+  matches.sort((a, b) => a.score - b.score || a.path.localeCompare(b.path, undefined, { sensitivity: 'base' }));
+  return matches.slice(0, limit).map(({ name, path: filePath }) => ({ name, path: filePath, kind: 'file' }));
+}
+
+async function readWorkspaceFile(projectRoot, relativePath) {
+  if (!relativePath || !String(relativePath).trim()) {
+    throw new Error('Informe o arquivo a ser aberto.');
+  }
+  const { target, relative } = await resolveWithinRoot(projectRoot, relativePath);
+  const stat = await fs.stat(target);
+  if (!stat.isFile()) {
+    throw new Error('O caminho selecionado não é um arquivo.');
+  }
+  const language = detectLanguage(relative);
+  if (stat.size > MAX_FILE_SIZE) {
+    return {
+      path: relative,
+      content: '',
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      language,
+      binary: false,
+      tooLarge: true,
+    };
+  }
+  const buffer = await fs.readFile(target);
+  if (isBinaryBuffer(buffer)) {
+    return {
+      path: relative,
+      content: '',
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      language,
+      binary: true,
+      tooLarge: false,
+    };
+  }
+  return {
+    path: relative,
+    content: buffer.toString('utf8'),
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    language,
+    binary: false,
+    tooLarge: false,
+  };
+}
+
+async function writeWorkspaceFile(projectRoot, relativePath, content) {
+  if (!relativePath || !String(relativePath).trim()) {
+    throw new Error('Informe o arquivo a ser salvo.');
+  }
+  if (typeof content !== 'string') {
+    throw new Error('Conteúdo de arquivo inválido.');
+  }
+  const { target, relative } = await resolveWithinRoot(projectRoot, relativePath, { mustExist: false });
+  await fs.writeFile(target, content, 'utf8');
+  const stat = await fs.stat(target);
+  return {
+    path: relative,
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+  };
+}
+
+async function readGitOriginal(projectRoot, relativePath) {
+  const { realRoot, relative } = await resolveWithinRoot(projectRoot, relativePath);
+  try {
+    const { stdout } = await execFileAsync('git', ['show', `HEAD:${relative}`], {
+      cwd: realRoot,
+      encoding: 'utf8',
+      maxBuffer: MAX_FILE_SIZE + 65536,
+      windowsHide: true,
+    });
+    return { available: true, content: stdout };
+  } catch (error) {
+    const stderr = String(error?.stderr || error?.message || '');
+    const reason = /not a git repository/i.test(stderr)
+      ? 'Este projeto não é um repositório Git.'
+      : /exists on disk, but not in|does not exist in|invalid object name/i.test(stderr)
+        ? 'Arquivo ainda não versionado no HEAD do Git.'
+        : 'Não foi possível obter a versão HEAD do Git.';
+    return { available: false, content: '', reason };
+  }
+}
+
+module.exports = {
+  MAX_FILE_SIZE,
+  IGNORED_DIRS,
+  detectLanguage,
+  listWorkspaceDir,
+  searchWorkspaceFiles,
+  readWorkspaceFile,
+  writeWorkspaceFile,
+  readGitOriginal,
+};

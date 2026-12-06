@@ -23,6 +23,7 @@ const { conversationLog } = require('./conversation-log.cjs');
 const { openConversationLink } = require('./conversation-links.cjs');
 const { tokenSnapshot, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./provider-usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./workflows.cjs');
+const { listWorkspaceDir, searchWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, readGitOriginal } = require('./code-workspace.cjs');
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.agentarsenal.desktop');
 const windowIcon = path.join(__dirname, process.platform === 'win32' ? '../resources/icon.ico' : '../resources/icon-512.png');
@@ -275,6 +276,26 @@ ipcMain.handle('skills:import-github', async (_, repository) => {
 ipcMain.handle('openspec:workspace', async (_, expected) => {
   if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
   return getWorkspaceSpecs(expected, await findOpenSpec(expected));
+});
+ipcMain.handle('code:list', async (_, expected, relativePath = '') => {
+  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
+  return listWorkspaceDir(expected, relativePath);
+});
+ipcMain.handle('code:search', async (_, expected, query = '') => {
+  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
+  return searchWorkspaceFiles(expected, query);
+});
+ipcMain.handle('code:read', async (_, expected, relativePath) => {
+  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
+  return readWorkspaceFile(expected, relativePath);
+});
+ipcMain.handle('code:write', async (_, expected, relativePath, content) => {
+  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
+  return writeWorkspaceFile(expected, relativePath, content);
+});
+ipcMain.handle('code:git-original', async (_, expected, relativePath) => {
+  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
+  return readGitOriginal(expected, relativePath);
 });
 ipcMain.handle('context:list', (_, expected) => memory.listContexts(selectedMemory(expected)));
 ipcMain.handle('context:read', (_, expected, id) => memory.getContext(selectedMemory(expected), id));
