@@ -1,0 +1,150 @@
+import type { AgentSession } from '../src/features/orchestrator/agents';
+import type { CliDiagnostic } from '../src/features/orchestrator/cli-diagnostics';
+import type { GitOriginalResult, WorkspaceDirResult, WorkspaceEntry, WorkspaceFileResult } from '../src/features/code-viewer/code-viewer';
+import type { AgentArchive, ContextMemory, ContextSummary, MemoryAction, TrashItem } from '../src/features/contexts/contexts';
+import type { ChatSkillRef, ComposerDraft, Conversation, ConversationPreview, SessionActivity } from '../src/features/orchestrator/orchestrator';
+import type { ProjectItem } from '../src/features/projects/projects';
+import type { HarnessModel, SessionModel } from '../src/features/orchestrator/session-models';
+import type { SpecProject } from '../src/features/specifications/specifications';
+import type { Workflow } from '../src/features/workflows/workflows';
+
+export type ProviderId = 'claude' | 'codex' | 'antigravity';
+
+export interface ProviderMetadata {
+  id: ProviderId;
+  displayName: string;
+  cli: string;
+  mcpCommand: string;
+  mcpDocs: string;
+}
+
+export interface Harness {
+  id: string;
+  name: string;
+  path: string | null;
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  scope: string;
+  usable: boolean;
+  repository?: string;
+}
+
+export interface Snapshot {
+  project: string | null;
+  harnesses: Harness[];
+  skills: Skill[];
+  openspecPath: string | null;
+  projects: ProjectItem[];
+  hiddenTerminals: string[];
+  selection: { contextId?: string; agentId?: string };
+}
+
+export interface ArsenalEvent {
+  type: string;
+  id?: string;
+  data?: string;
+  text?: string;
+  exitCode?: number;
+  activity?: SessionActivity;
+  preview?: ConversationPreview;
+  session?: AgentSession;
+  provider?: Pick<AgentSession, 'driver' | 'name' | 'model' | 'effort' | 'nativeResume'>;
+}
+
+export interface LaunchOptions extends SessionModel {
+  driver: string;
+  integrated?: boolean;
+  mode: string;
+  project: string;
+  prompt: string;
+  skills?: { id: string; scope: string }[];
+  contextId: string;
+  parentId?: string;
+}
+
+export interface ResumeOptions {
+  project: string;
+  contextId: string;
+  id: string;
+  fresh: boolean;
+  integrated?: boolean;
+}
+
+export interface ArsenalApi {
+  // Projetos e workspace
+  chooseProject(): Promise<Snapshot>;
+  selectProject(project: string): Promise<Snapshot>;
+  removeProject(project: string): Promise<Snapshot>;
+  rememberSelection(project: string, context: string, agent?: string): Promise<void>;
+  snapshot(): Promise<Snapshot>;
+
+  // Skills e OpenSpec
+  importGithubSkills(repository: string): Promise<{ repository: string; count: number; snapshot: Snapshot }>;
+  workspaceSpecs(project: string): Promise<SpecProject[]>;
+  initializeOpenSpec(project: string): Promise<{ status: 'created' | 'existing'; snapshot: Snapshot }>;
+
+  // Editor de código
+  listWorkspaceDir(project: string, relativePath?: string): Promise<WorkspaceDirResult>;
+  searchWorkspaceFiles(project: string, query?: string): Promise<WorkspaceEntry[]>;
+  readWorkspaceFile(project: string, relativePath: string): Promise<WorkspaceFileResult>;
+  writeWorkspaceFile(project: string, relativePath: string, content: string): Promise<{ path: string; size: number; mtimeMs: number }>;
+  readGitOriginal(project: string, relativePath: string): Promise<GitOriginalResult>;
+
+  // Contextos e memória
+  listContexts(project: string): Promise<ContextSummary[]>;
+  readContext(project: string, id: string): Promise<ContextMemory>;
+  createContext(project: string, name: string): Promise<ContextSummary>;
+  saveMemory(project: string, id: string, kind: 'context' | 'project', text: string): Promise<void>;
+  saveHandoff(project: string, id: string, session: string, text: string): Promise<void>;
+  listTrash(project: string): Promise<TrashItem[]>;
+  archiveMemory(project: string, id: string, action: MemoryAction): Promise<void>;
+  restoreMemory(project: string, trashId: string): Promise<void>;
+  purgeMemory(project: string, trashId: string): Promise<void>;
+  copyFollowup(id: string, task: string): Promise<void>;
+  copyHandoff(project: string, context: string, id: string): Promise<void>;
+
+  // Workflows
+  listWorkflows(): Promise<Workflow[]>;
+  saveWorkflow(workflow: Workflow): Promise<Workflow[]>;
+  removeWorkflow(id: string): Promise<Workflow[]>;
+  controlWorkflow(id: string, run: string, action: 'resume' | 'cancel', confirmed: boolean): Promise<void>;
+
+  // Sessões, orquestrador e provedores
+  launch(options: LaunchOptions): Promise<AgentSession>;
+  resumeAgent(options: ResumeOptions): Promise<AgentSession>;
+  deleteAgent(project: string, context: string, id: string): Promise<void>;
+  readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>;
+  readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>;
+  sendPrompt(id: string, text: string, images?: string[], workflow?: string, skills?: ChatSkillRef[]): Promise<void>;
+  removeMessage(id: string, messageId: string): Promise<void>;
+  recoverMessage(id: string, messageId: string): Promise<ComposerDraft>;
+  interrupt(id: string): Promise<void>;
+  stop(id: string): Promise<void>;
+  decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>;
+  setAutonomous(project: string, context: string, id: string, enabled: boolean): Promise<void>;
+  answerQuestion(project: string, context: string, id: string, request: string, answers: string[][] | null): Promise<void>;
+  openConversationLink(project: string, href: string): Promise<void>;
+  refreshSessionLimits(project: string, context: string, id: string): Promise<void>;
+  harnessModels(project: string, driver: string): Promise<HarnessModel[]>;
+  changeSessionModel(project: string, context: string, id: string, options: SessionModel): Promise<void>;
+  changeSessionProvider(project: string, context: string, id: string, provider: string): Promise<void>;
+  harnessDiagnostic(id: string): Promise<CliDiagnostic>;
+
+  // Terminal
+  setTerminalHidden(project: string, id: string, hidden: boolean): Promise<void>;
+  copyTerminal(text: string): Promise<void>;
+  pasteTerminal(): Promise<string>;
+  attach(id: string): void;
+  written(id: string): void;
+  detach(id: string): void;
+  write(id: string, data: string): void;
+  resize(id: string, cols: number, rows: number): void;
+
+  // Eventos do processo principal
+  onEvent(fn: (event: ArsenalEvent) => void): () => void;
+}

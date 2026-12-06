@@ -1,0 +1,194 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { AntigravityDriver, ClaudeCodeDriver, CodexDriver, antigravityQuotaArgs } = require('../../electron/providers/registry.cjs');
+const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
+const { startWorker } = require('../../electron/services/worker-transport.cjs');
+const { antigravityLimits, claudeLimits, codexLimits, createLimitRefresher, mergeLimits, trackWorkerUsage } = require('../../electron/providers/usage.cjs');
+
+test('limites por janela, atualizações parciais e retirada de limites antigos', () => {
+  const claude = claudeLimits({ rateLimitType: 'five_hour', status: 'rejected', resetsAt: 2000000000 });
+  assert.deepEqual(claude, [{ id: 'five_hour', remaining: 0, resetsAt: 2000000000 }]);
+  assert.deepEqual(claudeLimits({ rateLimitType: 'seven_day', status: 'allowed' }), []);
+  const codex = codexLimits({ rateLimitsByLimitId: { codex: { limitId: 'codex',
+    primary: { windowDurationMins: 300, usedPercent: 22 }, secondary: { windowDurationMins: 10080, usedPercent: 3 },
+    individualLimit: { limit: '500', remainingPercent: 70 },
+  } } });
+  assert.deepEqual(codex.map(limit => limit.remaining), [78, 97, 70]);
+  const initial = mergeLimits([], codex, true, 1000);
+  const partial = mergeLimits(initial, [{ ...codex[0], remaining: 68 }], false, 2000);
+  assert.deepEqual(partial.map(limit => [limit.remaining, limit.updatedAt]), [[68, 2000], [97, 1000], [70, 1000]]);
+  assert.deepEqual(mergeLimits(partial, [], true), []);
+});
+
+test('replay do Codex estabelece a base sem publicar uso de outro turno', () => {
+  const values = [];
+  const usage = trackWorkerUsage('codex', { resumed: true }, value => values.push(value));
+  usage.codex(300, true);
+  usage.codex(360, false, 20);
+  usage.codex(360, false, 20);
+  assert.deepEqual(values, [{ current: 60, nativeTotal: 360 }]);
+});
+
+test('antigravityLimits usa nome do grupo quando disponível e ignora reset epoch 0', () => {
+  const limits = antigravityLimits({
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.8968, reset_time: '2026-12-07T00:41:11Z' },
+              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.9642, reset_time: '2026-12-13T19:41:11Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(limits.map(({ id, name, minutes, resetsAt }) => ({ id, name, minutes, hasReset: resetsAt !== undefined })), [
+    { id: 'agy:0:gemini-5h', name: 'Gemini Models', minutes: 300, hasReset: true },
+    { id: 'agy:0:gemini-weekly', name: 'Gemini Models', minutes: 10080, hasReset: true },
+    { id: 'agy:1:3p-5h', name: 'Claude and GPT models', minutes: 300, hasReset: false },
+  ]);
+});
+
+test('Antigravity contabiliza tokens incrementalmente no modo stream-json (step_update)', { timeout: 10000 }, async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'arsenal-usage-agy-steps-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const driver = new AntigravityDriver();
+  const fixture = path.join(__dirname, '..', 'fixtures', 'antigravity-cli.cjs');
+  const worker = startWorker(process.execPath, [fixture, ...driver.getPromptArgs('handoff-steps')], cwd, driver);
+  t.after(() => worker.kill());
+  const seen = [];
+  worker.onUsage(({ current }) => seen.push(current));
+  const exit = await new Promise(resolve => worker.onExit(resolve));
+  assert.equal(exit.exitCode, 0);
+  assert.deepEqual(seen, [24, 61]);
+});
+
+test('atualizador de limites atualiza Antigravity durante e logo após o turno sem bloquear por 55s', () => {
+  let clock = 100_000;
+  let driver = 'antigravity';
+  let running = true;
+  let limits;
+  const invocation = { command: 'agy', prefix: [] };
+  const probes = [];
+  const refresher = createLimitRefresher({
+    getDriver: () => driver,
+    getInvocation: () => invocation,
+    getLimits: () => limits,
+    isBlocked: () => false,
+    isRunning: () => running,
+    now: () => clock,
+    onLimits(windows, replace) { limits = mergeLimits(limits, windows, replace, clock); },
+    startProbe() {
+      let onLimitsCb, onExitCb;
+      const probe = {
+        killed: false,
+        onLimits: cb => { onLimitsCb = cb; },
+        onExit: cb => { onExitCb = cb; },
+        emitLimits: (windows, replace) => onLimitsCb?.(windows, replace),
+        finish: () => onExitCb?.(),
+        kill() { this.killed = true; onExitCb?.(); },
+      };
+      probes.push(probe);
+      return probe;
+    },
+  });
+
+  // Antigravity permite consultar limites mesmo durante um turno ativo.
+  assert.equal(refresher.refresh(), true);
+  assert.equal(probes.length, 1);
+  probes[0].emitLimits([{ id: 'agy:0:gemini-5h', remaining: 90 }], true);
+  probes[0].finish();
+  assert.equal(limits[0].remaining, 90);
+
+  // Sem force, respeita o cooldown de 55s após leitura bem-sucedida.
+  clock += 10_000;
+  assert.equal(refresher.refresh(), false);
+
+  // Ao terminar o turno (force = true), atualiza imediatamente sem aguardar 55s.
+  running = false;
+  assert.equal(refresher.refresh(true), true);
+  assert.equal(probes.length, 2);
+  probes[1].emitLimits([{ id: 'agy:0:gemini-5h', remaining: 82 }], true);
+  probes[1].finish();
+  assert.equal(limits[0].remaining, 82);
+
+  // Se um probe falhar sem retornar limites, permite nova tentativa após 10s (não 55s).
+  clock += 60_000;
+  assert.equal(refresher.refresh(), true);
+  probes[2].finish();
+  clock += 5_000;
+  assert.equal(refresher.refresh(), false);
+  clock += 6_000;
+  assert.equal(refresher.refresh(), true);
+  probes[3].finish();
+
+  // Codex não dispara probe paralelo enquanto um turno está ativo (usa o app-server do próprio turno).
+  driver = 'codex';
+  running = true;
+  clock += 60_000;
+  assert.equal(refresher.refresh(), false);
+  running = false;
+  assert.equal(refresher.refresh(), true);
+  probes[4].finish();
+});
+
+for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new AntigravityDriver()]) {
+  test(`cotas e contagem incremental em dois turnos reais do transporte (${driver.id})`, { timeout: 10000 }, async t => {
+    const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'arsenal-usage-'));
+    const fixture = driver.id === 'antigravity' ? 'fixtures/antigravity-cli.cjs' : 'fixtures/provider-cli.cjs';
+    const provider = path.join(cwd, driver.id);
+    await fs.copyFile(path.join(__dirname, '..', fixture), provider);
+    const terminal = startOrchestrator({ command: process.execPath, prefix: [provider], cwd, driver,
+      configuration: {}, newIdentity: '87654321-1234-1234-1234-123456789abc' });
+    t.after(async () => {
+      terminal.kill();
+      await fs.rm(cwd, { recursive: true, force: true });
+    });
+    const usage = [];
+    let limits;
+    terminal.onUsage(value => usage.push([value.current, value.total]));
+    terminal.onLimits((windows, replace) => { limits = mergeLimits(limits, windows, replace); });
+    for (const prompt of ['usage-first', 'usage-second']) {
+      const completed = new Promise(resolve => {
+        const listener = terminal.onState(() => {
+          if (terminal.state().running) return;
+          listener.dispose();
+          resolve();
+        });
+      });
+      assert.equal(terminal.push({ prompt, message: prompt }), true);
+      await completed;
+    }
+    assert.deepEqual(usage, [[undefined, undefined], [24, 24], [61, 61], [undefined, 61], [24, 85], [61, 122]]);
+    if (driver.id === 'antigravity') {
+      const adapter = {
+        start() {},
+        receive(reply, io) {
+          if (reply.status === 'SUCCESS') { io.limits(antigravityLimits(reply), true); io.finish(0); }
+          else io.finish(1);
+          return true;
+        },
+      };
+      const probe = startWorker(process.execPath, [provider, ...antigravityQuotaArgs], cwd, driver, adapter);
+      probe.onLimits((windows, replace) => { limits = mergeLimits(limits, windows, replace); });
+      await new Promise(resolve => probe.onExit(resolve));
+      assert.equal(Math.round(limits.find(limit => limit.id === 'agy:0:gemini-5h').remaining), 63);
+      assert.equal(limits.find(limit => limit.id === 'agy:0:gemini-weekly').remaining, 80);
+    } else {
+      assert.equal(Math.round(limits.find(limit => limit.id === (driver.id === 'codex' ? 'codex:primary' : 'five_hour')).remaining), 63);
+      if (driver.id === 'codex') assert.equal(limits.find(limit => limit.id === 'codex:secondary').remaining, 80);
+    }
+  });
+}

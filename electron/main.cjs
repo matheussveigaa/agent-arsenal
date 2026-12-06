@@ -4,26 +4,27 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const pty = require('node-pty');
 const chokidar = require('chokidar');
-const { ClaudeCodeDriver, CodexDriver, AntigravityDriver, antigravityQuotaArgs } = require('./drivers.cjs');
-const { trackAntigravityTerminal } = require('./antigravity-terminal.cjs');
-const { SkillRegistry, getWorkspaceSpecs } = require('./registry.cjs');
-const { importGithubSkills } = require('./github-skills.cjs');
-const { resolveSkills, buildSkillRequest } = require('./session-skills.cjs');
-const { findOpenSpec, initializeOpenSpec } = require('./openspec.cjs');
-const memory = require('./contexts.cjs');
-const { startWorker } = require('./worker-transport.cjs');
-const { createProjectStore } = require('./projects.cjs');
-const { modelCatalog, launchOptions, configuredArgs, reportedModel, codexInitializeRequest } = require('./models.cjs');
-const { startOrchestrator } = require('./orchestrator-transport.cjs');
-const { createCommandApprovals } = require('./command-approvals.cjs');
-const { findCodexConversation } = require('./codex-history.cjs');
-const { readProjectInstructions } = require('./project-instructions.cjs');
-const { validateMessageImages } = require('./message-images.cjs');
-const { conversationLog } = require('./conversation-log.cjs');
-const { openConversationLink } = require('./conversation-links.cjs');
-const { tokenSnapshot, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./provider-usage.cjs');
-const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./workflows.cjs');
-const { listWorkspaceDir, searchWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, readGitOriginal } = require('./code-workspace.cjs');
+const { createDrivers, antigravityQuotaArgs } = require('./providers/registry.cjs');
+const { trackAntigravityTerminal } = require('./providers/antigravity/terminal.cjs');
+const { SkillRegistry } = require('./services/registry.cjs');
+const { resolveSkills, buildSkillRequest } = require('./services/session-skills.cjs');
+const { findOpenSpec } = require('./services/openspec.cjs');
+const memory = require('./services/contexts.cjs');
+const { startWorker } = require('./services/worker-transport.cjs');
+const { createProjectStore } = require('./services/projects.cjs');
+const { modelCatalog, launchOptions, configuredArgs, reportedModel, codexInitializeRequest } = require('./providers/models.cjs');
+const { startOrchestrator } = require('./services/orchestrator-transport.cjs');
+const { createCommandApprovals } = require('./services/command-approvals.cjs');
+const { findCodexConversation } = require('./providers/codex/history.cjs');
+const { readProjectInstructions } = require('./services/project-instructions.cjs');
+const { validateMessageImages } = require('./services/message-images.cjs');
+const { conversationLog } = require('./services/conversation-log.cjs');
+const { tokenSnapshot, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
+const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./services/workflows.cjs');
+const { registerProjectsIpc } = require('./ipc/projects.ipc.cjs');
+const { registerWorkspaceIpc } = require('./ipc/workspace.ipc.cjs');
+const { registerContextsIpc } = require('./ipc/contexts.ipc.cjs');
+const { registerWorkflowsIpc } = require('./ipc/workflows.ipc.cjs');
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.agentarsenal.desktop');
 const windowIcon = path.join(__dirname, process.platform === 'win32' ? '../resources/icon.ico' : '../resources/icon-512.png');
@@ -35,7 +36,7 @@ let quitReady = false;
 const projectStore = () => projects ??= createProjectStore(app.getPath('userData'));
 const commandApprovals = createCommandApprovals(app.getPath('userData'));
 const workflowStore = createWorkflowStore(app.getPath('userData'));
-const drivers = { claude: new ClaudeCodeDriver(), codex: new CodexDriver(), antigravity: new AntigravityDriver() };
+const drivers = createDrivers();
 const emit = event => { if (window && !window.isDestroyed()) window.webContents.send('arsenal:event', event); };
 const registry = new SkillRegistry(() => emit({ type: 'workspace-changed' }), path.join(app.getPath('userData'), 'github-skills'));
 const contextChanged = () => emit({ type: 'context-changed' });
@@ -212,141 +213,49 @@ app.on('before-quit', event => {
     app.quit();
   });
 });
-ipcMain.handle('project:choose', async () => {
-  const result = await dialog.showOpenDialog(window, { properties: ['openDirectory', 'multiSelections'] });
-  if (!result.canceled && result.filePaths[0]) {
-    const added = result.filePaths.map(directory => fs.realpathSync(directory));
-    await activateProject(added[0]);
-    await projectStore().select(added[0], added);
-  }
-  return snapshot();
+function clearProject(expected) {
+  if (project !== expected) return;
+  project = null;
+  projectMemory = null;
+  void contextWatcher?.close();
+  contextWatcher = null;
+  registry.watch(null);
+}
+
+registerProjectsIpc(ipcMain, {
+  dialog,
+  projectStore,
+  activateProject,
+  snapshot,
+  activeMemoryRuns,
+  deletingSessions,
+  clearProject,
+  getWindow: () => window,
 });
-ipcMain.handle('project:select', async (_, expected) => {
-  const saved = await projectStore().load();
-  if (!saved.projects.some(item => item.directory === expected) || !fs.existsSync(expected)) {
-    throw new Error('O projeto salvo está indisponível.');
-  }
-  await activateProject(expected);
-  await projectStore().select(expected);
-  return snapshot();
+
+registerWorkspaceIpc(ipcMain, {
+  shell,
+  registry,
+  emit,
+  snapshot,
+  selectedMemory,
+  getProject: () => project,
+  getWindow: () => window,
 });
-ipcMain.handle('project:remember', (_, expected, contextId, agentId) => {
-  if (typeof expected !== 'string' || !path.isAbsolute(expected) || typeof contextId !== 'string'
-    || !/^(geral|[a-f0-9-]{36})$/.test(contextId) || (agentId && (typeof agentId !== 'string' || !/^[a-f0-9-]{36}$/.test(agentId)))) {
-    throw new Error('Seleção inválida.');
-  }
-  if (deletingSessions.has(agentId)) return;
-  return projectStore().remember(expected, contextId, agentId || undefined).then(() => undefined);
+
+registerContextsIpc(ipcMain, {
+  clipboard,
+  sessions,
+  activeMemoryRuns,
+  deletingSessions,
+  selectedMemory,
+  withMemory,
+  withoutMemoryWatcher,
+  contextChanged,
+  handoffPrompt,
 });
-ipcMain.handle('terminal:visibility', (_, expected, id, hidden) => {
-  if (typeof expected !== 'string' || !path.isAbsolute(expected)
-    || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || typeof hidden !== 'boolean') {
-    throw new Error('Terminal inválido.');
-  }
-  if (deletingSessions.has(id)) throw new Error('A sessão está sendo excluída.');
-  return projectStore().setTerminalHidden(expected, id, hidden).then(() => undefined);
-});
-ipcMain.handle('project:remove', async (_, expected) => {
-  const saved = await projectStore().load();
-  if (!saved.projects.some(item => item.directory === expected)) return snapshot();
-  if ([...activeMemoryRuns.values()].some(run => run.directory === expected)) {
-    throw new Error('Encerre os agentes deste projeto antes de removê-lo da lista.');
-  }
-  await projectStore().remove(expected);
-  if (project === expected) {
-    project = null;
-    projectMemory = null;
-    void contextWatcher?.close();
-    contextWatcher = null;
-    registry.watch(null);
-  }
-  return snapshot();
-});
-ipcMain.handle('workspace:snapshot', snapshot);
-ipcMain.handle('conversation:open-link', (event, expected, href) => {
-  if (event.senderFrame !== window?.webContents.mainFrame) throw new Error('Origem inválida.');
-  selectedMemory(expected);
-  return openConversationLink(shell, expected, href);
-});
-ipcMain.handle('skills:import-github', async (_, repository) => {
-  const result = await importGithubSkills(repository, registry.githubRoot);
-  emit({ type: 'workspace-changed' });
-  return { ...result, snapshot: await snapshot() };
-});
-ipcMain.handle('openspec:workspace', async (_, expected) => {
-  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
-  return getWorkspaceSpecs(expected, await findOpenSpec(expected));
-});
-ipcMain.handle('code:list', async (_, expected, relativePath = '') => {
-  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
-  return listWorkspaceDir(expected, relativePath);
-});
-ipcMain.handle('code:search', async (_, expected, query = '') => {
-  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
-  return searchWorkspaceFiles(expected, query);
-});
-ipcMain.handle('code:read', async (_, expected, relativePath) => {
-  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
-  return readWorkspaceFile(expected, relativePath);
-});
-ipcMain.handle('code:write', async (_, expected, relativePath, content) => {
-  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
-  return writeWorkspaceFile(expected, relativePath, content);
-});
-ipcMain.handle('code:git-original', async (_, expected, relativePath) => {
-  if (!project || project !== expected) throw new Error('A pasta selecionada mudou.');
-  return readGitOriginal(expected, relativePath);
-});
-ipcMain.handle('context:list', (_, expected) => memory.listContexts(selectedMemory(expected)));
-ipcMain.handle('context:read', (_, expected, id) => memory.getContext(selectedMemory(expected), id));
-ipcMain.handle('context:create', async (_, expected, name) => {
-  const storage = selectedMemory(expected);
-  const context = await withMemory(storage, () => memory.createContext(storage, name));
-  contextChanged();
-  return context;
-});
-ipcMain.handle('context:save', async (_, expected, id, kind, text) => {
-  const storage = selectedMemory(expected);
-  await withMemory(storage, () => memory.saveMemory(storage, id, kind, text));
-  contextChanged();
-});
-ipcMain.handle('context:save-handoff', async (_, expected, id, sessionId, text) => {
-  const storage = selectedMemory(expected);
-  await withMemory(storage, () => {
-    if (deletingSessions.has(sessionId)) throw new Error('A sessão está sendo excluída.');
-    return memory.saveHandoff(storage, id, sessionId, text);
-  });
-  contextChanged();
-});
-ipcMain.handle('context:trash', (_, expected) => memory.listTrash(selectedMemory(expected)));
-ipcMain.handle('context:archive', async (_, expected, id, action) => {
-  const storage = selectedMemory(expected);
-  await withMemory(storage, async () => {
-    if (action !== 'clear-project' && [...activeMemoryRuns.values(), ...deletingSessions.values()]
-      .some(run => run.storage === storage && run.contextId === id)) {
-      throw new Error('Encerre as sessões deste contexto antes de limpar a memória.');
-    }
-    await withoutMemoryWatcher(storage, () => memory.archiveMemory(storage, id, action));
-  });
-  contextChanged();
-});
-ipcMain.handle('context:restore', async (_, expected, trashId) => {
-  const storage = selectedMemory(expected);
-  await withMemory(storage, () => withoutMemoryWatcher(storage, () => memory.restoreMemory(storage, trashId)));
-  contextChanged();
-});
-ipcMain.handle('context:purge', async (_, expected, trashId) => {
-  const storage = selectedMemory(expected);
-  await withMemory(storage, () => withoutMemoryWatcher(storage, () => memory.purgeMemory(storage, trashId)));
-  contextChanged();
-});
-ipcMain.handle('agent:archive', async (_, expected, contextId, agentId) => {
-  const { output, handoff, ...record } = await memory.readAgent(selectedMemory(expected), contextId, agentId);
-  return { output: memory.archiveOutput(output), result: typeof record.result === 'string' ? record.result : '', handoff, record: JSON.stringify(record, null, 2) };
-});
-ipcMain.handle('workflows:list', () => workflowStore.list());
-ipcMain.handle('workflows:save', (_, workflow) => workflowStore.save(workflow));
-ipcMain.handle('workflows:remove', (_, id) => workflowStore.remove(id));
+
+registerWorkflowsIpc(ipcMain, { workflowStore });
 ipcMain.handle('agent:conversation', async (_, expected, contextId, id, before) => {
   const storage = selectedMemory(expected);
   const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
@@ -450,20 +359,6 @@ ipcMain.handle('agent:resume', async (_, options) => {
       prompt: background ? previous.task : '',
     }, directory, contextStorage, { previous, fresh: options.fresh === true });
   });
-});
-ipcMain.handle('context:copy-followup', async (_, id, task) => {
-  const session = sessions.get(id);
-  if (!session || session.exited || session.mode !== 'interactive') throw new Error('Selecione um terminal interativo em execução.');
-  if (typeof task !== 'string' || !task.trim() || task.length > 10000 || task.includes('\0')) throw new Error('Informe uma tarefa com até 10.000 caracteres.');
-  const context = await memory.getContext(session.contextStorage, session.contextId, { sessionId: id });
-  if (sessions.get(id) !== session || session.exited) throw new Error('O terminal foi encerrado.');
-  clipboard.writeText(memory.buildContextPrompt(context, id, task.trim()));
-});
-ipcMain.handle('handoff:copy', async (_, projectPath, contextId, agentId) => {
-  const report = await memory.readAgent(selectedMemory(projectPath), contextId, agentId);
-  const result = report.handoff || report.result;
-  if (!result || !report.parentId) throw new Error('Este subagente ainda não registrou um resultado.');
-  clipboard.writeText(handoffPrompt({ ...report, result }));
 });
 ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId, selections = []) => {
   const session = sessions.get(id);
@@ -606,12 +501,6 @@ ipcMain.handle('session:answer', (_, expected, contextId, id, requestId, answers
     throw new Error('A pergunta foi encerrada ou a resposta não é válida.');
   }
 });
-ipcMain.handle('openspec:initialize', async (_, expectedProject) => {
-  if (!project || project !== expectedProject) throw new Error('O projeto selecionado foi alterado.');
-  const status = await initializeOpenSpec(project);
-  emit({ type: 'workspace-changed' });
-  return { status, snapshot: await snapshot() };
-});
 ipcMain.handle('session:launch', async (_, options) => {
   const directory = project;
   if (!directory || options?.project !== directory || !fs.existsSync(directory)) throw new Error('Selecione um projeto válido.');
@@ -727,6 +616,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   };
   let terminal;
   let identityTracker;
+  /** @type {any} */
   let record;
   try {
     if (background && !parentAvailable()) throw new Error('O orquestrador foi encerrado. Selecione outro para continuar.');

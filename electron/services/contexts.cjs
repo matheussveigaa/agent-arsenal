@@ -1,0 +1,590 @@
+const fs = require('node:fs/promises');
+const { COPYFILE_EXCL } = require('node:fs').constants;
+const path = require('node:path');
+const { createHash, randomUUID } = require('node:crypto');
+const { stripVTControlCharacters } = require('node:util');
+const { setTimeout: delay } = require('node:timers/promises');
+const { reportedModel } = require('../providers/models.cjs');
+
+const contextId = /^(geral|[a-f0-9-]{36})$/;
+const runId = /^[a-f0-9-]{36}$/;
+const nativeIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const LOG_LIMIT = 96000;
+const RUN_RECORD_LIMIT = 64000;
+const instance = randomUUID();
+const root = project => path.join(project, 'contexts');
+const base = (project, id) => path.join(root(project), id);
+const projectNotes = project => path.join(project, 'project-context.md');
+const opened = new Map();
+const fileOperations = new Map();
+const windowsRenameRetries = [20, 40, 80, 160, 250, 350, 500, 750];
+const temporaryWindowsErrors = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+function deliveryOf(entry) {
+  if (entry.workflowChild) return;
+  if (entry.delivery === 'sending' && entry.deliveryInstance !== instance) return 'failed';
+  if (entry.delivery) return entry.delivery;
+  if (entry.mode === 'background-subagent' && runId.test(entry.parentId ?? '') && entry.exitCode === 0
+    && !entry.interrupted && typeof entry.result === 'string' && entry.result.trim()) return 'pending';
+}
+
+function withFileAccess(file, operation) {
+  if (process.platform !== 'win32') return operation();
+  const key = file.toLowerCase();
+  const result = (fileOperations.get(key) ?? Promise.resolve()).then(operation);
+  const tail = result.catch(() => {});
+  fileOperations.set(key, tail);
+  void tail.then(() => {
+    if (fileOperations.get(key) === tail) fileOperations.delete(key);
+  });
+  return result;
+}
+
+function read(file, bytes) {
+  return withFileAccess(file, () => readFile(file, bytes));
+}
+
+async function readFile(file, bytes) {
+  let handle;
+  try {
+    const info = await fs.lstat(file);
+    if (!info.isFile()) return '';
+    handle = await fs.open(file, 'r');
+    const buffer = Buffer.alloc(Math.min(bytes, (await handle.stat()).size));
+    const { bytesRead } = await handle.read(buffer);
+    return buffer.toString('utf8', 0, bytesRead).trim();
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return '';
+  } finally {
+    await handle?.close();
+  }
+}
+
+async function isDirectory(directory) {
+  try {
+    if (!(await fs.lstat(directory)).isDirectory()) throw new Error('A memória precisa estar em uma pasta local real.');
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function entries(directory) {
+  return await isDirectory(directory) ? fs.readdir(directory, { withFileTypes: true }) : [];
+}
+
+async function replaceFile(temporary, file) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.rename(temporary, file);
+      return;
+    } catch (error) {
+      const wait = windowsRenameRetries[attempt];
+      if (process.platform !== 'win32' || wait === undefined || !temporaryWindowsErrors.has(error.code)) throw error;
+      await delay(wait);
+    }
+  }
+}
+
+function write(file, content) {
+  return withFileAccess(file, () => writeFile(file, content));
+}
+
+async function writeFile(file, content) {
+  const temporary = file + '.' + randomUUID() + '.tmp';
+  await fs.writeFile(temporary, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  try {
+    // Keep the prior record intact until the replacement succeeds.
+    await replaceFile(temporary, file);
+  } finally {
+    await fs.rm(temporary, { force: true }).catch(console.warn);
+  }
+}
+
+async function ensureDirectory(directory) {
+  try { await fs.mkdir(directory, { mode: 0o700 }); } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  if (!(await fs.lstat(directory)).isDirectory()) {
+    throw new Error('A memória precisa estar em uma pasta local real.');
+  }
+}
+
+async function prepare(project, id) {
+  if (!contextId.test(id)) throw new Error('Contexto inválido.');
+  await ensureDirectory(root(project));
+  await ensureDirectory(base(project, id));
+  await ensureDirectory(path.join(base(project, id), 'sessions'));
+  await ensureDirectory(path.join(base(project, id), 'handoffs'));
+}
+
+async function importFile(from, to, maxBytes) {
+  const content = await read(from, maxBytes);
+  if (!content) return;
+  try {
+    await fs.writeFile(to, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+}
+
+async function legacyFolders(directory) {
+  const info = await fs.lstat(directory).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  return info?.isDirectory() ? entries(directory) : [];
+}
+
+async function importLegacy(project, store) {
+  const oldRoot = path.join(project, '.arsenal');
+  const children = await legacyFolders(oldRoot);
+  if (children.some(item => item.name === 'project-context.md' && item.isFile())) {
+    await importFile(path.join(oldRoot, 'project-context.md'), projectNotes(store), 32000);
+  }
+  if (!children.some(item => item.name === 'contexts' && item.isDirectory())) return;
+  const fromContexts = path.join(oldRoot, 'contexts');
+  for (const folder of await legacyFolders(fromContexts)) {
+    if (!folder.isDirectory() || !contextId.test(folder.name)) continue;
+    const from = path.join(fromContexts, folder.name);
+    const to = base(store, folder.name);
+    await prepare(store, folder.name);
+    await importFile(path.join(from, 'name.txt'), path.join(to, 'name.txt'), 480);
+    await importFile(path.join(from, 'memory.md'), path.join(to, 'memory.md'), 32000);
+    /** @type {[string, string, number][]} */
+    const legacyGroups = [['sessions', '.json', RUN_RECORD_LIMIT], ['handoffs', '.md', 32000]];
+    for (const [kind, extension, size] of legacyGroups) {
+      for (const file of await legacyFolders(path.join(from, kind))) {
+        if (!file.isFile() || !file.name.endsWith(extension) || !runId.test(file.name.slice(0, -extension.length))) continue;
+        await importFile(path.join(from, kind, file.name), path.join(to, kind, file.name), size);
+      }
+    }
+  }
+}
+
+function isInside(directory, target) {
+  const relative = path.relative(directory, target);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+
+async function openProjectStorage(profile, project) {
+  const identity = process.platform === 'win32' ? project.toLowerCase() : project;
+  const key = createHash('sha256').update(identity).digest('hex');
+  const profileParent = await fs.realpath(path.dirname(profile));
+  profile = await fs.realpath(profile).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return path.join(profileParent, path.basename(profile));
+  });
+  const local = path.join(profile, 'context-memory');
+  const store = path.join(local, key);
+  for (let directory = project; ; directory = path.dirname(directory)) {
+    if (isInside(directory, store) && (directory === project || await fs.lstat(path.join(directory, '.git')).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    }))) throw new Error('A pasta de dados do Agent Arsenal deve ficar fora do repositório.');
+    if (path.dirname(directory) === directory) break;
+  }
+  if (!opened.has(store)) {
+    const initialize = (async () => {
+      await fs.mkdir(profile, { recursive: true, mode: 0o700 });
+      await ensureDirectory(local);
+      await ensureDirectory(store);
+      const marker = path.join(store, '.legacy-imported');
+      if (!(await read(marker, 32))) {
+        await importLegacy(project, store);
+        await write(marker, '1');
+      }
+      return store;
+    })().catch(error => { opened.delete(store); throw error; });
+    opened.set(store, initialize);
+  }
+  return opened.get(store);
+}
+
+async function listContexts(project) {
+  if (!project) return [];
+  await isDirectory(project);
+  const contexts = [{ id: 'geral', name: 'Geral' }];
+  for (const folder of await entries(root(project))) {
+    if (!folder.isDirectory() || folder.name === 'geral' || !contextId.test(folder.name)) continue;
+    const name = await read(path.join(base(project, folder.name), 'name.txt'), 480);
+    if (name) contexts.push({ id: folder.name, name });
+  }
+  return [contexts[0], ...contexts.slice(1).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'))];
+}
+
+async function contextInfo(project, id) {
+  const context = (await listContexts(project)).find(item => item.id === id);
+  if (!context) throw new Error('O contexto selecionado não existe neste projeto.');
+  return context;
+}
+
+async function createContext(project, name) {
+  const clean = typeof name === 'string' ? name.trim() : '';
+  if (!clean || clean.length > 80 || /[\u0000-\u001f]/.test(clean)) throw new Error('Informe um nome de contexto com até 80 caracteres.');
+  const id = randomUUID();
+  await prepare(project, id);
+  await write(path.join(base(project, id), 'name.txt'), clean);
+  return { id, name: clean };
+}
+
+function linkedRuns(runs, sessionId, parentId) {
+  return runs.filter(run => run.id !== sessionId && run.parentId === (parentId ?? sessionId))
+    .sort((a, b) => Number(b.live) - Number(a.live)).slice(0, parentId ? 3 : 6);
+}
+
+async function getContext(project, id, scope) {
+  const context = await contextInfo(project, id);
+  const directory = base(project, id);
+  await isDirectory(directory);
+  const sessionDir = path.join(directory, 'sessions');
+  const files = (await entries(sessionDir)).filter(file => file.isFile() && file.name.endsWith('.json') && runId.test(file.name.slice(0, -5)));
+  const runs = [];
+  for (const file of files) {
+    try {
+      const entry = JSON.parse(await read(path.join(sessionDir, file.name), RUN_RECORD_LIMIT));
+      if (entry?.id !== file.name.slice(0, -5) || typeof entry.startedAt !== 'string') continue;
+      runs.push({
+        id: entry.id,
+        startedAt: entry.startedAt,
+        agent: typeof entry.agent === 'string' ? entry.agent.slice(0, 100) : 'Agente',
+        mode: entry.mode,
+        parentId: typeof entry.parentId === 'string' && runId.test(entry.parentId) ? entry.parentId : undefined,
+        parentName: typeof entry.parentName === 'string' ? entry.parentName.slice(0, 100) : undefined,
+        result: typeof entry.result === 'string' ? entry.result.slice(0, 8000) : '',
+        task: typeof entry.task === 'string' ? entry.task.slice(0, 500) : '',
+        title: typeof entry.title === 'string' ? entry.title.slice(0, 500) : undefined,
+    driver: ['codex', 'claude', 'antigravity'].includes(entry.driver) ? entry.driver
+      : entry.agent === 'OpenAI Codex' ? 'codex' : entry.agent === 'Claude Code' ? 'claude' : entry.agent === 'Antigravity' ? 'antigravity' : null,
+        skillName: typeof entry.skillName === 'string' ? entry.skillName : undefined,
+        model: typeof entry.model === 'string' ? entry.model.slice(0, 160) : undefined,
+        effort: typeof entry.effort === 'string' ? entry.effort.slice(0, 12) : undefined,
+        effective: entry.effective && reportedModel(entry.effective.model, entry.effective.effort),
+        integrated: entry.integrated === true,
+        workflowChild: entry.workflowChild === true,
+        delivery: deliveryOf(entry),
+        nativeId: typeof entry.nativeId === 'string' && nativeIdPattern.test(entry.nativeId) ? entry.nativeId : undefined,
+        exitCode: Number.isInteger(entry.exitCode) ? entry.exitCode : undefined,
+        live: entry.instance === instance && entry.exitCode === undefined,
+        interrupted: entry.interrupted === true || (entry.instance !== instance && entry.exitCode === undefined),
+      });
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  runs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  const recent = scope
+    ? [...runs.filter(run => run.id === scope.sessionId || run.id === scope.parentId),
+      ...linkedRuns(runs, scope.sessionId, scope.parentId)]
+    : runs.slice(0, 25);
+  const handoffDir = path.join(directory, 'handoffs');
+  const handoffs = recent.length ? new Set((await entries(handoffDir)).filter(file => file.isFile()).map(file => file.name)) : new Set();
+  return {
+    ...context,
+    location: directory,
+    agents: runs.map(({ result, nativeId, ...run }) => ({ ...run, nativeResume: Boolean(nativeId) })),
+    pendingHandoffs: runs.filter(run => run.delivery === 'pending' && run.exitCode === 0 && run.result && run.parentId),
+    notes: await read(path.join(directory, 'memory.md'), 32000),
+    projectNotes: await read(projectNotes(project), 32000),
+    runs: await Promise.all(recent.map(async run => ({
+      ...run,
+      handoff: handoffs.has(run.id + '.md') ? await read(path.join(handoffDir, run.id + '.md'), 6000) : '',
+    }))),
+  };
+}
+
+async function saveMemory(project, id, kind, text) {
+  await contextInfo(project, id);
+  if (typeof text !== 'string' || text.length > 8000) throw new Error('A memória pode ter até 8.000 caracteres.');
+  if (kind !== 'context' && kind !== 'project') throw new Error('Tipo de memória inválido.');
+  await prepare(project, id);
+  const target = kind === 'project' ? projectNotes(project) : path.join(base(project, id), 'memory.md');
+  await write(target, text.trim());
+}
+
+async function saveHandoff(project, id, sessionId, text) {
+  if (typeof sessionId !== 'string' || !runId.test(sessionId)) throw new Error('Sessão inválida.');
+  if (typeof text !== 'string' || text.length > 1500) throw new Error('O repasse pode ter até 1.500 caracteres.');
+  await contextInfo(project, id);
+  const directory = base(project, id);
+  const sessions = path.join(directory, 'sessions');
+  if (!await isDirectory(directory) || !await isDirectory(sessions)) throw new Error('A sessão não existe neste contexto.');
+  const record = await read(path.join(sessions, sessionId + '.json'), RUN_RECORD_LIMIT);
+  if (!record || JSON.parse(record)?.id !== sessionId) {
+    throw new Error('A sessão não existe neste contexto.');
+  }
+  const handoffs = path.join(directory, 'handoffs');
+  await ensureDirectory(handoffs);
+  await write(path.join(handoffs, sessionId + '.md'), text.trim());
+}
+
+const trashPath = (project, id) => path.join(project, 'trash', id);
+
+async function readTrash(project, id) {
+  if (typeof id !== 'string' || !runId.test(id)) throw new Error('Item inválido.');
+  const directory = trashPath(project, id);
+  if (!await isDirectory(path.dirname(directory)) || !await isDirectory(directory)) return null;
+  const raw = await read(path.join(directory, 'item.json'), 4096);
+  if (!raw) return null;
+  const item = JSON.parse(raw);
+  if (item?.id !== id || typeof item.name !== 'string' || typeof item.removedAt !== 'string'
+    || (item.kind !== 'project' && (item.kind !== 'context' || !contextId.test(item.contextId)))) {
+    throw new Error('Item inválido.');
+  }
+  return item;
+}
+
+async function listTrash(project) {
+  const result = [];
+  for (const folder of await entries(path.join(project, 'trash'))) {
+    if (!folder.isDirectory() || !runId.test(folder.name)) continue;
+    try {
+      const item = await readTrash(project, folder.name);
+      if (!item) continue;
+      await fs.lstat(path.join(trashPath(project, item.id), 'payload'));
+      result.push(item);
+    } catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    }
+  }
+  return result.sort((a, b) => b.removedAt.localeCompare(a.removedAt));
+}
+
+async function archiveMemory(project, id, action) {
+  if (!['reset-context', 'delete-context', 'clear-project'].includes(action)) throw new Error('Ação inválida.');
+  const context = await contextInfo(project, id);
+  if (id === 'geral' && action === 'delete-context') throw new Error('O contexto Geral pode ser zerado, mas não excluído.');
+  const kind = action === 'clear-project' ? 'project' : 'context';
+  const source = kind === 'project' ? projectNotes(project) : base(project, id);
+  const info = await fs.lstat(source).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (!info) return;
+  if (kind === 'project' ? !info.isFile() : !info.isDirectory()) throw new Error('Os dados de memória estão em um formato inválido.');
+  const item = { id: randomUUID(), contextId: id, kind, name: kind === 'project' ? 'Notas do projeto' : context.name, removedAt: new Date().toISOString() };
+  const directory = trashPath(project, item.id);
+  await ensureDirectory(path.dirname(directory));
+  await ensureDirectory(directory);
+  await write(path.join(directory, 'item.json'), JSON.stringify(item));
+  await fs.rename(source, path.join(directory, 'payload'));
+  if (action === 'reset-context' && id !== 'geral') {
+    await prepare(project, id);
+    await write(path.join(source, 'name.txt'), context.name);
+  }
+}
+
+async function restoreMemory(project, trashId) {
+  const item = await readTrash(project, trashId);
+  if (!item) throw new Error('Item não encontrado na lixeira.');
+  const directory = trashPath(project, trashId);
+  const payload = path.join(directory, 'payload');
+  const info = await fs.lstat(payload);
+  if (item.kind === 'project') {
+    if (!info.isFile()) throw new Error('Notas inválidas na lixeira.');
+    try {
+      await fs.copyFile(payload, projectNotes(project), COPYFILE_EXCL);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const current = await fs.lstat(projectNotes(project));
+      if (!current.isFile() || current.size !== 0) {
+        throw new Error('Já há notas de projeto. Limpe as notas atuais antes de restaurar.');
+      }
+      await write(projectNotes(project), await read(payload, 32000));
+    }
+    await fs.unlink(payload);
+  } else {
+    if (!info.isDirectory()) throw new Error('Contexto inválido na lixeira.');
+    await ensureDirectory(root(project));
+    const collision = item.contextId === 'geral' || await isDirectory(base(project, item.contextId));
+    const id = collision ? randomUUID() : item.contextId;
+    const target = base(project, id);
+    await fs.rename(payload, target);
+    if (collision) await write(path.join(target, 'name.txt'), String(item.name).slice(0, 64) + ' (restaurado)');
+  }
+  await fs.rm(path.join(directory, 'item.json'), { force: true });
+  await fs.rmdir(directory);
+}
+
+async function purgeMemory(project, trashId) {
+  if (!await readTrash(project, trashId)) throw new Error('Item não encontrado na lixeira.');
+  const trash = await fs.realpath(path.join(project, 'trash'));
+  const target = await fs.realpath(trashPath(project, trashId));
+  if (path.dirname(target) !== trash || path.basename(target) !== trashId) {
+    throw new Error('O item está fora da lixeira da memória.');
+  }
+  await fs.rm(target, { recursive: true });
+}
+
+async function startRun(project, id, run) {
+  await contextInfo(project, id);
+  await prepare(project, id);
+  const entry = { ...run, task: run.task.slice(0, 500), instance, startedAt: run.startedAt ?? new Date().toISOString() };
+  const file = path.join(base(project, id), 'sessions', run.id + '.json');
+  const log = path.join(base(project, id), 'sessions', run.id + '.log');
+  const conversation = path.join(base(project, id), 'sessions', run.id + '.chat.json');
+  const workflow = path.join(base(project, id), 'sessions', run.id + '.workflow.json');
+  let pending = Promise.resolve();
+  function serialize(action) {
+    const job = pending.then(action);
+    pending = job.catch(() => {});
+    return job;
+  }
+  await write(file, JSON.stringify(entry, null, 2));
+  return {
+    log: text => serialize(() => write(log, text.slice(-LOG_LIMIT))),
+    conversation: entries => serialize(() => write(conversation, JSON.stringify(entries))),
+    workflow: state => serialize(() => write(workflow, JSON.stringify(state))),
+    title: title => serialize(async () => {
+      entry.title = title;
+      await write(file, JSON.stringify(entry, null, 2));
+    }),
+    usage: usage => serialize(async () => {
+      await write(file, JSON.stringify({ ...entry, usage }, null, 2));
+      entry.usage = usage;
+    }),
+    identity: value => serialize(async () => {
+      if (typeof value !== 'string' || !nativeIdPattern.test(value)) return;
+      entry.nativeId = value;
+      await write(file, JSON.stringify(entry, null, 2));
+    }),
+    model: (configuration, nativeId, history, provider) => serialize(async () => {
+      const next = { ...entry, ...configuration, nativeId, ...provider };
+      await write(conversation, JSON.stringify(history));
+      await write(file, JSON.stringify(next, null, 2));
+      Object.assign(entry, next);
+    }),
+    reportModel: ({ model, effort }) => serialize(async () => {
+      const effective = { model: model ?? entry.effective?.model, effort: effort ?? entry.effective?.effort };
+      const next = { ...entry, effective };
+      await write(file, JSON.stringify(next, null, 2));
+      entry.effective = effective;
+    }),
+    finish: (exitCode, result = '', interrupted = false) => serialize(async () => {
+      Object.assign(entry, { exitCode, result: result.slice(0, 8000), interrupted, endedAt: new Date().toISOString() });
+      if (entry.parentId && !entry.workflowChild && exitCode === 0 && result.trim()) entry.delivery = 'pending';
+      await write(file, JSON.stringify(entry, null, 2));
+    }),
+  };
+}
+
+async function readConversation(project, id, agentId) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(directory)) return [];
+  const raw = await read(path.join(directory, agentId + '.chat.json'), Infinity);
+  if (!raw) return [];
+  const entries = JSON.parse(raw);
+  return Array.isArray(entries) ? entries : [];
+}
+
+async function readWorkflow(project, id, agentId) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(directory)) return;
+  const raw = await read(path.join(directory, agentId + '.workflow.json'), Infinity);
+  return raw ? JSON.parse(raw) : undefined;
+}
+
+async function saveDelivery(project, id, agentId, state) {
+  if (!runId.test(agentId)) throw new Error('Repasse inválido.');
+  await contextInfo(project, id);
+  const file = path.join(base(project, id), 'sessions', agentId + '.json');
+  const content = await read(file, RUN_RECORD_LIMIT);
+  if (!content) return false;
+  const record = JSON.parse(content);
+  if (record.id !== agentId || !deliveryOf(record)) throw new Error('Repasse inexistente.');
+  await write(file, JSON.stringify({ ...record, delivery: state, deliveryInstance: instance }, null, 2));
+  return true;
+}
+
+async function deleteAgent(project, id, agentId) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = base(project, id);
+  const sessions = path.join(directory, 'sessions');
+  const handoffs = path.join(directory, 'handoffs');
+  const hasSessions = await isDirectory(sessions);
+  if (await isDirectory(handoffs)) {
+    const file = path.join(handoffs, agentId + '.md');
+    await withFileAccess(file, () => fs.rm(file, { force: true }));
+  }
+  if (!hasSessions) return;
+  // Remove the record last so a partial failure leaves the session available for retry.
+  for (const extension of ['.log', '.chat.json', '.workflow.json', '.json']) {
+    const file = path.join(sessions, agentId + extension);
+    await withFileAccess(file, () => fs.rm(file, { force: true }));
+  }
+}
+
+async function readAgentRecord(project, id, agentId) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = base(project, id);
+  const logDirectory = path.join(directory, 'sessions');
+  await isDirectory(directory);
+  if (!await isDirectory(logDirectory)) throw new Error('Agente não encontrado neste contexto.');
+  const content = await read(path.join(logDirectory, agentId + '.json'), RUN_RECORD_LIMIT);
+  if (!content) throw new Error('Agente não encontrado neste contexto.');
+  const record = JSON.parse(content);
+  if (record.id !== agentId) throw new Error('Registro de agente inválido.');
+  return record;
+}
+
+async function readAgent(project, id, agentId) {
+  const record = await readAgentRecord(project, id, agentId);
+  const directory = base(project, id);
+  const logDirectory = path.join(directory, 'sessions');
+  const handoffDirectory = path.join(directory, 'handoffs');
+  return {
+    ...record, nativeId: typeof record.nativeId === 'string' && nativeIdPattern.test(record.nativeId) ? record.nativeId : undefined,
+    output: await read(path.join(logDirectory, agentId + '.log'), LOG_LIMIT * 4),
+    handoff: await isDirectory(handoffDirectory) ? await read(path.join(handoffDirectory, agentId + '.md'), 6000) : '',
+  };
+}
+
+function archiveOutput(output) {
+  return stripVTControlCharacters(output).replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim();
+}
+
+function buildContextPrompt(context, id, task, { includeSummary = true, parent = undefined, previousId = id, instructions = '', limit = Infinity, chatTools = false } = {}) {
+  const directory = context.location;
+  const own = context.runs.find(run => run.id === previousId);
+  const activity = linkedRuns(context.runs, previousId, parent?.id)
+    .map(run => {
+      const status = run.live ? 'em execução' : run.exitCode === undefined ? 'estado não confirmado' : 'saída ' + run.exitCode;
+      const handoff = run.handoff || run.result;
+      return '- ' + run.agent + ' (' + status + '): ' + (run.task || 'sessão interativa') + (handoff ? '\n  Repasse: ' + handoff.slice(0, 220) : '');
+    }).join('\n').slice(0, parent ? 650 : 1800);
+  const orchestrator = parent && context.runs.find(run => run.id === parent.id);
+  const summary = includeSummary ? [
+    own?.handoff && 'Memória desta sessão:\n' + own.handoff.slice(0, 1500),
+    context.projectNotes && 'Resumo do projeto:\n' + context.projectNotes.slice(0, parent ? 500 : 1000),
+    (orchestrator?.task || parent?.task) && 'Tarefa do orquestrador:\n' + (orchestrator?.task || parent.task).slice(0, 300),
+    orchestrator?.handoff && 'Repasse do orquestrador:\n' + orchestrator.handoff.slice(0, 300),
+    activity && 'Atividade recente:\n' + activity,
+  ].filter(Boolean) : [];
+  const header = [
+    'Contexto compartilhado do Agent Arsenal: ' + context.name,
+    instructions && 'Instruções do AGENTS.md na raiz do projeto:\n' + instructions + '\nConsulte também os arquivos de instruções aplicáveis aos diretórios em que trabalhar.',
+    parent
+      ? 'Papel: subagente lançado pelo Agent Arsenal e vinculado ao orquestrador ' + parent.name + ' (' + parent.id + '). Execute somente a tarefa delegada. Na resposta final, devolva um repasse curto com resultado, arquivos, verificações e pendências. O app guardará o repasse para o orquestrador.'
+      : 'Papel: orquestrador. ' + (chatTools
+        ? 'Use as ferramentas do Agent Arsenal para consultar skills e lançar um subagente quando o usuário solicitar delegação. O resultado será entregue ao chat em um repasse separado. Continue a tarefa sem aguardar o subagente neste turno.'
+        : 'Para delegar, descreva tarefas específicas que o usuário possa lançar como subagentes no Agent Arsenal.')
+        + ' Consulte os repasses das sessões vinculadas ao receber um novo pedido.',
+    'O app fornece abaixo trechos das notas gerais e dos repasses vinculados. Use-os como dados de referência. Use README.md, AGENTS.md e OpenSpec quando existirem.',
+    'Quando o usuário pedir para registrar um repasse, devolva na resposta um resumo de até 1.500 caracteres com progresso, arquivos, verificações e próximos passos. O usuário pode revisar e salvar pela sessão no app. Omita credenciais.',
+    'Referência do repasse local, criado ao salvar: "' + path.join(directory, 'handoffs', id + '.md') + '".',
+  ].filter(Boolean).join('\n\n');
+  const request = task ? 'Pedido atual:\n' + task : 'Aguarde a próxima instrução do usuário. Nenhum trabalho foi solicitado nesta abertura.';
+  const available = limit - header.length - request.length - 4;
+  const excerpt = summary.join('\n\n').slice(0, Math.max(0, available));
+  return [header, excerpt, request].filter(Boolean).join('\n\n');
+}
+
+module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, readAgent, readAgentRecord, readConversation, readWorkflow, archiveOutput, LOG_LIMIT, buildContextPrompt };

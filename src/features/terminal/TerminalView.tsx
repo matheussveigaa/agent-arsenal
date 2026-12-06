@@ -1,0 +1,193 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Terminal as XTerminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { SerializeAddon } from '@xterm/addon-serialize';
+import { ArrowDownToLine } from 'lucide-react';
+import type { AgentSession as Session } from '../orchestrator/agents';
+import { findTerminalMatches, TerminalSearch } from './terminal-search';
+
+export function Terminal({ session, active, host }: { session: Session; active: boolean; host: Document }) {
+  const root = useRef<HTMLDivElement>(null);
+  const terminal = useRef<XTerminal>();
+  const screen = useRef('');
+  const pending = useRef<string>();
+  const match = useRef(0);
+  const [searching, setSearching] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const [clipboardError, setClipboardError] = useState('');
+  const [scrolledBack, setScrolledBack] = useState(false);
+  const writable = session.exitCode === undefined && !session.integrated && session.mode === 'interactive';
+
+  function search(query: string, step: number) {
+    const term = terminal.current;
+    const matches = term ? findTerminalMatches(term, query) : [];
+    match.current = !step || !matches.length ? 0 : (match.current + step + matches.length) % matches.length;
+    const result = matches[match.current];
+    if (result) {
+      term?.select(result.column, result.row, result.length);
+      term?.scrollToLine(result.row);
+    } else term?.clearSelection();
+    return { index: match.current, count: matches.length };
+  }
+
+  async function copy() {
+    setMenu(false);
+    const selection = terminal.current?.getSelection();
+    if (!selection) return;
+    try { await window.arsenal.copyTerminal(selection); }
+    catch (error) { setClipboardError(String(error)); }
+  }
+
+  async function paste() {
+    setMenu(false);
+    const term = terminal.current;
+    try {
+      const text = await window.arsenal.pasteTerminal();
+      if (term && terminal.current === term && !term.options.disableStdin && text) {
+        term.paste(text);
+        term.focus();
+      }
+    } catch (error) { setClipboardError(String(error)); }
+  }
+
+  useLayoutEffect(() => {
+    const element = root.current!;
+    const owner = element.ownerDocument.defaultView ?? window;
+    const reducedMotion = owner.matchMedia('(prefers-reduced-motion: reduce)');
+    const term = new XTerminal({
+      cursorBlink: !reducedMotion.matches,
+      fontFamily: 'Cascadia Code, Consolas, monospace',
+      fontSize: 13,
+      lineHeight: 1.35,
+      scrollback: 5000,
+      theme: { background: '#111419', foreground: '#d6dbe1', cursor: '#c4f06b', selectionBackground: '#56673a' },
+    });
+    const addon = new FitAddon();
+    const serialize = new SerializeAddon();
+    term.loadAddon(addon);
+    term.loadAddon(serialize);
+    term.open(element);
+    terminal.current = term;
+    const updateCursor = () => { term.options.cursorBlink = !reducedMotion.matches; };
+    reducedMotion.addEventListener('change', updateCursor);
+    let wasScrolledBack = false;
+    let scrollFrame: number | undefined;
+    const updateScroll = () => {
+      const { baseY, viewportY } = term.buffer.active;
+      const next = viewportY < baseY;
+      if (wasScrolledBack === next) return;
+      wasScrolledBack = next;
+      setScrolledBack(next);
+    };
+    const scheduleScrollUpdate = () => {
+      if (scrollFrame !== undefined) return;
+      scrollFrame = owner.requestAnimationFrame(() => {
+        scrollFrame = undefined;
+        updateScroll();
+      });
+    };
+    setScrolledBack(false);
+    // The viewport can scroll without a buffer scroll notification from xterm.
+    element.addEventListener('scroll', scheduleScrollUpdate, true);
+    const scroll = term.onScroll(scheduleScrollUpdate);
+    const output = term.onWriteParsed(scheduleScrollUpdate);
+    term.attachCustomKeyEventHandler(event => {
+      if (event.type !== 'keydown' || !event.ctrlKey || event.altKey || event.metaKey) return true;
+      const key = event.key.toLowerCase();
+      if (key === 'f' && !event.shiftKey) setSearching(true);
+      else if (key === 'c' && event.shiftKey) void copy();
+      else if (key === 'v' && event.shiftKey) void paste();
+      else return true;
+      event.preventDefault();
+      return false;
+    });
+    let restoring = Boolean(screen.current);
+    function completeChunk(chunk: string) {
+      if (terminal.current === term && pending.current === chunk) {
+        pending.current = undefined;
+        window.arsenal.written(session.id);
+      }
+    }
+    const outstanding = pending.current;
+    if (screen.current || outstanding) {
+      term.write(screen.current + (outstanding ?? ''), () => {
+        restoring = false;
+        if (outstanding) completeChunk(outstanding);
+      });
+      screen.current = '';
+    }
+    const input = term.onData(data => {
+      if (restoring) return;
+      for (let offset = 0; offset < data.length; offset += 32768) {
+        window.arsenal.write(session.id, data.slice(offset, offset + 32768));
+      }
+    });
+    const off = window.arsenal.onEvent(e => {
+      if (e.id !== session.id || e.type !== 'data' || !e.data) return;
+      const chunk = e.data;
+      pending.current = chunk;
+      term.write(chunk, () => completeChunk(chunk));
+    });
+    window.arsenal.attach(session.id);
+    let frame = 0;
+    let lastSize = '';
+    const observer = new owner.ResizeObserver(() => {
+      owner.cancelAnimationFrame(frame);
+      frame = owner.requestAnimationFrame(() => {
+        if (!element.clientWidth || !element.clientHeight) return;
+        addon.fit();
+        updateScroll();
+        const size = term.cols + ':' + term.rows;
+        if (size !== lastSize) {
+          lastSize = size;
+          window.arsenal.resize(session.id, term.cols, term.rows);
+        }
+      });
+    });
+    observer.observe(element);
+    return () => {
+      owner.cancelAnimationFrame(frame);
+      observer.disconnect();
+      off();
+      input.dispose();
+      scroll.dispose();
+      output.dispose();
+      element.removeEventListener('scroll', scheduleScrollUpdate, true);
+      if (scrollFrame !== undefined) owner.cancelAnimationFrame(scrollFrame);
+      reducedMotion.removeEventListener('change', updateCursor);
+      terminal.current = undefined;
+      screen.current = serialize.serialize();
+      term.dispose();
+    };
+  }, [session.id, host]);
+
+  useEffect(() => {
+    if (terminal.current) terminal.current.options.disableStdin = session.exitCode !== undefined || session.integrated || session.mode === 'background-subagent';
+  }, [session.exitCode, session.integrated, session.mode, host]);
+
+  useEffect(() => {
+    if (!active) return;
+    const owner = host.defaultView ?? window;
+    const frame = owner.requestAnimationFrame(() => terminal.current?.focus());
+    return () => owner.cancelAnimationFrame(frame);
+  }, [active, host]);
+
+  return <div className="terminal terminal-output-pane" style={{ display: active ? 'flex' : 'none' }}>
+    {active && (searching
+      ? <TerminalSearch search={search} close={() => { setSearching(false); terminal.current?.clearSelection(); terminal.current?.focus(); }}/>
+      : <button className="terminal-find" type="button" title="Ctrl+F" onClick={() => setSearching(true)}>Buscar na saída</button>)}
+    <div className="terminal-screen" ref={root} onContextMenu={event => { event.preventDefault(); setMenu(true); }}/>
+    {active && scrolledBack && !searching && !menu && <button type="button" className="terminal-jump"
+      onClick={() => { terminal.current?.scrollToBottom(); terminal.current?.focus(); }}>
+      <ArrowDownToLine size={15} aria-hidden="true"/> Ir para o fim
+    </button>}
+    {active && menu && <div className="terminal-clipboard" onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setMenu(false);
+    }} onKeyDown={event => { if (event.key === 'Escape') { setMenu(false); terminal.current?.focus(); } }}>
+      <button type="button" autoFocus={terminal.current?.hasSelection()} onClick={() => void copy()} disabled={!terminal.current?.hasSelection()}>Copiar seleção</button>
+      <button type="button" autoFocus={writable && !terminal.current?.hasSelection()} onClick={() => void paste()} disabled={!writable}>Colar no terminal</button>
+      <button type="button" autoFocus={!writable && !terminal.current?.hasSelection()} onClick={() => { setMenu(false); terminal.current?.focus(); }}>Fechar</button>
+    </div>}
+    {active && clipboardError && <p role="alert">{clipboardError}</p>}
+  </div>;
+}

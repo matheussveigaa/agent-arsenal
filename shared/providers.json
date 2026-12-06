@@ -1,0 +1,23 @@
+{
+  "claude": {
+    "id": "claude",
+    "displayName": "Claude Code",
+    "cli": "claude",
+    "mcpCommand": "claude mcp add --transport http servidor https://exemplo.com/mcp",
+    "mcpDocs": "https://code.claude.com/docs/en/mcp"
+  },
+  "codex": {
+    "id": "codex",
+    "displayName": "OpenAI Codex",
+    "cli": "codex",
+    "mcpCommand": "codex mcp add servidor --url https://exemplo.com/mcp",
+    "mcpDocs": "https://developers.openai.com/codex/mcp"
+  },
+  "antigravity": {
+    "id": "antigravity",
+    "displayName": "Antigravity",
+    "cli": "agy",
+    "mcpCommand": "agy mcp add --type http servidor https://exemplo.com/mcp",
+    "mcpDocs": "https://antigravity.google/docs/mcp/"
+  }
+}

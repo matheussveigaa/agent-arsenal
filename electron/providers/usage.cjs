@@ -1,0 +1,202 @@
+const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+const percentage = value => Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : undefined;
+
+function tokenSnapshot(value) {
+  return { total: tokenCount(value?.total), current: tokenCount(value?.current), nativeTotal: tokenCount(value?.nativeTotal) };
+}
+
+function claudeLimits(info) {
+  if (!info || typeof info !== 'object') return [];
+  const id = info.rateLimitType;
+  const remaining = percentage(Number.isFinite(info.utilization) ? (1 - info.utilization) * 100
+    : info.status === 'rejected' ? 0 : undefined);
+  if (typeof id !== 'string' || !/^[a-z_]{1,40}$/.test(id) || remaining === undefined) return [];
+  return [{ id, remaining, resetsAt: timestamp(info.resetsAt) }];
+}
+
+function timestamp(value) {
+  return Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000 ? value : undefined;
+}
+
+function codexLimits(snapshot) {
+  const groups = Object.values(snapshot?.rateLimitsByLimitId ?? {}).filter(group => group && typeof group === 'object');
+  if (!groups.length && snapshot?.rateLimits) groups.push(snapshot.rateLimits);
+  const limits = new Map();
+  for (const group of groups.slice(0, 20)) {
+    const rawId = group.limitId ?? 'codex';
+    if (typeof rawId !== 'string' || !/^[\w-]{1,80}$/.test(rawId)) continue;
+    const name = rawId === 'codex' ? undefined : (typeof group.limitName === 'string' ? group.limitName.slice(0, 80) : rawId);
+    for (const slot of ['primary', 'secondary', 'individualLimit']) {
+      const window = group[slot];
+      const remaining = percentage(slot === 'individualLimit' && window?.limit !== 'unlimited' ? window?.remainingPercent
+        : Number.isFinite(window?.usedPercent) ? 100 - window.usedPercent : undefined);
+      if (remaining === undefined) continue;
+      const id = `${rawId}:${slot}`;
+      limits.set(id, { id, name, remaining, resetsAt: timestamp(window.resetsAt), minutes: tokenCount(window.windowDurationMins),
+        monthly: slot === 'individualLimit' });
+    }
+  }
+  return [...limits.values()];
+}
+
+function mergeLimits(previous, windows, replace = false, updatedAt = Date.now()) {
+  const merged = new Map(replace ? [] : previous?.map(item => [item.id, item]));
+  for (const window of windows) merged.set(window.id, { ...window, updatedAt });
+  return [...merged.values()];
+}
+
+function antigravityLimits(payload) {
+  const groups = payload?.command?.data?.groups;
+  if (!Array.isArray(groups)) return [];
+  return groups.slice(0, 20).flatMap((group, index) => {
+    if (!Array.isArray(group?.buckets)) return [];
+    const groupName = typeof group.name === 'string' && group.name.trim() ? group.name.trim().slice(0, 80) : undefined;
+    return group.buckets.slice(0, 20).flatMap(bucket => {
+      if (typeof bucket?.id !== 'string' || !bucket.id || !Number.isFinite(bucket.remaining_fraction)) return [];
+      const window = String(bucket.window ?? '').toLowerCase();
+      const minutes = /weekly|7[ _-]?(?:d|day)/.test(window) ? 10080 : /5[ _-]?(?:h|hour)/.test(window) ? 300 : undefined;
+      const bucketName = typeof bucket.name === 'string' && bucket.name.trim() ? bucket.name.trim().slice(0, 80) : undefined;
+      return [{ id: `agy:${index}:${bucket.id.slice(0, 80)}`, name: groupName ?? bucketName,
+        remaining: percentage(bucket.remaining_fraction * 100), resetsAt: timestamp(Math.floor(Date.parse(bucket.reset_time) / 1000)), minutes }];
+    });
+  });
+}
+
+const claudeFields = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
+
+function wireTokens(usage, fields) {
+  const counts = fields.map(field => tokenCount(usage?.[field]));
+  if (counts.every(count => count === undefined)) return undefined;
+  return tokenCount(counts.reduce((sum, count) => sum + (count ?? 0), 0));
+}
+
+function antigravityTurnTokens(usage, acp = false) {
+  const [total, input, output, ...extra] = acp
+    ? ['totalTokens', 'inputTokens', 'outputTokens', 'thoughtTokens', 'cachedReadTokens', 'cachedWriteTokens']
+    : ['total_tokens', 'input_tokens', 'output_tokens'];
+  const reported = tokenCount(usage?.[total]);
+  if (reported !== undefined) return reported;
+  if (tokenCount(usage?.[input]) === undefined || tokenCount(usage?.[output]) === undefined) return;
+  return wireTokens(usage, [input, output, ...extra]);
+}
+
+function trackWorkerUsage(driver, { nativeTotal = undefined, resumed = false } = {}, publish) {
+  const messages = new Map();
+  const streams = new Map();
+  const agySteps = new Map();
+  let baseline = nativeTotal ?? (resumed ? undefined : 0);
+  let previous;
+  function notify(current, nativeTotal) {
+    if (current === previous?.current && nativeTotal === previous?.nativeTotal) return;
+    previous = { current, nativeTotal };
+    publish(previous);
+  }
+  function claude(event) {
+    if (event.type === 'result') {
+      const reported = wireTokens(event.usage, claudeFields);
+      if (reported !== undefined) notify(reported);
+      return;
+    }
+    let id, usage;
+    if (event.type === 'stream_event') {
+      const raw = event.event;
+      const stream = event.parent_tool_use_id ?? '';
+      if (raw?.type === 'message_start') streams.set(stream, raw.message?.id);
+      id = streams.get(stream);
+      usage = raw?.type === 'message_start' ? raw.message?.usage : raw?.type === 'message_delta' ? raw.usage : undefined;
+    } else if (event.type === 'assistant') {
+      id = event.message?.id;
+      usage = event.message?.usage;
+    }
+    if (typeof id !== 'string' || wireTokens(usage, claudeFields) === undefined) return;
+    const counts = { ...messages.get(id) };
+    for (const field of claudeFields) {
+      const value = tokenCount(usage[field]);
+      if (value !== undefined) counts[field] = Math.max(value, counts[field] ?? 0);
+    }
+    messages.set(id, counts);
+    notify([...messages.values()].reduce((sum, counts) => sum + wireTokens(counts, claudeFields), 0));
+  }
+  function antigravity(event) {
+    if (event.event === 'result') {
+      const total = antigravityTurnTokens(event.result?.usage);
+      if (total !== undefined) notify(total);
+    } else if (event.event === 'usage') {
+      const total = antigravityTurnTokens(event.usage);
+      if (total !== undefined) notify(total);
+    } else if (event.event === 'step_update' && event.step_update?.usage) {
+      const total = antigravityTurnTokens(event.step_update.usage);
+      if (total === undefined) return;
+      const key = Number.isSafeInteger(event.step_update.step_index) ? event.step_update.step_index : agySteps.size;
+      agySteps.set(key, Math.max(total, agySteps.get(key) ?? 0));
+      notify([...agySteps.values()].reduce((sum, value) => sum + value, 0));
+    }
+  }
+  return {
+    event(event) {
+      if (driver === 'claude') claude(event);
+      else if (driver === 'antigravity') antigravity(event);
+      else if (event.type === 'turn.completed') {
+        const total = wireTokens(event.usage, ['input_tokens', 'output_tokens']);
+        if (total !== undefined) this.codex(total);
+      }
+    },
+    codex(total, replay = false, last) {
+      if (tokenCount(total) === undefined) return;
+      if (replay) { baseline = total; return; }
+      // Older app-servers may skip the historical snapshot on resume. The first live increment supplies the baseline.
+      if (baseline === undefined && tokenCount(last) !== undefined && last <= total) baseline = total - last;
+      if (baseline !== undefined && total < baseline) baseline = 0;
+      notify(baseline === undefined ? undefined : total - baseline, total);
+    },
+  };
+}
+
+function createLimitRefresher({ getDriver, getInvocation, getLimits, isBlocked, isRunning, startProbe, onLimits, now = Date.now,
+  cooldownMs = 55_000, failureCooldownMs = 10_000, timeoutMs = 15_000 }) {
+  let lastProbe;
+  let activeProbe;
+  function cancel() {
+    activeProbe?.kill();
+    activeProbe = undefined;
+  }
+  function refresh(force = false) {
+    const driver = getDriver();
+    if (driver !== 'codex' && driver !== 'antigravity') return false;
+    const agy = driver === 'antigravity';
+    const invocation = getInvocation();
+    const running = isRunning();
+    if (isBlocked() || (!agy && running)) return false;
+    if (force) cancel();
+    else {
+      if (activeProbe) return false;
+      const sameInvocation = lastProbe?.invocation === invocation;
+      const failed = sameInvocation && lastProbe.failed;
+      const lastUpdate = Math.max(sameInvocation ? lastProbe.at : 0,
+        ...(getLimits() ?? []).map(limit => limit.updatedAt));
+      if (now() - lastUpdate < (failed ? failureCooldownMs : cooldownMs)) return false;
+    }
+    const probeState = { invocation, at: now(), failed: false };
+    lastProbe = probeState;
+    const previous = getLimits();
+    let received = false;
+    const probe = startProbe(driver, invocation);
+    activeProbe = probe;
+    const timeout = setTimeout(() => probe.kill(), timeoutMs);
+    probe.onLimits((windows, replace) => {
+      if (getInvocation() === invocation && getLimits() === previous && (agy || !isRunning())) {
+        received = true;
+        onLimits(windows, replace);
+      }
+    });
+    probe.onExit(() => {
+      clearTimeout(timeout);
+      if (!received && lastProbe === probeState) probeState.failed = true;
+      if (activeProbe === probe) activeProbe = undefined;
+    });
+    return true;
+  }
+  return { refresh, cancel };
+}
+
+module.exports = { tokenCount, tokenSnapshot, claudeLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher };

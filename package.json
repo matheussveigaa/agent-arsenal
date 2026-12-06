@@ -6,8 +6,12 @@
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && electron .\"",
-    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "build": "npm run typecheck && vite build",
     "start": "electron .",
+    "test": "npm run test:unit",
+    "test:unit": "node tests/run-unit.cjs",
+    "test:e2e": "node tests/run-e2e.cjs",
     "dist": "npm run build && electron-builder",
     "dist:linux": "npm run build && electron-builder --linux AppImage"
   },
@@ -57,6 +61,7 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
+      "shared/**/*",
       "resources/**/*",
       "package.json"
     ],
