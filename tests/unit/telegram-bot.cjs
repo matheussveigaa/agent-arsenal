@@ -6,10 +6,11 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { Bot } = require('grammy');
 const { createTelegramConfigStore } = require('../../electron/services/telegram-config.cjs');
-const { createTelegramBotService } = require('../../electron/services/telegram-bot.cjs');
+const { createTelegramBotService, formatTopicName } = require('../../electron/services/telegram-bot.cjs');
 
 function createMockBotFactory(calls) {
   let msgId = 100;
+  let topicId = 500;
   return token => {
     const bot = new Bot(token, {
       botInfo: {
@@ -29,6 +30,13 @@ function createMockBotFactory(calls) {
       if (method === 'getMe') {
         return { ok: true, result: bot.botInfo };
       }
+      if (method === 'createForumTopic') {
+        topicId += 1;
+        return { ok: true, result: { message_thread_id: topicId, name: payload.name, icon_color: 7322096 } };
+      }
+      if (method === 'editForumTopic') {
+        return { ok: true, result: true };
+      }
       if (method === 'sendMessage' || method === 'sendDocument') {
         msgId += 1;
         return { ok: true, result: { message_id: msgId, chat: { id: payload.chat_id, type: 'private' }, date: 1, text: payload.text || '' } };
@@ -42,11 +50,17 @@ function createMockBotFactory(calls) {
   };
 }
 
-function makeMessageUpdate(updateId, { chatId = 500, userId = 42, text, threadId, photo, caption } = {}) {
+function makeMessageUpdate(updateId, { chatId = 500, userId = 42, text, threadId, photo, caption, isForum = false, chatTitle = '' } = {}) {
+  const isGroup = Boolean(threadId || isForum);
   const message = {
     message_id: updateId,
     date: Math.floor(Date.now() / 1000),
-    chat: { id: chatId, type: threadId ? 'supergroup' : 'private' },
+    chat: {
+      id: chatId,
+      type: isGroup ? 'supergroup' : 'private',
+      ...(isForum ? { is_forum: true } : {}),
+      ...(chatTitle ? { title: chatTitle } : {}),
+    },
     from: { id: userId, is_bot: false, first_name: 'Tester', username: 'tester' },
     ...(threadId ? { message_thread_id: threadId, is_topic_message: true } : {}),
   };
@@ -136,7 +150,7 @@ function createFakeController() {
         title: opts.prompt || '',
         exited: false,
         usage: { total: 420, current: 200 },
-        limits: [{ label: '5h', usedPercent: 12 }],
+        limits: [{ id: 'five_hour', remaining: 88, resetsAt: 1796604071 }],
         state: {
           running: false,
           queued: 0,
@@ -309,4 +323,116 @@ test('telegram-bot bloqueia usuários não autorizados, realiza pareamento e ope
   assert.ok(imgCall);
   assert.equal(imgCall[3].length, 1);
   assert.ok(imgCall[3][0].startsWith('data:image/png;base64,'));
+
+  // 10. /usage formata percentual restante e data legível (não timestamp bruto)
+  await bot.handleUpdate(makeMessageUpdate(12, { chatId: 500, userId: 42, text: '/usage' }));
+  const usageMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  assert.ok(usageMsg.payload.text.includes('5 horas'));
+  assert.ok(usageMsg.payload.text.includes('88% restante'));
+  assert.ok(usageMsg.payload.text.includes('renova em '));
+  assert.ok(!usageMsg.payload.text.includes('1796604071'));
+});
+
+test('telegram-bot cria, renomeia e sincroniza tópicos automaticamente (/setforum, /new, /newcontext e sessões do desktop)', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arsenal-tg-topics-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.equal(formatTopicName({ driverName: 'Claude Code', title: 'Corrigir login' }), 'Claude Code · Corrigir login');
+  assert.equal(formatTopicName({ driverName: 'Codex', contextName: 'Geral', project: '/workspace/app' }), 'Codex · Geral · app');
+  assert.equal(formatTopicName({ driverName: 'Antigravity', title: 'x'.repeat(200) }).length, 128);
+
+  const configStore = createTelegramConfigStore(dir);
+  await configStore.updateConfig({ token: '123456:TOPICS_TOKEN', enabled: true, defaultDriver: 'claude' });
+  await configStore.addUser({ id: 42, username: 'tester', name: 'Tester' });
+
+  const { controller, sessions } = createFakeController();
+  const apiCalls = [];
+  const service = createTelegramBotService({
+    configStore,
+    controller,
+    createBot: createMockBotFactory(apiCalls),
+    streamThrottleMs: 0,
+  });
+  const bot = await service.start({ polling: false });
+  t.after(() => service.stop());
+
+  // 1. /setforum rejeita chat privado e aceita supergrupo com Tópicos
+  await bot.handleUpdate(makeMessageUpdate(1, { chatId: 500, userId: 42, text: '/setforum' }));
+  assert.equal((await configStore.getPublicConfig()).forumChatId, null);
+
+  await bot.handleUpdate(makeMessageUpdate(2, {
+    chatId: -100777,
+    userId: 42,
+    text: '/setforum',
+    isForum: true,
+    chatTitle: 'Arsenal Tópicos',
+  }));
+  const cfgAfterSet = await configStore.getPublicConfig();
+  assert.equal(cfgAfterSet.forumChatId, -100777);
+  assert.equal(cfgAfterSet.forumChatTitle, 'Arsenal Tópicos');
+  assert.equal(cfgAfterSet.autoTopics, true);
+
+  // 2. /new no chat privado cria tópico automaticamente no grupo fórum e vincula a nova sessão
+  await bot.handleUpdate(makeMessageUpdate(3, { chatId: 500, userId: 42, text: '/new codex Refatorar API' }));
+  const topicCall1 = apiCalls.find(c => c.method === 'createForumTopic' && c.payload.chat_id === -100777);
+  assert.ok(topicCall1);
+  assert.equal(topicCall1.payload.name, 'Codex · Refatorar API');
+  const sess1 = [...sessions.values()][0];
+  assert.equal(sess1.driver, 'codex');
+  const binding1 = await configStore.getBinding('-100777:501');
+  assert.equal(binding1.sessionId, sess1.id);
+
+  // 3. Troca de provedor renomeia o tópico automaticamente
+  sess1.driver = 'antigravity';
+  sess1.name = 'Antigravity';
+  await service.handleControllerEvent({ type: 'session-provider', id: sess1.id, provider: { driver: 'antigravity', name: 'Antigravity' } });
+  assert.ok(apiCalls.some(c => c.method === 'editForumTopic' && c.payload.message_thread_id === 501 && c.payload.name === 'Antigravity · Refatorar API'));
+
+  // 4. /newcontext cria tópico próprio para o contexto
+  await bot.handleUpdate(makeMessageUpdate(4, { chatId: 500, userId: 42, text: '/newcontext Pagamentos' }));
+  const ctxTopicCall = apiCalls.filter(c => c.method === 'createForumTopic').at(-1);
+  assert.equal(ctxTopicCall.payload.chat_id, -100777);
+  assert.ok(ctxTopicCall.payload.name.includes('Pagamentos'));
+  const ctxBinding = await configStore.getBinding('-100777:502');
+  assert.equal(ctxBinding.contextId, 'ctx-new');
+  assert.equal(ctxBinding.sessionId, null);
+
+  // 5. Sessão aberta no desktop (evento session-opened) sincroniza criando novo tópico no fórum
+  const desktopSess = await controller.launch({
+    driver: 'claude',
+    mode: 'interactive',
+    integrated: true,
+    project: '/workspace/app',
+    contextId: 'geral',
+    prompt: 'Revisar autenticação',
+  });
+  await service.handleControllerEvent({ type: 'session-opened', session: desktopSess, resumed: false });
+  const desktopTopicCall = apiCalls.filter(c => c.method === 'createForumTopic').at(-1);
+  assert.equal(desktopTopicCall.payload.chat_id, -100777);
+  assert.equal(desktopTopicCall.payload.name, 'Claude Code · Revisar autenticação');
+  const desktopBinding = await configStore.getBinding('-100777:503');
+  assert.equal(desktopBinding.sessionId, desktopSess.id);
+
+  // Retomar a mesma sessão no desktop reutiliza o tópico existente sem duplicar
+  const topicsCountBeforeResume = apiCalls.filter(c => c.method === 'createForumTopic').length;
+  await service.handleControllerEvent({ type: 'session-opened', session: desktopSess, resumed: true });
+  assert.equal(apiCalls.filter(c => c.method === 'createForumTopic').length, topicsCountBeforeResume);
+  assert.ok(apiCalls.some(c => c.method === 'sendMessage' && c.payload.message_thread_id === 503 && c.payload.text.includes('retomada no desktop')));
+
+  // 6. Com autoTopics desativado ou /unsetforum, não cria novos tópicos automaticamente
+  await configStore.updateConfig({ autoTopics: false });
+  const topicsCountBeforeDisabled = apiCalls.filter(c => c.method === 'createForumTopic').length;
+  const desktopSess2 = await controller.launch({
+    driver: 'codex',
+    mode: 'interactive',
+    integrated: true,
+    project: '/workspace/app',
+    contextId: 'geral',
+    prompt: 'Sem tópico',
+  });
+  await service.handleControllerEvent({ type: 'session-opened', session: desktopSess2, resumed: false });
+  assert.equal(apiCalls.filter(c => c.method === 'createForumTopic').length, topicsCountBeforeDisabled);
+
+  await bot.handleUpdate(makeMessageUpdate(5, { chatId: 500, userId: 42, text: '/unsetforum' }));
+  assert.equal((await configStore.getPublicConfig()).forumChatId, null);
 });

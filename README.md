@@ -103,8 +103,13 @@ Você pode controlar sessões integradas de Claude Code, Codex e Antigravity dir
 ### Uso e comandos
 
 - **Chat privado:** envie mensagens de texto ou imagens (PNG, JPEG, WebP, GIF) para conversar com a sessão vinculada. Se não houver sessão ativa, o app cria uma automaticamente no projeto e contexto atuais. Aprovações de permissão e perguntas do agente aparecem com botões no Telegram em sincronia com o desktop; respostas muito longas também são enviadas como arquivo `.md`.
-- **Modo Tópicos (opcional):** crie um grupo privado no Telegram com **Tópicos** ativados e adicione o bot como administrador. Cada tópico é vinculado automaticamente a uma sessão independente.
+- **Modo Tópicos automáticos (opcional):** crie um grupo privado no Telegram com **Tópicos** ativados, adicione o bot como administrador (com permissão para gerenciar tópicos) e envie `/setforum` no grupo. A partir daí:
+  - `/new` e `/newcontext` criam automaticamente um tópico próprio vinculado à nova sessão/contexto.
+  - Sessões integradas abertas ou retomadas no desktop são sincronizadas automaticamente, criando (ou reutilizando) um tópico no grupo configurado.
+  - O nome do tópico é atualizado automaticamente quando o título da sessão ou o provedor mudar.
+  - Você pode desativar a automação ou desvincular o grupo a qualquer momento pela aba **Telegram** ou com `/unsetforum`.
 - **Comandos principais:**
   - Geral: `/help`, `/status`, `/projects`, `/contexts`, `/newcontext <nome>`
+  - Tópicos (Fórum): `/setforum`, `/unsetforum`
   - Sessões: `/sessions`, `/new [provedor] [tarefa]`, `/resume [fresh]`, `/interrupt`, `/stop`, `/delete`
   - Configuração e memória: `/provider`, `/model`, `/autonomous [on|off]`, `/skills`, `/workflow`, `/queue`, `/usage`, `/memory [context|project] [texto]`, `/handoff [texto]`

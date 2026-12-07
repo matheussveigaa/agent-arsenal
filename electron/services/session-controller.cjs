@@ -136,6 +136,7 @@ function createSessionController(deps) {
     const contextStorage = selectedMemory(directory);
     const session = await withMemory(contextStorage, () => launchSession(options, directory, contextStorage));
     if (announce) emit({ type: 'session-launched', session });
+    emit({ type: 'session-opened', session, resumed: false });
     return session;
   }
 
@@ -178,6 +179,7 @@ function createSessionController(deps) {
       }, directory, contextStorage, { previous, fresh: options.fresh === true });
     });
     if (announce) emit({ type: 'session-launched', session });
+    emit({ type: 'session-opened', session, resumed: true });
     return session;
   }
 

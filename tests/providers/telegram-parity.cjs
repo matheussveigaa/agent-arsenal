@@ -14,12 +14,14 @@ const memory = require('../../electron/services/contexts.cjs');
 const { createSessionController } = require('../../electron/services/session-controller.cjs');
 const { createTelegramConfigStore } = require('../../electron/services/telegram-config.cjs');
 const { createTelegramBotService } = require('../../electron/services/telegram-bot.cjs');
+const { claudeLimits, codexLimits, antigravityLimits, mergeLimits } = require('../../electron/providers/usage.cjs');
 
 const providerFixture = path.join(__dirname, '..', 'fixtures', 'provider-cli.cjs');
 const antigravityFixture = path.join(__dirname, '..', 'fixtures', 'antigravity-cli.cjs');
 
 function createMockBotFactory(apiCalls) {
   let msgId = 100;
+  let topicId = 800;
   return token => {
     const bot = new Bot(token, {
       botInfo: {
@@ -37,6 +39,13 @@ function createMockBotFactory(apiCalls) {
     bot.api.config.use(async (_prev, method, payload) => {
       apiCalls.push({ method, payload });
       if (method === 'getMe') return { ok: true, result: bot.botInfo };
+      if (method === 'createForumTopic') {
+        topicId += 1;
+        return { ok: true, result: { message_thread_id: topicId, name: payload.name, icon_color: 7322096 } };
+      }
+      if (method === 'editForumTopic') {
+        return { ok: true, result: true };
+      }
       if (method === 'sendMessage' || method === 'sendDocument') {
         msgId += 1;
         return { ok: true, result: { message_id: msgId, chat: { id: payload.chat_id, type: 'private' }, date: 1, text: payload.text || '' } };
@@ -47,14 +56,20 @@ function createMockBotFactory(apiCalls) {
   };
 }
 
-function makeMsg(updateId, text, { chatId = 700, threadId, userId = 10 } = {}) {
+function makeMsg(updateId, text, { chatId = 700, threadId, userId = 10, isForum = false, chatTitle = '' } = {}) {
   const cmdLen = text.startsWith('/') ? text.split(/\s+/)[0].length : 0;
+  const isGroup = Boolean(threadId || isForum);
   return {
     update_id: updateId,
     message: {
       message_id: updateId,
       date: Math.floor(Date.now() / 1000),
-      chat: { id: chatId, type: threadId ? 'supergroup' : 'private' },
+      chat: {
+        id: chatId,
+        type: isGroup ? 'supergroup' : 'private',
+        ...(isForum ? { is_forum: true } : {}),
+        ...(chatTitle ? { title: chatTitle } : {}),
+      },
       from: { id: userId, is_bot: false, first_name: 'Dev', username: 'dev' },
       ...(threadId ? { message_thread_id: threadId, is_topic_message: true } : {}),
       text,
@@ -224,9 +239,79 @@ for (const providerId of listProviderIds()) {
     });
     assert.ok(reply.payload.text.length > 0, `resposta vazia para ${providerId}`);
 
-    // 5. Encerrar sessão via /stop
-    await bot.handleUpdate(makeMsg(5, '/stop'));
+      // 4.5. Verificar /usage exibindo percentual restante e data formatada (sem timestamp bruto) para todos os provedores
+      const resetSec = Math.floor(Date.parse('2026-12-07T00:41:11Z') / 1000);
+      const parsedLimits = providerId === 'claude'
+        ? claudeLimits({ rateLimitType: 'five_hour', utilization: 0.25, resetsAt: resetSec })
+        : providerId === 'codex'
+          ? codexLimits({ rateLimitsByLimitId: { codex: { limitId: 'codex', primary: { windowDurationMins: 300, usedPercent: 25, resetsAt: resetSec } } } })
+          : antigravityLimits({
+              command: {
+                data: {
+                  groups: [{
+                    name: 'Gemini Models',
+                    buckets: [{ id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.75, reset_time: '2026-12-07T00:41:11Z' }],
+                  }],
+                },
+              },
+            });
+      session.limits = mergeLimits([], parsedLimits, true);
+      await bot.handleUpdate(makeMsg(5, '/usage'));
+      const usageMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+      assert.ok(usageMsg.payload.text.includes('75% restante'), `percentual ausente para ${providerId}: ${usageMsg.payload.text}`);
+      assert.ok(/renova em \d{2}\/\d{2}\/\d{4}/.test(usageMsg.payload.text), `data formatada ausente para ${providerId}: ${usageMsg.payload.text}`);
+      assert.ok(!usageMsg.payload.text.includes(String(resetSec)), `timestamp bruto exposto para ${providerId}: ${usageMsg.payload.text}`);
+
+      // 5. Encerrar sessão via /stop
+      await bot.handleUpdate(makeMsg(6, '/stop'));
     await waitFor(() => sessions.get(sessionId)?.exited === true);
     assert.equal(sessions.get(sessionId).exited, true);
+
+    // 6. Paridade de Tópicos Automáticos: /setforum + /new + sync de sessão aberta no desktop
+    await bot.handleUpdate(makeMsg(7, '/setforum', { chatId: -100555, isForum: true, chatTitle: 'Fórum Paridade' }));
+    assert.equal((await configStore.getPublicConfig()).forumChatId, -100555);
+
+    // 6a. /new <providerId> cria tópico automaticamente com o nome do provedor
+    await bot.handleUpdate(makeMsg(8, `/new ${providerId} Tarefa ${providerId}`));
+    const createdTopic = apiCalls.find(c => c.method === 'createForumTopic' && c.payload.chat_id === -100555);
+    assert.ok(createdTopic, `createForumTopic não chamado para ${providerId}`);
+    assert.equal(createdTopic.payload.name, `${drivers[providerId].displayName} · Tarefa ${providerId}`);
+
+    // 6b. Sessão aberta pelo desktop (controller.launch) sincroniza criando tópico próprio no grupo configurado
+    const topicsBeforeDesktop = apiCalls.filter(c => c.method === 'createForumTopic').length;
+    const desktopSession = await controller.launch({
+      driver: providerId,
+      mode: 'interactive',
+      integrated: true,
+      project: projectDir,
+      contextId: 'geral',
+      prompt: `Desktop ${providerId}`,
+    });
+    const desktopTopic = await waitFor(() => {
+      const topics = apiCalls.filter(c => c.method === 'createForumTopic');
+      return topics.length > topicsBeforeDesktop ? topics.at(-1) : null;
+    });
+    assert.equal(desktopTopic.payload.chat_id, -100555);
+    assert.ok(desktopTopic.payload.name.includes(drivers[providerId].displayName), `nome do tópico sem provedor para ${providerId}: ${desktopTopic.payload.name}`);
+
+    const syncedBinding = (await configStore.findBindingsBySession(desktopSession.id))[0];
+    assert.ok(syncedBinding, `binding não criado para sessão do desktop (${providerId})`);
+    const syncedThreadId = Number(syncedBinding.key.split(':')[1]);
+    assert.ok(Number.isInteger(syncedThreadId));
+
+    // 6c. Enviar mensagem dentro do tópico sincronizado responde no mesmo tópico para todos os provedores
+    const beforeTopicReply = apiCalls.filter(c => c.method === 'sendMessage').length;
+    await bot.handleUpdate(makeMsg(9, 'Responder no tópico sincronizado', { chatId: -100555, threadId: syncedThreadId }));
+    const topicReply = await waitFor(() => {
+      const sent = apiCalls.slice(beforeTopicReply).filter(c => c.method === 'sendMessage' && c.payload.message_thread_id === syncedThreadId);
+      return sent.find(c => !c.payload.text.startsWith('⏳'));
+    });
+    assert.ok(topicReply.payload.text.length > 0, `resposta no tópico vazia para ${providerId}`);
+
+    // Encerrar todas as sessões abertas antes do cleanup de arquivos no Windows
+    for (const [id, rec] of sessions.entries()) {
+      if (!rec.exited) await controller.stop(id);
+    }
+    await waitFor(() => [...sessions.values()].every(rec => rec.exited === true));
   });
 }

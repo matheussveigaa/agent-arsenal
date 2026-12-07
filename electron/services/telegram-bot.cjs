@@ -28,6 +28,33 @@ function threadOptions(threadId, extra = {}) {
   return threadId ? { ...extra, message_thread_id: threadId } : extra;
 }
 
+function cleanTopicSegment(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function formatTopicName({ driverName = '', title = '', contextName = '', project = '', sessionId = '' } = {}) {
+  const driver = cleanTopicSegment(driverName) || 'Agente';
+  const cleanTitle = cleanTopicSegment(title);
+  const cleanContext = cleanTopicSegment(contextName);
+  const projectName = project ? cleanTopicSegment(path.basename(project)) : '';
+  const shortId = cleanTopicSegment(sessionId).slice(0, 6);
+
+  let raw;
+  if (cleanTitle) {
+    raw = `${driver} · ${cleanTitle}`;
+  } else if (cleanContext && projectName) {
+    raw = `${driver} · ${cleanContext} · ${projectName}`;
+  } else if (projectName) {
+    raw = `${driver} · ${projectName}`;
+  } else if (cleanContext) {
+    raw = `${driver} · ${cleanContext}`;
+  } else {
+    raw = shortId ? `${driver} · #${shortId}` : driver;
+  }
+
+  return raw.slice(0, 128);
+}
+
 function guessImageMime(filePath, fallback = 'image/jpeg') {
   const ext = path.extname(String(filePath || '')).toLowerCase();
   if (ext === '.png') return 'image/png';
@@ -74,6 +101,146 @@ function createTelegramBotService({
   const streamingState = new Map(); // `${key}|${sessionId}` -> { messageId, lastText, timer, pendingText }
   const postedApprovals = new Map(); // `${key}|${sessionId}|${requestId}` -> { chatId, threadId, messageId }
   const postedQuestions = new Map(); // `${key}|${sessionId}|${requestId}` -> { chatId, threadId, messageId, selected: Set<string>, multi: boolean, question }
+  const syncingSessions = new Set(); // sessionId currently being auto-synced to forum
+  let telegramLaunchDepth = 0;
+
+  async function withTelegramLaunch(fn) {
+    telegramLaunchDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      telegramLaunchDepth -= 1;
+    }
+  }
+
+  async function resolveContextName(project, contextId) {
+    if (!project || !contextId) return contextId || 'Geral';
+    try {
+      const contexts = await controller.listContexts(project);
+      return contexts.find(c => c.id === contextId)?.name || contextId;
+    } catch {
+      return contextId;
+    }
+  }
+
+  async function resolveForumChatId(chat) {
+    const cfg = await configStore.getPublicConfig();
+    if (cfg.autoTopics === false) return null;
+    if (chat?.type === 'supergroup' && chat?.is_forum) return chat.id;
+    if (Number.isInteger(cfg.forumChatId)) return cfg.forumChatId;
+    return null;
+  }
+
+  async function createTopicBinding(api, targetChatId, { project, contextId, sessionId = null, topicName }) {
+    const name = cleanTopicSegment(topicName).slice(0, 128) || 'Sessão';
+    const topic = await api.createForumTopic(targetChatId, name);
+    const threadId = topic?.message_thread_id;
+    if (!Number.isInteger(threadId)) {
+      throw new Error('Telegram não retornou o ID do tópico criado.');
+    }
+    const key = bindingKey(targetChatId, threadId);
+    await configStore.setBinding(key, {
+      project,
+      contextId,
+      sessionId,
+      topicName: name,
+    });
+    return { chatId: targetChatId, threadId, key, topicName: name };
+  }
+
+  async function syncTopicName(api, session, bindings, fallbackTitle = '') {
+    if (!session || !bindings?.length) return;
+    const topicBindings = bindings.filter(b => parseBindingKey(b.key).threadId !== undefined);
+    if (!topicBindings.length) return;
+    const contextName = await resolveContextName(session.project, session.contextId);
+    const nextName = formatTopicName({
+      driverName: session.name || controller.drivers?.[session.driver]?.displayName || session.driver,
+      title: session.title || session.task || fallbackTitle,
+      contextName,
+      project: session.project,
+      sessionId: session.id,
+    });
+    for (const binding of topicBindings) {
+      if (binding.topicName === nextName) continue;
+      const { chatId, threadId } = parseBindingKey(binding.key);
+      if (!threadId) continue;
+      try {
+        await api.editForumTopic(chatId, threadId, { name: nextName });
+        await configStore.setBinding(binding.key, {
+          project: binding.project,
+          contextId: binding.contextId,
+          sessionId: binding.sessionId,
+          topicName: nextName,
+        });
+      } catch {
+        // Ignore permission errors or TOPIC_NOT_MODIFIED
+      }
+    }
+  }
+
+  async function syncDesktopSessionToForum(api, session, { resumed = false } = {}) {
+    if (!session?.id || !session.integrated || session.mode === 'background-subagent') return;
+    const cfg = await configStore.getPublicConfig();
+    if (!cfg.autoTopics || !Number.isInteger(cfg.forumChatId)) return;
+    if (syncingSessions.has(session.id)) return;
+    syncingSessions.add(session.id);
+    try {
+      const existingBindings = await configStore.findBindingsBySession(session.id);
+      const forumBinding = existingBindings.find(b => {
+        const parsed = parseBindingKey(b.key);
+        return parsed.chatId === cfg.forumChatId && parsed.threadId !== undefined;
+      });
+      const info = controller.getSessionInfo(session.id);
+      if (forumBinding) {
+        if (!deliveredCounts.has(session.id)) {
+          deliveredCounts.set(session.id, info?.history?.length ?? 0);
+        }
+        const { chatId, threadId } = parseBindingKey(forumBinding.key);
+        if (resumed) {
+          await safeSendHtml(api, chatId, threadId, `▶️ Sessão <code>${escapeHtml(session.id.slice(0, 8))}</code> retomada no desktop.`);
+        }
+        await syncTopicName(api, info || session, [forumBinding]);
+        return;
+      }
+
+      const project = session.project || controller.getProject();
+      const contextId = session.contextId || 'geral';
+      const contextName = await resolveContextName(project, contextId);
+      const driverName = session.name || controller.drivers?.[session.driver]?.displayName || session.driver || 'Agente';
+      const topicName = formatTopicName({
+        driverName,
+        title: info?.title || session.title || session.task || '',
+        contextName,
+        project,
+        sessionId: session.id,
+      });
+
+      const created = await createTopicBinding(api, cfg.forumChatId, {
+        project,
+        contextId,
+        sessionId: session.id,
+        topicName,
+      });
+      deliveredCounts.set(session.id, info?.history?.length ?? 0);
+      const projectLabel = project ? path.basename(project) : '—';
+      await safeSendHtml(
+        api,
+        created.chatId,
+        created.threadId,
+        [
+          '🖥️ <b>Sessão sincronizada do desktop</b>',
+          `Projeto: <code>${escapeHtml(projectLabel)}</code>`,
+          `Contexto: <b>${escapeHtml(contextName)}</b>`,
+          `Provedor: <b>${escapeHtml(driverName)}</b>`,
+          `Sessão: <code>${escapeHtml(session.id.slice(0, 8))}</code>`,
+        ].join('\n'),
+      );
+    } catch {
+      // Ignore forum API errors (e.g. missing manage_topics permission)
+    } finally {
+      syncingSessions.delete(session.id);
+    }
+  }
 
   function setStatus(next) {
     status = { ...status, ...next };
@@ -142,6 +309,7 @@ function createTelegramBotService({
       project,
       contextId,
       sessionId: binding?.sessionId || null,
+      topicName: binding?.topicName || '',
     };
   }
 
@@ -158,19 +326,20 @@ function createTelegramBotService({
       }
       // Try resuming archived integrated session
       try {
-        const resumed = await controller.resumeAgent({
+        const resumed = await withTelegramLaunch(() => controller.resumeAgent({
           project: resolved.project,
           contextId: resolved.contextId,
           id: resolved.sessionId,
           fresh: false,
           integrated: true,
-        }, { announce: true });
+        }, { announce: true }));
         const info = controller.getSessionInfo(resumed.id);
         deliveredCounts.set(resumed.id, info?.history?.length ?? 0);
         await configStore.setBinding(key, {
           project: resolved.project,
           contextId: resolved.contextId,
           sessionId: resumed.id,
+          ...(resolved.topicName ? { topicName: resolved.topicName } : {}),
         });
         return { ...resolved, sessionId: resumed.id, session: info };
       } catch {
@@ -189,14 +358,14 @@ function createTelegramBotService({
       throw new Error('Nenhum provedor (Claude, Codex ou Antigravity) está disponível nesta máquina.');
     }
 
-    const launched = await controller.launch({
+    const launched = await withTelegramLaunch(() => controller.launch({
       driver: availableDriver,
       mode: 'interactive',
       integrated: true,
       project: resolved.project,
       contextId: resolved.contextId,
       prompt: initialPrompt,
-    }, { announce: true });
+    }, { announce: true }));
 
     const info = controller.getSessionInfo(launched.id);
     deliveredCounts.set(launched.id, info?.history?.length ?? 0);
@@ -204,6 +373,7 @@ function createTelegramBotService({
       project: resolved.project,
       contextId: resolved.contextId,
       sessionId: launched.id,
+      ...(resolved.topicName ? { topicName: resolved.topicName } : {}),
     });
     return { ...resolved, sessionId: launched.id, session: info };
   }
@@ -345,6 +515,12 @@ function createTelegramBotService({
     if (!bot) return;
     const api = bot.api;
 
+    if (event.type === 'session-opened' && event.session) {
+      if (telegramLaunchDepth > 0) return;
+      await syncDesktopSessionToForum(api, event.session, { resumed: Boolean(event.resumed) });
+      return;
+    }
+
     if (event.type === 'conversation-preview' && event.id) {
       const bindings = await configStore.findBindingsBySession(event.id);
       if (!bindings.length) return;
@@ -410,11 +586,13 @@ function createTelegramBotService({
           }
         }
       }
+      await syncTopicName(api, session, bindings);
       return;
     }
 
     if (event.type === 'session-provider' && event.id && event.provider) {
       const bindings = await configStore.findBindingsBySession(event.id);
+      const session = controller.getSessionInfo(event.id);
       for (const binding of bindings) {
         const { chatId, threadId } = parseBindingKey(binding.key);
         await safeSendHtml(
@@ -423,6 +601,9 @@ function createTelegramBotService({
           threadId,
           `🔄 Provedor alterado para <b>${escapeHtml(event.provider.name || event.provider.driver)}</b>.`,
         );
+      }
+      if (session) {
+        await syncTopicName(api, { ...session, driver: event.provider.driver, name: event.provider.name || event.provider.driver }, bindings);
       }
       return;
     }
@@ -524,9 +705,46 @@ function createTelegramBotService({
         '/memory [context|project] [texto] — ler/salvar notas',
         '/handoff [texto] — ler/salvar repasse da sessão',
         '',
-        '<i>Dica: em grupos com Tópicos (Fórum), cada tópico fica vinculado automaticamente a uma sessão independente.</i>',
+        '<b>Tópicos (Fórum)</b>',
+        '/setforum — definir este grupo com Tópicos para criar e sincronizar sessões',
+        '/unsetforum — desvincular grupo de Tópicos automático',
+        '',
+        '<i>Dica: com um grupo de Tópicos configurado, /new, /newcontext e novas sessões do desktop criam e renomeiam tópicos automaticamente.</i>',
       ].join('\n');
       await safeSendHtml(ctx.api, ctx.chat.id, ctx.message?.message_thread_id, help);
+    });
+
+    instance.command('setforum', async ctx => {
+      const threadId = ctx.message?.message_thread_id;
+      if (ctx.chat?.type !== 'supergroup' || !ctx.chat?.is_forum) {
+        await safeSendHtml(
+          ctx.api,
+          ctx.chat.id,
+          threadId,
+          '⚠️ Execute <code>/setforum</code> dentro de um grupo do Telegram com <b>Tópicos</b> ativados (e o bot como administrador).',
+        );
+        return;
+      }
+      const title = ctx.chat.title || 'Grupo de Tópicos';
+      await configStore.updateConfig({
+        forumChatId: ctx.chat.id,
+        forumChatTitle: title,
+        autoTopics: true,
+      });
+      controller.emit({ type: 'telegram-config-changed' });
+      await safeSendHtml(
+        ctx.api,
+        ctx.chat.id,
+        threadId,
+        `✅ Grupo <b>${escapeHtml(title)}</b> configurado para tópicos automáticos!\nNovas sessões (via <code>/new</code> ou abertas no desktop) criarão tópicos aqui automaticamente.`,
+      );
+    });
+
+    instance.command('unsetforum', async ctx => {
+      const threadId = ctx.message?.message_thread_id;
+      await configStore.updateConfig({ forumChatId: null });
+      controller.emit({ type: 'telegram-config-changed' });
+      await safeSendHtml(ctx.api, ctx.chat.id, threadId, '✅ Grupo de tópicos automáticos desvinculado.');
     });
 
     instance.command('status', async ctx => {
@@ -600,6 +818,34 @@ function createTelegramBotService({
         return;
       }
       const created = await controller.createContext(resolved.project, name);
+      const forumChatId = await resolveForumChatId(ctx.chat);
+      if (forumChatId) {
+        try {
+          const projectName = path.basename(resolved.project);
+          const topicName = cleanTopicSegment(`🗂️ ${created.name} · ${projectName}`).slice(0, 128);
+          const topic = await createTopicBinding(ctx.api, forumChatId, {
+            project: resolved.project,
+            contextId: created.id,
+            sessionId: null,
+            topicName,
+          });
+          await safeSendHtml(
+            ctx.api,
+            topic.chatId,
+            topic.threadId,
+            `🗂️ Contexto <b>${escapeHtml(created.name)}</b> pronto neste tópico. Envie uma mensagem ou <code>/new</code> para iniciar.`,
+          );
+          await safeSendHtml(
+            ctx.api,
+            ctx.chat.id,
+            threadId,
+            `✅ Contexto <b>${escapeHtml(created.name)}</b> criado com o tópico <b>${escapeHtml(topic.topicName)}</b>.`,
+          );
+          return;
+        } catch {
+          // Fallback to current chat binding if forum topic creation fails
+        }
+      }
       await configStore.setBinding(key, { project: resolved.project, contextId: created.id, sessionId: null });
       await safeSendHtml(ctx.api, ctx.chat.id, threadId, `✅ Contexto <b>${escapeHtml(created.name)}</b> criado e selecionado.`);
     });
@@ -650,8 +896,57 @@ function createTelegramBotService({
         initialPrompt = rest.join(' ');
       }
       try {
-        // Clear current session binding so ensureActiveSession creates a fresh one
         const resolved = await resolveBinding(key);
+        if (!resolved.project) {
+          throw new Error('Nenhum projeto selecionado no Agent Arsenal. Use /projects para escolher um.');
+        }
+        const forumChatId = await resolveForumChatId(ctx.chat);
+        if (forumChatId) {
+          try {
+            const cfg = await configStore.getPublicConfig();
+            const snap = await controller.snapshot();
+            const preferred = driverOverride || cfg.defaultDriver || 'claude';
+            const availableDriver = snap.harnesses.find(h => h.id === preferred && h.path)?.id
+              || snap.harnesses.find(h => h.path)?.id;
+            if (!availableDriver) {
+              throw new Error('Nenhum provedor (Claude, Codex ou Antigravity) está disponível nesta máquina.');
+            }
+            const contextName = await resolveContextName(resolved.project, resolved.contextId);
+            const driverName = controller.drivers?.[availableDriver]?.displayName || availableDriver;
+            const topicName = formatTopicName({
+              driverName,
+              title: initialPrompt,
+              contextName,
+              project: resolved.project,
+            });
+            const topic = await createTopicBinding(ctx.api, forumChatId, {
+              project: resolved.project,
+              contextId: resolved.contextId,
+              sessionId: null,
+              topicName,
+            });
+            const created = await ensureActiveSession(topic.key, { autoCreate: true, driverOverride: availableDriver, initialPrompt });
+            await safeSendHtml(
+              ctx.api,
+              topic.chatId,
+              topic.threadId,
+              `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.`,
+            );
+            if (ctx.chat.id !== topic.chatId || threadId !== topic.threadId) {
+              await safeSendHtml(
+                ctx.api,
+                ctx.chat.id,
+                threadId,
+                `✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.`,
+              );
+            }
+            return;
+          } catch (topicErr) {
+            if (topicErr?.message?.includes('Nenhum provedor')) throw topicErr;
+            // Fallback to current chat/topic if createForumTopic fails
+          }
+        }
+        // Clear current session binding so ensureActiveSession creates a fresh one
         await configStore.setBinding(key, { project: resolved.project, contextId: resolved.contextId, sessionId: null });
         const created = await ensureActiveSession(key, { autoCreate: true, driverOverride, initialPrompt });
         await safeSendHtml(
@@ -675,13 +970,13 @@ function createTelegramBotService({
         return;
       }
       try {
-        const resumed = await controller.resumeAgent({
+        const resumed = await withTelegramLaunch(() => controller.resumeAgent({
           project: resolved.project,
           contextId: resolved.contextId,
           id: resolved.sessionId,
           fresh,
           integrated: true,
-        }, { announce: true });
+        }, { announce: true }));
         const info = controller.getSessionInfo(resumed.id);
         deliveredCounts.set(resumed.id, info?.history?.length ?? 0);
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `▶️ Sessão <code>${escapeHtml(resumed.id.slice(0, 8))}</code> retomada (${fresh ? 'nova conversa com memória' : 'continuação'}).`);
@@ -997,6 +1292,39 @@ function createTelegramBotService({
           }
 
           case 'new-session': {
+            const forumChatId = await resolveForumChatId(ctx.callbackQuery?.message?.chat);
+            if (forumChatId) {
+              try {
+                const cfg = await configStore.getPublicConfig();
+                const snap = await controller.snapshot();
+                const preferred = cfg.defaultDriver || 'claude';
+                const availableDriver = snap.harnesses.find(h => h.id === preferred && h.path)?.id
+                  || snap.harnesses.find(h => h.path)?.id;
+                if (availableDriver) {
+                  const contextName = await resolveContextName(payload.project, payload.contextId);
+                  const driverName = controller.drivers?.[availableDriver]?.displayName || availableDriver;
+                  const topicName = formatTopicName({ driverName, contextName, project: payload.project });
+                  const topic = await createTopicBinding(ctx.api, forumChatId, {
+                    project: payload.project,
+                    contextId: payload.contextId,
+                    sessionId: null,
+                    topicName,
+                  });
+                  const created = await ensureActiveSession(topic.key, { autoCreate: true, driverOverride: availableDriver });
+                  await safeSendHtml(
+                    ctx.api,
+                    topic.chatId,
+                    topic.threadId,
+                    `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.`,
+                  );
+                  await ctx.answerCallbackQuery({ text: 'Tópico e sessão criados!' });
+                  await ctx.editMessageText(`✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.`, { parse_mode: 'HTML' }).catch(() => {});
+                  break;
+                }
+              } catch {
+                // Fallback to current chat binding
+              }
+            }
             await configStore.setBinding(payload.key, { project: payload.project, contextId: payload.contextId, sessionId: null });
             const created = await ensureActiveSession(payload.key, { autoCreate: true });
             await ctx.answerCallbackQuery({ text: 'Sessão criada!' });
@@ -1161,13 +1489,17 @@ function createTelegramBotService({
 
       try {
         const dataUrl = await downloadTelegramImage(ctx.api, fileId, fallbackMime);
-        const { sessionId } = await ensureActiveSession(key, { autoCreate: true });
+        const { sessionId, session } = await ensureActiveSession(key, { autoCreate: true });
         const skills = pendingSkills.get(key) || [];
         const workflow = pendingWorkflows.get(key);
         pendingSkills.delete(key);
         pendingWorkflows.delete(key);
         const caption = (ctx.message.caption || '').trim();
         await controller.sendPrompt(sessionId, caption, [dataUrl], workflow?.id, skills);
+        if (threadId && caption && session && !session.title) {
+          const bindings = await configStore.findBindingsBySession(sessionId);
+          await syncTopicName(ctx.api, session, bindings, caption);
+        }
       } catch (error) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
       }
@@ -1194,12 +1526,16 @@ function createTelegramBotService({
       }
 
       try {
-        const { sessionId } = await ensureActiveSession(key, { autoCreate: true });
+        const { sessionId, session } = await ensureActiveSession(key, { autoCreate: true });
         const skills = pendingSkills.get(key) || [];
         const workflow = pendingWorkflows.get(key);
         pendingSkills.delete(key);
         pendingWorkflows.delete(key);
         await controller.sendPrompt(sessionId, text, [], workflow?.id, skills);
+        if (threadId && session && !session.title) {
+          const bindings = await configStore.findBindingsBySession(sessionId);
+          await syncTopicName(ctx.api, session, bindings, text);
+        }
       } catch (error) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
       }
@@ -1277,4 +1613,4 @@ function createTelegramBotService({
   };
 }
 
-module.exports = { createTelegramBotService, bindingKey, parseBindingKey };
+module.exports = { createTelegramBotService, bindingKey, parseBindingKey, formatTopicName };

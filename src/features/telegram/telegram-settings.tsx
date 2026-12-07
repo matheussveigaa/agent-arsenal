@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, Power, Send, ShieldCheck, Trash2 } from 'lucide-react';
+import { KeyRound, MessagesSquare, Power, Send, ShieldCheck, Trash2, Unlink } from 'lucide-react';
 import type { Harness, TelegramState } from '../../../shared/ipc';
 import { ErrorAlert } from '../../shared/ui/ui';
 import './telegram-settings.css';
@@ -226,13 +226,58 @@ export function TelegramSettings({ harnesses }: TelegramSettingsProps) {
 
       <div className="telegram-card">
         <div className="telegram-card-header">
+          <h2>Tópicos Automáticos (Fórum)</h2>
+          <span className={`telegram-badge ${state?.forumChatId ? 'connected' : ''}`}>
+            <MessagesSquare size={13} />
+            {state?.forumChatId ? 'Vinculado' : 'Opcional'}
+          </span>
+        </div>
+
+        <p className="hint">
+          Vincule um grupo privado com Tópicos ativados para que <code>/new</code>, <code>/newcontext</code> e sessões abertas no desktop criem e renomeiem tópicos automaticamente.
+        </p>
+
+        {state?.forumChatId ? (
+          <div className="telegram-forum-box">
+            <div>
+              <strong>{state.forumChatTitle || 'Grupo de Tópicos'}</strong>
+              <small>Chat ID {state.forumChatId}</small>
+            </div>
+            <button
+              type="button"
+              className="context-action"
+              disabled={busy}
+              onClick={() => void save({ forumChatId: null })}
+            >
+              <Unlink size={14} /> Desvincular
+            </button>
+          </div>
+        ) : (
+          <p className="hint">
+            Crie um grupo privado com <em>Tópicos</em> ativados, adicione o bot como administrador e envie <code>/setforum</code> no grupo.
+          </p>
+        )}
+
+        <label className="telegram-toggle">
+          <input
+            type="checkbox"
+            checked={state?.autoTopics ?? true}
+            disabled={busy}
+            onChange={event => void save({ autoTopics: event.target.checked })}
+          />
+          <span>Criar, renomear e sincronizar tópicos automaticamente</span>
+        </label>
+      </div>
+
+      <div className="telegram-card">
+        <div className="telegram-card-header">
           <h2>Como usar (Chat Privado e Tópicos)</h2>
         </div>
         <ol className="telegram-guide">
           <li>Crie um bot no <code>@BotFather</code>, copie o token e salve ao lado.</li>
           <li>Clique em <strong>Gerar código de pareamento</strong> e envie <code>/pair &lt;código&gt;</code> no Telegram.</li>
           <li><strong>Chat privado:</strong> envie mensagens direto ou use <code>/sessions</code>, <code>/new</code>, <code>/provider</code>, <code>/model</code>, <code>/status</code>.</li>
-          <li><strong>Modo Tópicos (opcional):</strong> crie um grupo privado com <em>Tópicos</em> ativados e adicione o bot como administrador — cada tópico vira automaticamente uma sessão independente.</li>
+          <li><strong>Modo Tópicos automáticos:</strong> crie um grupo privado com <em>Tópicos</em> ativados, adicione o bot como administrador e envie <code>/setforum</code> — <code>/new</code>, <code>/newcontext</code> e sessões abertas no desktop criam e renomeiam tópicos automaticamente.</li>
         </ol>
       </div>
     </section>

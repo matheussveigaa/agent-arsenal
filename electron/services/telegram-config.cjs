@@ -13,6 +13,9 @@ function defaultState() {
     allowedUsers: [],
     bindings: {},
     defaultDriver: 'claude',
+    forumChatId: null,
+    forumChatTitle: '',
+    autoTopics: true,
   };
 }
 
@@ -76,6 +79,9 @@ function createTelegramConfigStore(userDataDir, options = {}) {
           : [],
         bindings: parsed.bindings && typeof parsed.bindings === 'object' ? parsed.bindings : {},
         defaultDriver: typeof parsed.defaultDriver === 'string' && parsed.defaultDriver ? parsed.defaultDriver : 'claude',
+        forumChatId: Number.isInteger(parsed.forumChatId) ? parsed.forumChatId : null,
+        forumChatTitle: typeof parsed.forumChatTitle === 'string' ? parsed.forumChatTitle : '',
+        autoTopics: typeof parsed.autoTopics === 'boolean' ? parsed.autoTopics : true,
       };
     } catch {
       state = defaultState();
@@ -124,6 +130,9 @@ function createTelegramConfigStore(userDataDir, options = {}) {
       tokenPreview: maskToken(token),
       allowedUsers: current.allowedUsers.map(user => ({ ...user })),
       defaultDriver: current.defaultDriver,
+      forumChatId: current.forumChatId,
+      forumChatTitle: current.forumChatTitle,
+      autoTopics: current.autoTopics,
       pairCode: activePairCode(),
     };
   }
@@ -133,6 +142,20 @@ function createTelegramConfigStore(userDataDir, options = {}) {
     if (typeof patch.enabled === 'boolean') current.enabled = patch.enabled;
     if (typeof patch.defaultDriver === 'string' && patch.defaultDriver.trim()) {
       current.defaultDriver = patch.defaultDriver.trim();
+    }
+    if (patch.forumChatId === null) {
+      current.forumChatId = null;
+      current.forumChatTitle = '';
+    } else if (Number.isInteger(patch.forumChatId)) {
+      current.forumChatId = patch.forumChatId;
+      if (typeof patch.forumChatTitle === 'string') {
+        current.forumChatTitle = patch.forumChatTitle.trim();
+      }
+    } else if (typeof patch.forumChatTitle === 'string' && current.forumChatId !== null) {
+      current.forumChatTitle = patch.forumChatTitle.trim();
+    }
+    if (typeof patch.autoTopics === 'boolean') {
+      current.autoTopics = patch.autoTopics;
     }
     if (patch.clearToken === true) {
       current.encryptedToken = null;

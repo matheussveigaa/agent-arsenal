@@ -19,10 +19,16 @@ function registerTelegramIpc(ipcMain, { configStore, botService, drivers }) {
       token: typeof patch.token === 'string' ? patch.token : undefined,
       clearToken: patch.clearToken === true,
       defaultDriver: typeof patch.defaultDriver === 'string' ? patch.defaultDriver : undefined,
+      forumChatId: patch.forumChatId === null || Number.isInteger(patch.forumChatId) ? patch.forumChatId : undefined,
+      forumChatTitle: typeof patch.forumChatTitle === 'string' ? patch.forumChatTitle : undefined,
+      autoTopics: typeof patch.autoTopics === 'boolean' ? patch.autoTopics : undefined,
     });
     const next = await configStore.getPublicConfig();
-    if (next.enabled && next.hasToken) await botService.start();
-    else await botService.stop();
+    const shouldRestart = patch.enabled !== undefined || patch.token !== undefined || patch.clearToken === true;
+    if (shouldRestart) {
+      if (next.enabled && next.hasToken) await botService.start();
+      else await botService.stop();
+    }
     return fullState();
   });
 

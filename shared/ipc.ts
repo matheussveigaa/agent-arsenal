@@ -63,6 +63,9 @@ export interface TelegramState {
   tokenPreview: string;
   allowedUsers: TelegramUser[];
   defaultDriver: string;
+  forumChatId: number | null;
+  forumChatTitle: string;
+  autoTopics: boolean;
   pairCode: { code: string; expiresAt: number } | null;
   status: TelegramBotStatus;
 }
@@ -72,6 +75,9 @@ export interface TelegramConfigPatch {
   token?: string;
   clearToken?: boolean;
   defaultDriver?: string;
+  forumChatId?: number | null;
+  forumChatTitle?: string;
+  autoTopics?: boolean;
 }
 
 export interface ArsenalEvent {

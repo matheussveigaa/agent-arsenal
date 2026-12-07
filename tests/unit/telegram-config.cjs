@@ -89,3 +89,34 @@ test('telegram-config funciona com fallback quando safeStorage não está dispon
   const reloaded = createTelegramConfigStore(dir);
   assert.equal(await reloaded.getToken(), '999999:PLAIN_FALLBACK_TOKEN');
 });
+
+test('telegram-config persiste e limpa configuração de grupo de tópicos (forumChatId e autoTopics)', async t => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = createTelegramConfigStore(dir);
+  const initial = await store.getPublicConfig();
+  assert.equal(initial.forumChatId, null);
+  assert.equal(initial.forumChatTitle, '');
+  assert.equal(initial.autoTopics, true);
+
+  const saved = await store.updateConfig({
+    forumChatId: -1001234567890,
+    forumChatTitle: 'Agent Arsenal Fórum',
+    autoTopics: false,
+  });
+  assert.equal(saved.forumChatId, -1001234567890);
+  assert.equal(saved.forumChatTitle, 'Agent Arsenal Fórum');
+  assert.equal(saved.autoTopics, false);
+
+  const reloaded = createTelegramConfigStore(dir);
+  const loaded = await reloaded.getPublicConfig();
+  assert.equal(loaded.forumChatId, -1001234567890);
+  assert.equal(loaded.forumChatTitle, 'Agent Arsenal Fórum');
+  assert.equal(loaded.autoTopics, false);
+
+  const cleared = await reloaded.updateConfig({ forumChatId: null, autoTopics: true });
+  assert.equal(cleared.forumChatId, null);
+  assert.equal(cleared.forumChatTitle, '');
+  assert.equal(cleared.autoTopics, true);
+});

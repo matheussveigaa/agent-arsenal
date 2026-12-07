@@ -1,4 +1,14 @@
 const MAX_TELEGRAM_LENGTH = 3900;
+const PT_BR_PERCENT = new Intl.NumberFormat('pt-BR', { style: 'percent', maximumFractionDigits: 1 });
+const PT_BR_DATE_TIME = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+const CLAUDE_LIMIT_WINDOWS = {
+  five_hour: '5 horas',
+  seven_day: '7 dias',
+  seven_day_opus: '7 dias · Opus',
+  seven_day_sonnet: '7 dias · Sonnet',
+  seven_day_fable: '7 dias · Fable',
+  overage: 'Uso adicional',
+};
 
 function escapeHtml(text) {
   return String(text ?? '')
@@ -172,25 +182,98 @@ function formatQuestionMessage(question) {
   return lines.join('\n');
 }
 
-function formatUsageMessage(usage, limits) {
+function parseResetDate(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const ms = value < 1e11 ? value * 1000 : value;
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (!Number.isFinite(numeric) || numeric <= 0) return null;
+      const ms = numeric < 1e11 ? numeric * 1000 : numeric;
+      const date = new Date(ms);
+      return Number.isNaN(date.getTime()) ? null : date;
+    }
+    const parsed = Date.parse(trimmed);
+    if (!Number.isNaN(parsed)) {
+      const date = new Date(parsed);
+      return Number.isNaN(date.getTime()) ? null : date;
+    }
+  }
+  return null;
+}
+
+function formatResetDate(value, options = undefined) {
+  if (value === null || value === undefined || value === '') return '';
+  const date = parseResetDate(value);
+  if (!date) {
+    return typeof value === 'string' && value.trim() ? value.trim() : '';
+  }
+  const timeZone = options?.timeZone;
+  const formatter = timeZone
+    ? new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short', timeZone })
+    : PT_BR_DATE_TIME;
+  return formatter.format(date);
+}
+
+function formatLimitLabel(win) {
+  if (win.label) return String(win.label);
+  const id = typeof win.id === 'string' ? win.id : '';
+  const name = typeof win.name === 'string' && win.name.trim() ? win.name.trim() : '';
+  const minutes = Number.isFinite(win.minutes) && win.minutes > 0 ? win.minutes : undefined;
+  if (!id && !minutes && !win.monthly) return name || 'Janela';
+  let period = CLAUDE_LIMIT_WINDOWS[id] ?? (id.endsWith(':secondary') ? 'Janela secundária' : 'Janela principal');
+  if (win.monthly) period = 'Limite mensal';
+  else if (minutes) {
+    if (minutes % 1440 === 0) period = `${minutes / 1440} dias`;
+    else if (minutes % 60 === 0) period = `${minutes / 60} horas`;
+    else period = `${minutes} min`;
+  } else if (id && !id.includes(':') && !(id in CLAUDE_LIMIT_WINDOWS)) {
+    period = 'Limite do plano';
+  }
+  return name ? `${period} · ${name}` : period;
+}
+
+function formatUsageMessage(usage, limits, options = undefined) {
   const lines = ['📊 <b>Uso e limites da sessão</b>'];
+  const tokenLines = [];
   if (usage) {
-    if (usage.total !== undefined) lines.push(`• Total de tokens: <code>${escapeHtml(usage.total)}</code>`);
-    if (usage.current !== undefined) lines.push(`• Contexto atual: <code>${escapeHtml(usage.current)}</code>`);
-    if (usage.input !== undefined) lines.push(`• Entrada: <code>${escapeHtml(usage.input)}</code>`);
-    if (usage.output !== undefined) lines.push(`• Saída: <code>${escapeHtml(usage.output)}</code>`);
+    if (usage.total !== undefined) tokenLines.push(`• Total de tokens: <code>${escapeHtml(usage.total)}</code>`);
+    if (usage.current !== undefined) tokenLines.push(`• Contexto atual: <code>${escapeHtml(usage.current)}</code>`);
+    if (usage.input !== undefined) tokenLines.push(`• Entrada: <code>${escapeHtml(usage.input)}</code>`);
+    if (usage.output !== undefined) tokenLines.push(`• Saída: <code>${escapeHtml(usage.output)}</code>`);
+  }
+  if (tokenLines.length) {
+    lines.push(...tokenLines);
   } else {
     lines.push('• Nenhum dado de tokens registrado ainda.');
   }
   if (Array.isArray(limits) && limits.length) {
     lines.push('\n<b>Janelas de limite:</b>');
     for (const win of limits) {
-      const label = win.label || win.name || win.id || 'Janela';
-      const used = win.usedPercent !== undefined ? `${Math.round(win.usedPercent)}% usado`
-        : win.remainingPercent !== undefined ? `${Math.round(win.remainingPercent)}% restante`
-          : '';
-      const reset = win.resetsAt ? ` (reset: ${win.resetsAt})` : '';
-      lines.push(`• ${escapeHtml(label)}: ${escapeHtml(used)}${escapeHtml(reset)}`);
+      if (!win || typeof win !== 'object') continue;
+      const label = formatLimitLabel(win);
+      const used = Number.isFinite(win.usedPercent)
+        ? `${Math.round(win.usedPercent)}% usado`
+        : Number.isFinite(win.remaining)
+          ? `${PT_BR_PERCENT.format(win.remaining / 100)} restante`
+          : Number.isFinite(win.remainingPercent)
+            ? `${PT_BR_PERCENT.format(win.remainingPercent / 100)} restante`
+            : '';
+      const resetDate = formatResetDate(win.resetsAt, options);
+      const details = [];
+      if (used) details.push(used);
+      if (resetDate) details.push(used ? `(renova em ${resetDate})` : `renova em ${resetDate}`);
+      lines.push(`• ${escapeHtml(label)}${details.length ? `: ${escapeHtml(details.join(' '))}` : ''}`);
     }
   }
   return lines.join('\n');
@@ -244,5 +327,7 @@ module.exports = {
   formatApprovalMessage,
   formatQuestionMessage,
   formatUsageMessage,
+  formatResetDate,
+  formatLimitLabel,
   formatStatusMessage,
 };
