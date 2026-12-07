@@ -68,6 +68,16 @@ const { pause, waitFor, client } = require('./helpers.cjs');
     await waitFor(() => app.run('document.querySelector(".agent-children .agent-open")?.textContent.includes("gpt-6-luna") && document.querySelector(".agent-children .agent-open")?.textContent.includes("medium")'));
     assert.equal(await app.run('document.querySelector(".terminal-head h2 span").textContent'), '1');
     assert.equal(await app.run('document.querySelectorAll(".terminal-session-groups .terminal-tab-select").length'), 1);
+    const closeMetrics = await app.run(`(() => {
+      const btn = document.querySelector('.terminal-session-groups .terminal-tab-close');
+      const svg = btn?.querySelector('svg');
+      const style = btn ? getComputedStyle(btn) : null;
+      const rect = svg ? svg.getBoundingClientRect() : null;
+      return { paddingLeft: style?.paddingLeft, paddingRight: style?.paddingRight, width: rect?.width ?? 0, height: rect?.height ?? 0 };
+    })()`);
+    assert.equal(closeMetrics.paddingLeft, '0px');
+    assert.equal(closeMetrics.paddingRight, '0px');
+    assert.ok(closeMetrics.width >= 12 && closeMetrics.height >= 12, `ícone de fechar aba ficou esmagado: ${JSON.stringify(closeMetrics)}`);
     assert.equal(await app.run('document.querySelector(".terminal-session-members button[aria-pressed=true] .terminal-session-task").textContent'), 'Liste os arquivos do README');
     await app.run('document.querySelector(".terminal-session-members button").click()');
     assert.equal(await app.run('document.querySelector(".terminal-session-members button[aria-pressed=true]").textContent'), 'Orquestrador');

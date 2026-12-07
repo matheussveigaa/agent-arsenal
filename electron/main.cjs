@@ -24,11 +24,14 @@ const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary }
 const { createSessionController } = require('./services/session-controller.cjs');
 const { createTelegramConfigStore } = require('./services/telegram-config.cjs');
 const { createTelegramBotService } = require('./services/telegram-bot.cjs');
+const { createTelemetryHistoryStore } = require('./services/telemetry-history.cjs');
+const { createTelemetryService } = require('./services/telemetry.cjs');
 const { registerProjectsIpc } = require('./ipc/projects.ipc.cjs');
 const { registerWorkspaceIpc } = require('./ipc/workspace.ipc.cjs');
 const { registerContextsIpc } = require('./ipc/contexts.ipc.cjs');
 const { registerWorkflowsIpc } = require('./ipc/workflows.ipc.cjs');
 const { registerTelegramIpc } = require('./ipc/telegram.ipc.cjs');
+const { registerTelemetryIpc } = require('./ipc/telemetry.ipc.cjs');
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.agentarsenal.desktop');
 const windowIcon = path.join(__dirname, process.platform === 'win32' ? '../resources/icon.ico' : '../resources/icon-512.png');
@@ -40,6 +43,7 @@ let quitReady = false;
 const projectStore = () => projects ??= createProjectStore(app.getPath('userData'));
 const commandApprovals = createCommandApprovals(app.getPath('userData'));
 const workflowStore = createWorkflowStore(app.getPath('userData'));
+const telemetryHistory = createTelemetryHistoryStore(app.getPath('userData'));
 const drivers = createDrivers();
 let controller;
 const emit = event => {
@@ -265,6 +269,7 @@ registerContextsIpc(ipcMain, {
   withoutMemoryWatcher,
   contextChanged,
   handoffPrompt,
+  telemetryHistory,
 });
 
 registerWorkflowsIpc(ipcMain, { workflowStore });
@@ -275,6 +280,7 @@ controller = createSessionController({
   registry,
   workflowStore,
   projectStore,
+  telemetryHistory,
   activeMemoryRuns,
   deletingSessions,
   getProject: () => project,
@@ -296,6 +302,76 @@ const telegramBotService = createTelegramBotService({
   controller,
 });
 registerTelegramIpc(ipcMain, { configStore: telegramConfigStore, botService: telegramBotService, drivers });
+
+async function probeProviderLimits(driverId) {
+  if (shuttingDown || (driverId !== 'codex' && driverId !== 'antigravity')) return [];
+  const driver = Object.hasOwn(drivers, driverId) ? drivers[driverId] : null;
+  if (!driver) return [];
+  const binary = await driver.detectBinaryPath().catch(() => null);
+  if (!binary) return [];
+  let command = binary;
+  let prefix = [];
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
+    try {
+      const shim = await driver.getNpmShimInvocation(binary, []);
+      command = shim.command;
+      prefix = shim.commandArgs;
+    } catch { return []; }
+  }
+  const cwd = project && fs.existsSync(project) ? project : app.getPath('userData');
+  const agy = driver.id === 'antigravity';
+  const adapter = agy ? {
+    start() {},
+    receive(reply, io) {
+      if (reply.status === 'SUCCESS') {
+        io.limits(antigravityLimits(reply), true);
+        io.finish(0);
+      } else io.finish(1);
+      return true;
+    },
+  } : {
+    start: io => io.send(codexInitializeRequest()),
+    receive(reply, io) {
+      if (reply.id === 1 && reply.result) {
+        io.send({ method: 'initialized' });
+        io.send({ id: 2, method: 'account/rateLimits/read' });
+      } else if (reply.id === 2) {
+        if (reply.result) io.limits(codexLimits(reply.result), true);
+        io.finish(0);
+      } else if (reply.id === 1) io.finish(1);
+      return true;
+    },
+  };
+  return new Promise(resolve => {
+    let latest = [];
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      resolve(latest);
+    };
+    const probe = startWorker(command, [...prefix, ...(agy ? antigravityQuotaArgs : ['app-server'])], cwd, driver, adapter);
+    const timeout = setTimeout(() => { probe.kill(); done(); }, 15000);
+    probe.onLimits((windows, replace) => {
+      latest = mergeLimits(latest, windows, replace);
+    });
+    probe.onExit(done);
+  });
+}
+
+const telemetryService = createTelemetryService({
+  userDataDir: app.getPath('userData'),
+  drivers,
+  sessions,
+  projectStore,
+  getProject: () => project,
+  getProjectMemory: () => projectMemory,
+  telemetryHistory,
+  getAppMetrics: () => app.getAppMetrics(),
+  probeProviderLimits,
+});
+registerTelemetryIpc(ipcMain, { telemetryService, shell, getWindow: () => window });
 
 ipcMain.handle('agent:conversation', (_, expected, contextId, id, before) => controller.readConversation(expected, contextId, id, before));
 
@@ -408,8 +484,12 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   const previousUsage = tokenSnapshot(restore?.previous.usage);
   const nativeAntigravity = !background && !integrated && driver.id === 'antigravity';
   const resumeNativeUsage = nativeAntigravity && nativeResume && !restore?.previous.integrated;
-  const usage = { total: integrated || resumeNativeUsage ? previousUsage.total : undefined, current: integrated ? previousUsage.current : undefined,
-    nativeTotal: nativeResume ? previousUsage.nativeTotal : undefined };
+  const usage = {
+    total: integrated || resumeNativeUsage ? previousUsage.total : undefined,
+    current: integrated ? previousUsage.current : undefined,
+    nativeTotal: nativeResume ? previousUsage.nativeTotal : undefined,
+    ...((integrated || resumeNativeUsage) && previousUsage.byProvider ? { byProvider: previousUsage.byProvider } : {}),
+  };
   const previousConversation = integrated && restore
     ? await memory.readConversation(contextStorage, context.id, id).catch(error => {
       console.warn('Conversation history:', error.message);
@@ -547,11 +627,21 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   const updated = () => emit({ type: 'conversation-changed', id });
   function updateLimits(windows, replace) {
     record.limits = mergeLimits(record.limits, windows, replace);
+    if (record.limits?.length) {
+      void telemetryHistory.recordLimits(record.driver, record.limits).catch(error => console.warn('Telemetry limits:', error.message));
+    }
     updated();
   }
   terminal.onLimits?.(updateLimits);
   function updateUsage(value) {
-    record.usage = background ? { ...value, total: value.current ?? value.nativeTotal } : value;
+    if (background) {
+      const total = value.current ?? value.nativeTotal;
+      record.usage = { ...value, total, ...(total !== undefined ? { byProvider: { [record.driver]: total } } : {}) };
+    } else if (!integrated && value.total !== undefined && !value.byProvider) {
+      record.usage = { ...value, byProvider: { [record.driver]: value.total } };
+    } else {
+      record.usage = value;
+    }
     record.logTimer ??= setTimeout(() => void record.saveOutput(), 750);
     updated();
   }

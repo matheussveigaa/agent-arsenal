@@ -138,6 +138,35 @@ function run(prompt, resumed, images = []) {
     issue('Repasse do teste recebido');
     return;
   }
+  if (/^question-test$/m.test(prompt)) {
+    const question = {
+      id: 'q0',
+      question: 'Qual modo preferido?',
+      isOther: true,
+      options: [
+        { label: 'Agrupado', description: 'Uma mensagem editável' },
+        { label: 'Silencioso', description: 'Sem avisos' },
+      ],
+    };
+    if (rpc) {
+      send({ id: 'question', method: 'item/tool/requestUserInput', params: { threadId, turnId, questions: [question] } });
+    } else {
+      send({ type: 'control_request', request_id: 'question', request: {
+        subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [question] },
+      } });
+    }
+    answerQuestion = value => {
+      const summary = `Resposta recebida: ${JSON.stringify(value)}`;
+      if (rpc) {
+        send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'message', type: 'agentMessage', text: summary } } });
+        send({ method: 'turn/completed', params: { threadId, turnId, turn: { id: turnId, status: 'completed' } } });
+      } else {
+        send({ type: 'assistant', message: { content: [{ type: 'text', text: summary }] } });
+        send({ type: 'result', subtype: 'success', is_error: false, session_id: threadId, result: summary });
+      }
+    };
+    return;
+  }
   if (prompt.includes('chat-interaction')) {
     const text = 'Resposta em partes';
     const question = { id: 'format', question: 'Qual formato?', header: 'Formato',
@@ -199,21 +228,33 @@ function run(prompt, resumed, images = []) {
   }
   const approvalTest = prompt.match(/^approval-test (.+)$/m);
   if (approvalTest) {
-    const { command, variant } = JSON.parse(approvalTest[1]);
-    waiting = allowed => issue(allowed ? 'Permission granted' : 'Permission denied');
-    if (rpc) {
-      const params = { threadId, turnId, command, cwd: process.cwd() };
-      if (variant === 'extra' && experimentalApi) params.additionalPermissions = { network: { enabled: true } };
-      if (variant === 'network') params.networkApprovalContext = { host: 'example.invalid', protocol: 'https' };
-      if (variant === 'human') params.kind = 'humanCommand';
-      send({ id: 'permission-1', method: 'item/commandExecution/requestApproval', params });
-    } else {
-      const input = { command };
-      if (variant === 'extra') input.dangerouslyDisableSandbox = true;
-      send({ type: 'control_request', request_id: 'permission-1', request: {
-        subtype: 'can_use_tool', tool_name: variant === 'edit' ? 'Edit' : 'Bash', input,
-      } });
-    }
+    const { command, variant, count = 1 } = JSON.parse(approvalTest[1]);
+    let remaining = Math.max(1, Number(count) || 1);
+    const askPermission = () => {
+      waiting = allowed => {
+        if (!allowed) {
+          issue('Permission denied');
+          return;
+        }
+        remaining -= 1;
+        if (remaining > 0) askPermission();
+        else issue('Permission granted');
+      };
+      if (rpc) {
+        const params = { threadId, turnId, command, cwd: process.cwd() };
+        if (variant === 'extra' && experimentalApi) params.additionalPermissions = { network: { enabled: true } };
+        if (variant === 'network') params.networkApprovalContext = { host: 'example.invalid', protocol: 'https' };
+        if (variant === 'human') params.kind = 'humanCommand';
+        send({ id: 'permission-1', method: 'item/commandExecution/requestApproval', params });
+      } else {
+        const input = { command };
+        if (variant === 'extra') input.dangerouslyDisableSandbox = true;
+        send({ type: 'control_request', request_id: 'permission-1', request: {
+          subtype: 'can_use_tool', tool_name: variant === 'edit' ? 'Edit' : 'Bash', input,
+        } });
+      }
+    };
+    askPermission();
     return;
   }
   if (prompt.includes('Assimile o contexto da sessão anterior')) {
@@ -327,6 +368,68 @@ if (rpc || stream) {
       send({ id: event.id, result: { rateLimits: { limitId: 'codex',
         primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 2000000000 },
         secondary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: 2000000000 } } } });
+    }
+    if (event.method === 'model/list') {
+      send({
+        id: event.id,
+        result: {
+          data: [
+            {
+              model: 'gpt-6.2-sol',
+              displayName: 'GPT-6.2 Sol',
+              isDefault: true,
+              defaultReasoningEffort: 'medium',
+              supportedReasoningEfforts: [
+                { reasoningEffort: 'low' },
+                { reasoningEffort: 'medium' },
+                { reasoningEffort: 'high' },
+                { reasoningEffort: 'xhigh' },
+              ],
+            },
+            {
+              model: 'gpt-6-luna',
+              displayName: 'GPT-6 Luna',
+              isDefault: false,
+              defaultReasoningEffort: 'low',
+              supportedReasoningEfforts: [
+                { reasoningEffort: 'minimal' },
+                { reasoningEffort: 'low' },
+                { reasoningEffort: 'medium' },
+                { reasoningEffort: 'high' },
+              ],
+            },
+          ],
+        },
+      });
+    }
+    if (event.type === 'control_request' && event.request?.subtype === 'initialize') {
+      send({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: event.request_id,
+          response: {
+            models: [
+              {
+                value: 'default',
+                displayName: 'Default (Sonnet)',
+                resolvedModel: 'claude-sonnet-test',
+                supportedEffortLevels: ['low', 'medium', 'high', 'max'],
+              },
+              {
+                value: 'claude-sonnet-test',
+                displayName: 'Claude Sonnet',
+                supportedEffortLevels: ['low', 'medium', 'high', 'max'],
+              },
+              {
+                value: 'claude-haiku-test',
+                displayName: 'Claude Haiku',
+                supportedEffortLevels: ['low', 'medium', 'high'],
+              },
+            ],
+          },
+        },
+      });
     }
     if (event.method === 'thread/start' || event.method === 'thread/resume') {
       model = event.params.model;

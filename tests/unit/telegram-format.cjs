@@ -7,10 +7,18 @@ const {
   splitMarkdownForTelegram,
   formatPreviewText,
   formatApprovalMessage,
+  parseAutoApprovalNotice,
+  formatAutoApprovalSummary,
+  normalizeQuestionPrompts,
   formatQuestionMessage,
   formatUsageMessage,
   formatResetDate,
   formatLimitLabel,
+  formatEffortLabel,
+  parseEffortInput,
+  resolveModelEfforts,
+  getSessionModelInfo,
+  formatSessionIndicator,
   formatStatusMessage,
 } = require('../../electron/services/telegram-format.cjs');
 const { claudeLimits, codexLimits, antigravityLimits } = require('../../electron/providers/usage.cjs');
@@ -58,6 +66,9 @@ test('formatadores de status, aprovação, pergunta, preview e uso geram HTML v�
     pendingSkills: [{ name: 'Revisão' }],
   });
   assert.ok(status.includes('Claude Code'));
+  assert.ok(status.includes('Provedor:</b> Claude Code'));
+  assert.ok(status.includes('Modelo:</b> <code>sonnet</code>'));
+  assert.ok(status.includes('Esforço:</b> Alto'));
   assert.ok(status.includes('main...origin/main'));
   assert.ok(status.includes('M src/app.tsx'));
   assert.ok(status.includes('Autônomo: ON'));
@@ -141,4 +152,140 @@ test('formatUsageMessage formata limites e datas de renovação com paridade par
   assert.equal(formatLimitLabel(providerLimits.claude[0]), '5 horas');
   assert.equal(formatLimitLabel(providerLimits.codex[0]), '5 horas');
   assert.equal(formatLimitLabel(providerLimits.antigravity[0]), '5 horas · Gemini Models');
+});
+
+test('parseAutoApprovalNotice e formatAutoApprovalSummary reconhecem e resumem aprovações automáticas', () => {
+  assert.deepEqual(
+    parseAutoApprovalNotice('Permissão aprovada automaticamente pelo modo autônomo · Executar comando'),
+    { source: 'autonomous', label: 'Executar comando' },
+  );
+  assert.deepEqual(
+    parseAutoApprovalNotice('Permissão aprovada automaticamente pelo modo autônomo'),
+    { source: 'autonomous', label: '' },
+  );
+  assert.deepEqual(
+    parseAutoApprovalNotice('Comando aprovado automaticamente pelo histórico do Agent Arsenal.\nnpm test'),
+    { source: 'history', label: 'npm test' },
+  );
+  assert.equal(parseAutoApprovalNotice('Skills aplicadas · Code Review'), null);
+  assert.equal(parseAutoApprovalNotice('Execução interrompida.'), null);
+  assert.equal(parseAutoApprovalNotice(''), null);
+
+  assert.equal(
+    formatAutoApprovalSummary({ autonomousCount: 1, historyCount: 0 }),
+    'ℹ️ <b>1 permissão aprovada automaticamente</b> (modo autônomo)',
+  );
+  assert.equal(
+    formatAutoApprovalSummary({ autonomousCount: 5, historyCount: 0 }),
+    'ℹ️ <b>5 permissões aprovadas automaticamente</b> (modo autônomo)',
+  );
+  assert.equal(
+    formatAutoApprovalSummary({ autonomousCount: 0, historyCount: 1 }),
+    'ℹ️ <b>1 comando aprovado automaticamente</b> (histórico)',
+  );
+  assert.equal(
+    formatAutoApprovalSummary({ autonomousCount: 0, historyCount: 3 }),
+    'ℹ️ <b>3 comandos aprovados automaticamente</b> (histórico)',
+  );
+  assert.equal(
+    formatAutoApprovalSummary({ autonomousCount: 2, historyCount: 1 }),
+    'ℹ️ <b>3 permissões aprovadas automaticamente</b> (2 modo autônomo, 1 histórico)',
+  );
+  assert.equal(formatAutoApprovalSummary({ autonomousCount: 0, historyCount: 0 }), '');
+});
+
+test('normalizeQuestionPrompts e formatQuestionMessage suportam formato prompts (única, múltipla e em etapas)', () => {
+  const question = {
+    id: 'q-prompts',
+    prompts: [
+      {
+        key: 'q0',
+        header: 'Telegram',
+        text: 'Como devem aparecer os avisos?',
+        multiple: false,
+        custom: true,
+        secret: false,
+        options: [
+          { label: 'Agrupado', description: 'Uma mensagem editável' },
+          { label: 'Silencioso' },
+        ],
+      },
+      {
+        key: 'q1',
+        text: 'Quais canais?',
+        multiple: true,
+        custom: true,
+        secret: false,
+        options: [{ label: 'Desktop' }, { label: 'Telegram' }],
+      },
+    ],
+  };
+
+  const normalized = normalizeQuestionPrompts(question);
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[0].text, 'Como devem aparecer os avisos?');
+  assert.equal(normalized[0].options.length, 2);
+  assert.equal(normalized[1].multiple, true);
+
+  const step0 = formatQuestionMessage(question, 0);
+  assert.ok(step0.includes('(1/2)'));
+  assert.ok(step0.includes('[Telegram]'));
+  assert.ok(step0.includes('Como devem aparecer os avisos?'));
+  assert.ok(step0.includes('1. Agrupado — Uma mensagem editável'));
+  assert.ok(step0.includes('2. Silencioso'));
+  assert.ok(!step0.includes('Quais canais?'));
+
+  const step1 = formatQuestionMessage(question, 1);
+  assert.ok(step1.includes('(2/2)'));
+  assert.ok(step1.includes('Quais canais?'));
+  assert.ok(step1.includes('Selecione uma ou mais opções'));
+});
+
+test('formatEffortLabel, parseEffortInput, resolveModelEfforts e formatSessionIndicator funcionam para todos os provedores', () => {
+  assert.equal(formatEffortLabel(undefined), 'Padrão');
+  assert.equal(formatEffortLabel('low'), 'Baixo');
+  assert.equal(formatEffortLabel('medium'), 'Médio');
+  assert.equal(formatEffortLabel('high'), 'Alto');
+  assert.equal(formatEffortLabel('xhigh'), 'Muito alto');
+  assert.equal(formatEffortLabel('max'), 'Máximo');
+  assert.equal(formatEffortLabel('minimal'), 'Mínimo');
+  assert.equal(formatEffortLabel('ultra'), 'Ultra');
+
+  assert.deepEqual(parseEffortInput('high'), { matched: true, effort: 'high' });
+  assert.deepEqual(parseEffortInput('Alto'), { matched: true, effort: 'high' });
+  assert.deepEqual(parseEffortInput('médio'), { matched: true, effort: 'medium' });
+  assert.deepEqual(parseEffortInput('padrão'), { matched: true, effort: undefined });
+  assert.deepEqual(parseEffortInput('default'), { matched: true, effort: undefined });
+  assert.deepEqual(parseEffortInput('unknown-val'), { matched: false });
+
+  // Codex aceita none/minimal/ultra; Claude e Antigravity filtram esses níveis
+  assert.deepEqual(resolveModelEfforts({ efforts: ['minimal', 'low', 'high', 'ultra'] }, 'codex'), ['minimal', 'low', 'high', 'ultra']);
+  assert.deepEqual(resolveModelEfforts({ efforts: ['minimal', 'low', 'high', 'ultra'] }, 'claude'), ['low', 'high']);
+  assert.deepEqual(resolveModelEfforts({ efforts: ['low', 'high'] }, 'antigravity'), ['low', 'high']);
+  assert.deepEqual(resolveModelEfforts({ efforts: [] }, 'claude'), []);
+  assert.ok(resolveModelEfforts(undefined, 'codex').includes('minimal'));
+  assert.ok(!resolveModelEfforts(undefined, 'claude').includes('minimal'));
+
+  const drivers = {
+    claude: { id: 'claude', displayName: 'Claude Code' },
+    codex: { id: 'codex', displayName: 'OpenAI Codex' },
+    antigravity: { id: 'antigravity', displayName: 'Antigravity' },
+  };
+
+  const claudeInfo = getSessionModelInfo({
+    driver: 'claude',
+    state: { configuration: { model: 'default', effort: 'high' }, effective: { model: 'claude-sonnet-4-6' } },
+  }, drivers);
+  assert.equal(claudeInfo.provider, 'Claude Code');
+  assert.equal(claudeInfo.model, 'claude-sonnet-4-6');
+  assert.equal(claudeInfo.effortLabel, 'Alto');
+
+  const indicator = formatSessionIndicator({
+    driver: 'antigravity',
+    name: 'Antigravity',
+    state: { configuration: { model: 'gemini-pro', effort: 'low' } },
+  }, drivers);
+  assert.ok(indicator.includes('Antigravity'));
+  assert.ok(indicator.includes('<code>gemini-pro</code>'));
+  assert.ok(indicator.includes('Esforço: <b>Baixo</b>'));
 });

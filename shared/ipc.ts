@@ -3,6 +3,7 @@ import type { CliDiagnostic } from '../src/features/orchestrator/cli-diagnostics
 import type { GitOriginalResult, WorkspaceDirResult, WorkspaceEntry, WorkspaceFileResult } from '../src/features/code-viewer/code-viewer';
 import type { AgentArchive, ContextMemory, ContextSummary, MemoryAction, TrashItem } from '../src/features/contexts/contexts';
 import type { ChatSkillRef, ComposerDraft, Conversation, ConversationPreview, SessionActivity } from '../src/features/orchestrator/orchestrator';
+import type { ProviderLimit } from '../src/features/orchestrator/conversation-usage';
 import type { ProjectItem } from '../src/features/projects/projects';
 import type { HarnessModel, SessionModel } from '../src/features/orchestrator/session-models';
 import type { SpecProject } from '../src/features/specifications/specifications';
@@ -78,6 +79,138 @@ export interface TelegramConfigPatch {
   forumChatId?: number | null;
   forumChatTitle?: string;
   autoTopics?: boolean;
+}
+
+export interface TelemetryProcessInfo {
+  pid: number;
+  type: string;
+  name?: string;
+  memoryBytes: number;
+  peakMemoryBytes?: number;
+  privateBytes?: number;
+  cpuPercent: number;
+}
+
+export interface TelemetryActiveSession {
+  id: string;
+  driver: string;
+  providerName: string;
+  mode: string;
+  integrated: boolean;
+  project: string;
+  contextId: string;
+  task: string;
+  running: boolean;
+  bufferBytes: number;
+  childPids: number[];
+  childMemoryBytes: number | null;
+  tokens: number;
+}
+
+export interface TelemetryMemory {
+  collectedAt: number;
+  appTotalBytes: number;
+  childProcessesBytes: number;
+  combinedAppBytes: number;
+  mainHeapUsedBytes: number;
+  mainHeapTotalBytes: number;
+  mainRssBytes: number;
+  systemTotalBytes: number;
+  systemFreeBytes: number;
+  systemUsedBytes: number;
+  appSharePercent: number;
+  cpuCount: number;
+  uptimeSeconds: number;
+  processes: TelemetryProcessInfo[];
+  activeSessions: TelemetryActiveSession[];
+}
+
+export interface TelemetryModelUsage {
+  model: string;
+  tokens: number;
+  sessions: number;
+}
+
+export interface TelemetryProjectUsage {
+  projectKey: string;
+  projectName: string;
+  projectPath: string | null;
+  tokens: number;
+  sessions: number;
+}
+
+export interface TelemetryProviderUsage {
+  id: string;
+  displayName: string;
+  cli: string;
+  available: boolean;
+  binaryPath: string | null;
+  totalTokens: number;
+  activeTokens: number;
+  archivedTokens: number;
+  totalSessions: number;
+  activeSessions: number;
+  orchestratorSessions: number;
+  subagentSessions: number;
+  lastUsedAt: string | null;
+  models: TelemetryModelUsage[];
+  byProject: TelemetryProjectUsage[];
+  limits: ProviderLimit[];
+  canProbeLimits: boolean;
+}
+
+export interface TelemetryStorageEntry {
+  id: string;
+  label: string;
+  description: string;
+  path: string;
+  kind: 'directory' | 'file';
+  exists: boolean;
+  sizeBytes: number;
+  fileCount: number;
+  openable: boolean;
+}
+
+export interface TelemetryProjectStorage {
+  storageKey: string;
+  projectName: string;
+  projectPath: string | null;
+  storagePath: string;
+  isSelected: boolean;
+  isCataloged: boolean;
+  sizeBytes: number;
+  fileCount: number;
+  contextsCount: number;
+  sessionsCount: number;
+  handoffsCount: number;
+  trashSizeBytes: number;
+  trashCount: number;
+}
+
+export interface TelemetryDisk {
+  userDataPath: string;
+  contextMemoryPath: string;
+  currentProjectPath: string | null;
+  currentProjectMemoryPath: string | null;
+  personalSkillsPath: string;
+  totalUserDataBytes: number;
+  totalUserDataFiles: number;
+  contextMemoryBytes: number;
+  appConfigBytes: number;
+  githubSkillsBytes: number;
+  electronCacheBytes: number;
+  personalSkillsBytes: number;
+  locations: TelemetryStorageEntry[];
+  projects: TelemetryProjectStorage[];
+}
+
+export interface TelemetrySnapshot {
+  collectedAt: number;
+  memory: TelemetryMemory;
+  providers: TelemetryProviderUsage[];
+  totalTokensAllProviders: number;
+  totalSessionsAllProviders: number;
+  disk: TelemetryDisk;
 }
 
 export interface ArsenalEvent {
@@ -187,6 +320,11 @@ export interface ArsenalApi {
   telegramSave(patch: TelegramConfigPatch): Promise<TelegramState>;
   telegramCreatePairCode(): Promise<TelegramState>;
   telegramRemoveUser(userId: number): Promise<TelegramState>;
+
+  // Telemetria e armazenamento
+  telemetrySnapshot(): Promise<TelemetrySnapshot>;
+  telemetryRefreshLimits(): Promise<TelemetrySnapshot>;
+  telemetryOpenPath(targetPath: string): Promise<void>;
 
   // Eventos do processo principal
   onEvent(fn: (event: ArsenalEvent) => void): () => void;

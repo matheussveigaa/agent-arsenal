@@ -13,7 +13,8 @@
     "test:unit": "node tests/run-unit.cjs",
     "test:e2e": "node tests/run-e2e.cjs",
     "dist": "npm run build && electron-builder",
-    "dist:linux": "npm run build && electron-builder --linux AppImage"
+    "dist:linux": "npm run build && electron-builder --linux AppImage && node scripts/build-linux-installer.cjs",
+    "dist:linux:installer": "node scripts/build-linux-installer.cjs"
   },
   "dependencies": {
     "@fission-ai/openspec": "2.3.0",

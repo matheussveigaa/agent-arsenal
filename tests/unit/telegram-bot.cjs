@@ -56,6 +56,14 @@ function createMockBotFactory(calls, options = {}) {
       if (method === 'editForumTopic') {
         return { ok: true, result: true };
       }
+      if (method === 'editMessageText' && options.failEditMessageText) {
+        const err = typeof options.failEditMessageText === 'function'
+          ? options.failEditMessageText(payload)
+          : options.failEditMessageText;
+        if (err) {
+          return { ok: false, error_code: 400, description: String(err) };
+        }
+      }
       if (method === 'sendMessage' || method === 'sendDocument') {
         msgId += 1;
         return { ok: true, result: { message_id: msgId, chat: { id: payload.chat_id, type: 'private' }, date: 1, text: payload.text || '' } };
@@ -221,10 +229,21 @@ function createFakeController() {
       controller.emit({ type: 'conversation-changed', id });
     },
     refreshSessionLimits: () => calls.push(['refreshSessionLimits']),
-    harnessModels: async () => [{ id: 'model-a', label: 'Model A' }, { id: 'model-b', label: 'Model B' }],
+    harnessModels: async (_proj, driver) => (
+      driver === 'codex'
+        ? [
+            { id: 'gpt-main', label: 'GPT Main', efforts: ['minimal', 'low', 'medium', 'high', 'xhigh'], isDefault: true, defaultEffort: 'medium' },
+            { id: 'gpt-fast', label: 'GPT Fast', efforts: ['none', 'low', 'medium'], isDefault: false, defaultEffort: 'low' },
+          ]
+        : [
+            { id: 'model-a', label: 'Model A', efforts: ['low', 'medium', 'high', 'max'], isDefault: true, defaultEffort: 'medium' },
+            { id: 'model-b', label: 'Model B', efforts: ['low', 'high'], isDefault: false },
+            { id: 'model-no-effort', label: 'Model No Effort', efforts: [], isDefault: false },
+          ]
+    ),
     changeSessionModel: async (proj, ctxId, id, opts) => {
       const s = sessions.get(id);
-      s.state.configuration.model = opts.model;
+      s.state.configuration = { model: opts.model, effort: opts.effort };
       calls.push(['changeSessionModel', id, opts]);
     },
     changeSessionProvider: async (proj, ctxId, id, provider) => {
@@ -379,7 +398,7 @@ test('telegram-bot cria, renomeia e sincroniza tópicos automaticamente (/setfor
   const setCommandsCall = apiCalls.find(c => c.method === 'setMyCommands');
   assert.ok(setCommandsCall);
   assert.equal(setCommandsCall.payload.commands.length, BOT_COMMANDS.length);
-  for (const required of ['help', 'status', 'new', 'sessions', 'provider', 'model', 'setforum', 'unsetforum', 'pair']) {
+  for (const required of ['help', 'status', 'new', 'sessions', 'provider', 'model', 'effort', 'setforum', 'unsetforum', 'pair']) {
     assert.ok(setCommandsCall.payload.commands.some(c => c.command === required), `comando ausente em setMyCommands: ${required}`);
   }
 
@@ -570,4 +589,290 @@ test('telegram-bot normaliza tópico General (threadId 1), valida permissão can
   assert.ok(apiCalls.some(c => c.method === 'sendMessage' && c.payload.message_thread_id === 501 && c.payload.text.includes('Nova sessão')));
   const generalConfirm = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.message_thread_id === undefined).at(-1);
   assert.ok(generalConfirm.payload.text.includes('Tópico'));
+});
+
+test('telegram-bot agrupa avisos de aprovação automática em uma única mensagem editável por turno', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arsenal-tg-auto-group-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const configStore = createTelegramConfigStore(dir);
+  await configStore.updateConfig({ token: '123456:GROUP_TOKEN', enabled: true, defaultDriver: 'codex' });
+  await configStore.addUser({ id: 42, username: 'tester', name: 'Tester' });
+
+  const { controller, sessions } = createFakeController();
+  const apiCalls = [];
+  let failEditOnce = false;
+  const service = createTelegramBotService({
+    configStore,
+    controller,
+    createBot: createMockBotFactory(apiCalls, {
+      failEditMessageText: () => {
+        if (!failEditOnce) return null;
+        failEditOnce = false;
+        return 'Bad Request: message to edit not found';
+      },
+    }),
+    streamThrottleMs: 0,
+  });
+  const bot = await service.start({ polling: false });
+  t.after(() => service.stop());
+
+  // Criar sessão vinculada ao chat privado
+  await bot.handleUpdate(makeMessageUpdate(1, { chatId: 500, userId: 42, text: 'Execute as tarefas' }));
+  const sess = [...sessions.values()][0];
+  apiCalls.length = 0;
+
+  // 1. Três aprovações em rajada concorrente no mesmo turno (sem await entre eventos)
+  sess.history.push({ kind: 'notice', text: 'Permissão aprovada automaticamente pelo modo autônomo · Executar comando' });
+  const p1 = service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+  sess.history.push({ kind: 'notice', text: 'Permissão aprovada automaticamente pelo modo autônomo · Executar comando' });
+  const p2 = service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+  sess.history.push({ kind: 'notice', text: 'Permissão aprovada automaticamente pelo modo autônomo · Alterar arquivos' });
+  const p3 = service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+  await Promise.all([p1, p2, p3]);
+
+  // Um aviso comum no meio do turno continua sendo enviado separadamente
+  sess.history.push({ kind: 'notice', text: 'Skills aplicadas · Code Review' });
+  await service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+
+  // Mais uma aprovação automática ainda no mesmo turno (edita a mesma mensagem agrupada -> 4x)
+  sess.history.push({ kind: 'notice', text: 'Permissão aprovada automaticamente pelo modo autônomo · Autorizar ferramenta' });
+  await service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+
+  const autoSendsTurn1 = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.text.includes('automaticamente'));
+  assert.equal(autoSendsTurn1.length, 1, 'deve enviar apenas 1 mensagem de aprovação automática no turno');
+  const firstAutoMsgId = 101;
+  const editsTurn1 = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.message_id === firstAutoMsgId);
+  assert.ok(editsTurn1.length >= 1, 'deve atualizar a mesma mensagem via editMessageText');
+  assert.ok(editsTurn1.at(-1).payload.text.includes('4 permissões aprovadas automaticamente'));
+  assert.ok(apiCalls.some(c => c.method === 'sendMessage' && c.payload.text.includes('Skills aplicadas')));
+
+  // 2. Resposta do assistente encerra o turno atual
+  sess.history.push({ kind: 'assistant', text: 'Turno 1 concluído.' });
+  await service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+  assert.ok(apiCalls.some(c => c.method === 'sendMessage' && c.payload.text.includes('Turno 1 concluído.')));
+
+  // 3. Novo turno: cria uma nova mensagem editável e combina modo autônomo + histórico
+  const sendsBeforeTurn2 = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.text.includes('automaticamente')).length;
+  sess.history.push({ kind: 'user', text: 'Segundo turno' });
+  sess.history.push({ kind: 'notice', text: 'Permissão aprovada automaticamente pelo modo autônomo · Executar comando' });
+  await service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+  sess.history.push({ kind: 'notice', text: 'Comando aprovado automaticamente pelo histórico do Agent Arsenal.\nnpm test' });
+  await service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+
+  const autoSendsTurn2 = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.text.includes('automaticamente'));
+  assert.equal(autoSendsTurn2.length, sendsBeforeTurn2 + 1, 'novo turno deve iniciar nova mensagem agrupada');
+  const lastEditTurn2 = apiCalls.filter(c => c.method === 'editMessageText').at(-1);
+  assert.notEqual(lastEditTurn2.payload.message_id, firstAutoMsgId);
+  assert.ok(lastEditTurn2.payload.text.includes('2 permissões aprovadas automaticamente'));
+  assert.ok(lastEditTurn2.payload.text.includes('1 modo autônomo, 1 histórico'));
+
+  // 4. Fallback caso a mensagem anterior não possa ser editada (ex: apagada no Telegram)
+  failEditOnce = true;
+  const sendsBeforeFallback = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.text.includes('automaticamente')).length;
+  sess.history.push({ kind: 'notice', text: 'Permissão aprovada automaticamente pelo modo autônomo · Executar comando' });
+  await service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+  const autoSendsAfterFallback = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.text.includes('automaticamente'));
+  assert.equal(autoSendsAfterFallback.length, sendsBeforeFallback + 1);
+  assert.ok(autoSendsAfterFallback.at(-1).payload.text.includes('3 permissões aprovadas automaticamente'));
+});
+
+test('telegram-bot exibe opções inline para question.prompts (seleção única, múltipla e múltiplas perguntas)', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arsenal-tg-qprompts-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const configStore = createTelegramConfigStore(dir);
+  await configStore.updateConfig({ enabled: true, token: '999:qprompts', defaultDriver: 'antigravity' });
+  await configStore.addUser({ id: 42, username: 'dev', name: 'Dev' });
+
+  const { controller, sessions, calls: ctrlCalls } = createFakeController();
+  const apiCalls = [];
+  const service = createTelegramBotService({
+    configStore,
+    controller,
+    createBot: createMockBotFactory(apiCalls),
+    streamThrottleMs: 0,
+  });
+  const bot = await service.start({ polling: false });
+  t.after(() => service.stop());
+
+  await bot.handleUpdate(makeMessageUpdate(1, { chatId: 500, userId: 42, text: '/new antigravity' }));
+  const sess = [...sessions.values()][0];
+
+  // 1. Pergunta no formato canônico `prompts` com 2 etapas (1ª única, 2ª múltipla)
+  sess.state.questions = [{
+    id: 'q-canonical',
+    prompts: [
+      {
+        key: 'q0',
+        text: 'Como devem aparecer os avisos no Telegram?',
+        multiple: false,
+        custom: true,
+        secret: false,
+        options: [
+          { label: '(Recommended) Agrupar em 1 mensagem' },
+          { label: 'Mostrar apenas 1 vez' },
+        ],
+      },
+      {
+        key: 'q1',
+        text: 'Quais canais ativar?',
+        multiple: true,
+        custom: true,
+        secret: false,
+        options: [
+          { label: 'Desktop' },
+          { label: 'Telegram' },
+        ],
+      },
+    ],
+  }];
+  await service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+
+  const qMsg = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+  assert.ok(qMsg.payload.text.includes('Como devem aparecer os avisos no Telegram?'));
+  assert.ok(qMsg.payload.text.includes('(1/2)'));
+  const rowsStep0 = qMsg.payload.reply_markup.inline_keyboard;
+  assert.ok(rowsStep0[0][0].text.includes('1. (Recommended) Agrupar'));
+  assert.ok(rowsStep0[1][0].text.includes('2. Mostrar apenas 1 vez'));
+
+  // Clicar na 1ª opção avança para a 2ª pergunta (sem finalizar ainda)
+  await bot.handleUpdate(makeCallbackUpdate(2, { chatId: 500, userId: 42, data: rowsStep0[0][0].callback_data }));
+  assert.equal(ctrlCalls.some(c => c[0] === 'answerQuestion' && c[2] === 'q-canonical'), false);
+
+  const step1Edit = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  assert.ok(step1Edit.payload.text.includes('(2/2)'));
+  assert.ok(step1Edit.payload.text.includes('Quais canais ativar?'));
+  const rowsStep1 = step1Edit.payload.reply_markup.inline_keyboard;
+  assert.ok(rowsStep1[0][0].text.includes('1. Desktop'));
+  assert.ok(rowsStep1[1][0].text.includes('2. Telegram'));
+
+  // Selecionar 2 opções na 2ª pergunta e enviar seleção
+  await bot.handleUpdate(makeCallbackUpdate(3, { chatId: 500, userId: 42, data: rowsStep1[0][0].callback_data }));
+  const toggledMarkup = apiCalls.filter(c => c.method === 'editMessageReplyMarkup').at(-1);
+  assert.ok(toggledMarkup.payload.reply_markup.inline_keyboard[0][0].text.startsWith('✅ 1. Desktop'));
+
+  await bot.handleUpdate(makeCallbackUpdate(4, { chatId: 500, userId: 42, data: rowsStep1[1][0].callback_data }));
+  const submitBtn = rowsStep1.flat().find(b => b.text.includes('Enviar seleção'));
+  assert.ok(submitBtn);
+  await bot.handleUpdate(makeCallbackUpdate(5, { chatId: 500, userId: 42, data: submitBtn.callback_data }));
+
+  const answered = ctrlCalls.find(c => c[0] === 'answerQuestion' && c[2] === 'q-canonical');
+  assert.ok(answered);
+  assert.deepEqual(answered[3], [['(Recommended) Agrupar em 1 mensagem'], ['Desktop', 'Telegram']]);
+});
+
+test('telegram-bot permite selecionar modelo + esforço em etapas, alterar apenas esforço via /effort e exibe indicador de provedor/modelo/esforço', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arsenal-tg-model-effort-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const configStore = createTelegramConfigStore(dir);
+  await configStore.updateConfig({ enabled: true, token: '777:model-effort', defaultDriver: 'claude' });
+  await configStore.addUser({ id: 42, username: 'dev', name: 'Dev' });
+
+  const { controller, sessions, calls: ctrlCalls } = createFakeController();
+  const apiCalls = [];
+  const service = createTelegramBotService({
+    configStore,
+    controller,
+    createBot: createMockBotFactory(apiCalls),
+    streamThrottleMs: 0,
+  });
+  const bot = await service.start({ polling: false });
+  t.after(() => service.stop());
+
+  // 1. /new exibe indicador de provedor, modelo e esforço
+  await bot.handleUpdate(makeMessageUpdate(1, { chatId: 500, userId: 42, text: '/new claude' }));
+  const sess = [...sessions.values()][0];
+  const newMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  assert.ok(newMsg.payload.text.includes('Claude Code'));
+  assert.ok(newMsg.payload.text.includes('padrão'));
+  assert.ok(newMsg.payload.text.includes('Esforço: <b>Padrão</b>'));
+
+  // 2. /model exibe indicador atual, modelos e botão para alterar apenas o esforço
+  await bot.handleUpdate(makeMessageUpdate(2, { chatId: 500, userId: 42, text: '/model' }));
+  const modelMenu = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+  assert.ok(modelMenu.payload.text.includes('Claude Code'));
+  assert.ok(modelMenu.payload.text.includes('Esforço:'));
+  const modelButtons = modelMenu.payload.reply_markup.inline_keyboard.flat();
+  const modelBBtn = modelButtons.find(b => b.text.includes('Model B'));
+  const effortOnlyBtn = modelButtons.find(b => b.text.includes('Alterar esforço'));
+  assert.ok(modelBBtn, 'botão do Model B ausente');
+  assert.ok(effortOnlyBtn, 'botão Alterar esforço ausente');
+
+  // 3. Clicar em Model B abre etapa de seleção de esforço com opção de voltar
+  await bot.handleUpdate(makeCallbackUpdate(3, { chatId: 500, userId: 42, data: modelBBtn.callback_data }));
+  const effortStep = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  assert.ok(effortStep.payload.text.includes('Esforço para Model B'));
+  const effortButtons = effortStep.payload.reply_markup.inline_keyboard.flat();
+  const highBtn = effortButtons.find(b => b.text.includes('Alto'));
+  const backBtn = effortButtons.find(b => b.text.includes('Voltar aos modelos'));
+  assert.ok(highBtn, 'botão de esforço Alto ausente');
+  assert.ok(backBtn, 'botão Voltar aos modelos ausente');
+
+  // 3b. Botão Voltar retorna à lista de modelos
+  await bot.handleUpdate(makeCallbackUpdate(4, { chatId: 500, userId: 42, data: backBtn.callback_data }));
+  const backMenu = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  assert.ok(backMenu.payload.text.includes('Modelo e esforço'));
+
+  // 3c. Selecionar Model B -> Alto aplica ambos (model + effort) e exibe indicador atualizado
+  const modelBBtn2 = backMenu.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Model B'));
+  await bot.handleUpdate(makeCallbackUpdate(5, { chatId: 500, userId: 42, data: modelBBtn2.callback_data }));
+  const effortStep2 = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  const highBtn2 = effortStep2.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Alto'));
+  await bot.handleUpdate(makeCallbackUpdate(6, { chatId: 500, userId: 42, data: highBtn2.callback_data }));
+
+  const changeCall = ctrlCalls.filter(c => c[0] === 'changeSessionModel').at(-1);
+  assert.deepEqual(changeCall[2], { model: 'model-b', effort: 'high' });
+  const confirmEdit = apiCalls.filter(c => c.method === 'editMessageText').at(-1);
+  assert.ok(confirmEdit.payload.text.includes('Claude Code'));
+  assert.ok(confirmEdit.payload.text.includes('<code>model-b</code>'));
+  assert.ok(confirmEdit.payload.text.includes('Esforço: <b>Alto</b>'));
+
+  // 4. Streaming preview e resposta do assistente exibem o indicador de provedor, modelo e esforço
+  await service.handleControllerEvent({ type: 'conversation-preview', id: sess.id, preview: { drafts: ['Gerando resposta...'], tools: [] } });
+  const previewMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  assert.ok(previewMsg.payload.text.includes('⏳'));
+  assert.ok(previewMsg.payload.text.includes('Claude Code'));
+  assert.ok(previewMsg.payload.text.includes('<code>model-b</code>'));
+  assert.ok(previewMsg.payload.text.includes('Esforço: <b>Alto</b>'));
+
+  sess.history.push({ kind: 'assistant', text: 'Resposta pronta!' });
+  await service.handleControllerEvent({ type: 'conversation-changed', id: sess.id });
+  const assistantMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  assert.ok(assistantMsg.payload.text.includes('Resposta pronta!'));
+  assert.ok(assistantMsg.payload.text.includes('Claude Code'));
+  assert.ok(assistantMsg.payload.text.includes('<code>model-b</code>'));
+  assert.ok(assistantMsg.payload.text.includes('Esforço: <b>Alto</b>'));
+
+  // 5. /effort altera apenas o esforço mantendo o modelo atual
+  await bot.handleUpdate(makeMessageUpdate(7, { chatId: 500, userId: 42, text: '/effort' }));
+  const effortMenu = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+  const lowBtn = effortMenu.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Baixo'));
+  assert.ok(lowBtn);
+  await bot.handleUpdate(makeCallbackUpdate(8, { chatId: 500, userId: 42, data: lowBtn.callback_data }));
+  const effortOnlyCall = ctrlCalls.filter(c => c[0] === 'changeSessionModel').at(-1);
+  assert.deepEqual(effortOnlyCall[2], { model: 'model-b', effort: 'low' });
+
+  // 6. Atalhos por texto: /effort alto e /model model-a médio
+  await bot.handleUpdate(makeMessageUpdate(9, { chatId: 500, userId: 42, text: '/effort alto' }));
+  assert.deepEqual(ctrlCalls.filter(c => c[0] === 'changeSessionModel').at(-1)[2], { model: 'model-b', effort: 'high' });
+
+  await bot.handleUpdate(makeMessageUpdate(10, { chatId: 500, userId: 42, text: '/model model-a médio' }));
+  assert.deepEqual(ctrlCalls.filter(c => c[0] === 'changeSessionModel').at(-1)[2], { model: 'model-a', effort: 'medium' });
+
+  // 7. /status exibe Provedor, Modelo e Esforço explicitamente
+  await bot.handleUpdate(makeMessageUpdate(11, { chatId: 500, userId: 42, text: '/status' }));
+  const statusMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  assert.ok(statusMsg.payload.text.includes('Provedor:</b> Claude Code'));
+  assert.ok(statusMsg.payload.text.includes('Modelo:</b> <code>model-a</code>'));
+  assert.ok(statusMsg.payload.text.includes('Esforço:</b> Médio'));
+
+  // 8. Modelo sem suporte a esforço (efforts: []) aplica imediatamente sem etapa extra
+  await bot.handleUpdate(makeMessageUpdate(12, { chatId: 500, userId: 42, text: '/model' }));
+  const menuForNoEffort = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+  const noEffortBtn = menuForNoEffort.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Model No Effort'));
+  assert.ok(noEffortBtn);
+  await bot.handleUpdate(makeCallbackUpdate(13, { chatId: 500, userId: 42, data: noEffortBtn.callback_data }));
+  assert.deepEqual(ctrlCalls.filter(c => c[0] === 'changeSessionModel').at(-1)[2], { model: 'model-no-effort', effort: undefined });
 });

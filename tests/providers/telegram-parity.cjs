@@ -111,7 +111,17 @@ for (const providerId of listProviderIds()) {
       const target = path.join(root, id === 'antigravity' ? 'agy' : id);
       await fsp.copyFile(id === 'antigravity' ? antigravityFixture : providerFixture, target);
       binaries[id] = target;
-      drivers[id].detectBinaryPath = async () => target;
+      if (process.platform === 'win32') {
+        const shimPath = `${target}.cmd`;
+        await fsp.writeFile(shimPath, `@echo off\r\n"${process.execPath}" "${target}" %*\r\n`, 'utf8');
+        drivers[id].detectBinaryPath = async () => shimPath;
+        drivers[id].getNpmShimInvocation = async (_bin, args) => ({ command: process.execPath, commandArgs: [target, ...args] });
+      } else {
+        const wrapperPath = `${target}.sh`;
+        await fsp.writeFile(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${target}" "$@"\n`, 'utf8');
+        await fsp.chmod(wrapperPath, 0o755);
+        drivers[id].detectBinaryPath = async () => wrapperPath;
+      }
     }
 
     const sessions = new Map();
@@ -205,7 +215,7 @@ for (const providerId of listProviderIds()) {
       withMemory: (_storage, action) => action(),
       launchSession,
       stopSession: async session => { if (session && !session.exited) session.pty.kill(); },
-      prepareSessionTransfer: async () => ({ prompt: 'transfer', images: [] }),
+      prepareSessionTransfer: async () => ({ prompt: 'Assimile o contexto da sessão anterior', images: [] }),
     });
 
     const configStore = createTelegramConfigStore(root);
@@ -233,16 +243,56 @@ for (const providerId of listProviderIds()) {
     const [sessionId, session] = [...sessions.entries()][0];
     assert.equal(session.driver, providerId);
 
-    // 2. Verificar /status reportando o provedor correto
+    // 2. Verificar /status reportando provedor, modelo e esforço
     await bot.handleUpdate(makeMsg(2, '/status'));
     const statusMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
     assert.ok(statusMsg.payload.text.includes(drivers[providerId].displayName));
+    assert.ok(statusMsg.payload.text.includes('Provedor:'));
+    assert.ok(statusMsg.payload.text.includes('Modelo:'));
+    assert.ok(statusMsg.payload.text.includes('Esforço:'));
 
     // 3. Alternar modo autônomo com comportamento idêntico
     await bot.handleUpdate(makeMsg(3, '/autonomous on'));
     assert.equal(session.pty.state().autonomous, true);
 
-    // 4. Enviar prompt e receber resposta do assistente entregue no Telegram
+    // 4. Múltiplas aprovações automáticas no mesmo turno são agrupadas em 1 mensagem editável para todos os provedores
+    const idxBeforeAutoTurn1 = apiCalls.length;
+    await bot.handleUpdate(makeMsg(41, 'approval-test ' + JSON.stringify({ command: 'echo auto', count: 3 })));
+    await waitFor(() => (
+      !session.pty.state().running
+      && apiCalls.slice(idxBeforeAutoTurn1).some(c => c.method === 'sendMessage' && c.payload.text.includes('Permission granted'))
+    ));
+
+    const turn1Calls = apiCalls.slice(idxBeforeAutoTurn1);
+    const turn1AutoSends = turn1Calls.filter(c => c.method === 'sendMessage' && c.payload.text.includes('automaticamente'));
+    assert.equal(turn1AutoSends.length, 1, `esperada 1 mensagem agrupada de aprovação no turno 1 (${providerId}), recebeu ${turn1AutoSends.length}`);
+    const turn1AutoTexts = turn1Calls
+      .filter(c => (c.method === 'sendMessage' || c.method === 'editMessageText') && c.payload.text.includes('automaticamente'))
+      .map(c => c.payload.text);
+    assert.ok(
+      turn1AutoTexts.at(-1)?.includes('3 permissões aprovadas automaticamente'),
+      `contagem final esperada de 3 aprovações para ${providerId}, recebeu: ${turn1AutoTexts.at(-1)}`,
+    );
+
+    const idxBeforeAutoTurn2 = apiCalls.length;
+    await bot.handleUpdate(makeMsg(42, 'approval-test ' + JSON.stringify({ command: 'echo auto', count: 2 })));
+    await waitFor(() => (
+      !session.pty.state().running
+      && apiCalls.slice(idxBeforeAutoTurn2).some(c => c.method === 'sendMessage' && c.payload.text.includes('Permission granted'))
+    ));
+
+    const turn2Calls = apiCalls.slice(idxBeforeAutoTurn2);
+    const turn2AutoSends = turn2Calls.filter(c => c.method === 'sendMessage' && c.payload.text.includes('automaticamente'));
+    assert.equal(turn2AutoSends.length, 1, `esperada 1 nova mensagem agrupada no turno 2 (${providerId}), recebeu ${turn2AutoSends.length}`);
+    const turn2AutoTexts = turn2Calls
+      .filter(c => (c.method === 'sendMessage' || c.method === 'editMessageText') && c.payload.text.includes('automaticamente'))
+      .map(c => c.payload.text);
+    assert.ok(
+      turn2AutoTexts.at(-1)?.includes('2 permissões aprovadas automaticamente'),
+      `contagem final esperada de 2 aprovações para ${providerId}, recebeu: ${turn2AutoTexts.at(-1)}`,
+    );
+
+    // 4.1. Enviar prompt livre e receber resposta do assistente entregue no Telegram
     const beforeCount = apiCalls.filter(c => c.method === 'sendMessage').length;
     await bot.handleUpdate(makeMsg(4, 'Diga olá pelo Telegram'));
 
@@ -251,6 +301,99 @@ for (const providerId of listProviderIds()) {
       return sent.find(c => !c.payload.text.startsWith('⏳'));
     });
     assert.ok(reply.payload.text.length > 0, `resposta vazia para ${providerId}`);
+    assert.ok(reply.payload.text.includes(drivers[providerId].displayName), `indicador de provedor ausente na resposta para ${providerId}: ${reply.payload.text}`);
+    assert.ok(reply.payload.text.includes('Esforço:'), `indicador de esforço ausente na resposta para ${providerId}: ${reply.payload.text}`);
+
+    // 4.1b. Seleção de modelo + esforço via /model e atualização de esforço via /effort com paridade entre provedores
+    const targetModelId = providerId === 'claude'
+      ? 'claude-haiku-test'
+      : providerId === 'codex'
+        ? 'gpt-6-luna'
+        : 'gemini-flash';
+    const targetModelLabel = providerId === 'claude'
+      ? 'Claude Haiku'
+      : providerId === 'codex'
+        ? 'GPT-6 Luna'
+        : 'Gemini Flash';
+
+    await bot.handleUpdate(makeMsg(401, '/model'));
+    const modelMenuMsg = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+    assert.ok(modelMenuMsg.payload.text.includes(drivers[providerId].displayName), `indicador ausente em /model (${providerId})`);
+    const targetModelBtn = modelMenuMsg.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes(targetModelLabel));
+    assert.ok(targetModelBtn, `botão do modelo ${targetModelLabel} ausente para ${providerId}`);
+
+    await bot.handleUpdate({
+      update_id: 402,
+      callback_query: {
+        id: `cb-model-${providerId}`,
+        from: { id: 10, is_bot: false, first_name: 'Dev', username: 'dev' },
+        message: { message_id: 998, date: Math.floor(Date.now() / 1000), chat: { id: 700, type: 'private' } },
+        chat_instance: 'ci-parity',
+        data: targetModelBtn.callback_data,
+      },
+    });
+    const effortStepMsg = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+    assert.ok(effortStepMsg.payload.text.includes(targetModelLabel), `etapa de esforço não exibiu modelo para ${providerId}`);
+    const lowEffortBtn = effortStepMsg.payload.reply_markup.inline_keyboard.flat().find(b => b.text.replace(/^✅\s*/, '') === 'Baixo');
+    assert.ok(lowEffortBtn, `botão de esforço Baixo ausente para ${providerId}`);
+
+    await bot.handleUpdate({
+      update_id: 403,
+      callback_query: {
+        id: `cb-effort-${providerId}`,
+        from: { id: 10, is_bot: false, first_name: 'Dev', username: 'dev' },
+        message: { message_id: 998, date: Math.floor(Date.now() / 1000), chat: { id: 700, type: 'private' } },
+        chat_instance: 'ci-parity',
+        data: lowEffortBtn.callback_data,
+      },
+    });
+    assert.equal(session.pty.state().configuration.model, targetModelId, `modelo não atualizado para ${providerId}`);
+    assert.equal(session.pty.state().configuration.effort, 'low', `esforço não atualizado para ${providerId}`);
+    const modelConfirmMsg = apiCalls.filter(c => c.method === 'editMessageText').at(-1);
+    assert.ok(modelConfirmMsg.payload.text.includes(drivers[providerId].displayName), `provedor ausente na confirmação (${providerId})`);
+    assert.ok(modelConfirmMsg.payload.text.includes(targetModelId), `modelo ausente na confirmação (${providerId}): ${modelConfirmMsg.payload.text}`);
+    assert.ok(modelConfirmMsg.payload.text.includes('Esforço: <b>Baixo</b>'), `esforço ausente na confirmação (${providerId}): ${modelConfirmMsg.payload.text}`);
+
+    // Troca apenas o esforço via /effort sem alterar o modelo
+    await bot.handleUpdate(makeMsg(404, '/effort high'));
+    assert.equal(session.pty.state().configuration.model, targetModelId, `modelo alterado indevidamente em /effort (${providerId})`);
+    assert.equal(session.pty.state().configuration.effort, 'high', `esforço não atualizado via /effort (${providerId})`);
+
+    // /status reflete exatamente provedor, modelo e esforço selecionados
+    await bot.handleUpdate(makeMsg(405, '/status'));
+    const statusAfterModel = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+    assert.ok(statusAfterModel.payload.text.includes(`Provedor:</b> ${drivers[providerId].displayName}`), `provedor incorreto em /status (${providerId})`);
+    assert.ok(statusAfterModel.payload.text.includes(`Modelo:</b> <code>${targetModelId}</code>`), `modelo incorreto em /status (${providerId}): ${statusAfterModel.payload.text}`);
+    assert.ok(statusAfterModel.payload.text.includes('Esforço:</b> Alto'), `esforço incorreto em /status (${providerId}): ${statusAfterModel.payload.text}`);
+
+      // 4.2. Pergunta interativa exibe opções como botões inline e responde com paridade em todos os provedores
+      const idxBeforeQuestion = apiCalls.length;
+      await bot.handleUpdate(makeMsg(43, 'question-test'));
+      const questionMsg = await waitFor(() => apiCalls
+        .slice(idxBeforeQuestion)
+        .find(c => c.method === 'sendMessage' && c.payload.text?.includes('Qual modo preferido?') && c.payload.reply_markup));
+      assert.ok(questionMsg.payload.text.includes('Agrupado'), `opção Agrupado ausente no texto para ${providerId}`);
+      assert.ok(questionMsg.payload.text.includes('Silencioso'), `opção Silencioso ausente no texto para ${providerId}`);
+      const optionRows = questionMsg.payload.reply_markup.inline_keyboard;
+      const opt1Btn = optionRows.flat().find(b => b.text.includes('Agrupado'));
+      const opt2Btn = optionRows.flat().find(b => b.text.includes('Silencioso'));
+      assert.ok(opt1Btn, `botão inline Agrupado ausente para ${providerId}`);
+      assert.ok(opt2Btn, `botão inline Silencioso ausente para ${providerId}`);
+
+      await bot.handleUpdate({
+        update_id: 44,
+        callback_query: {
+          id: `cb-q-${providerId}`,
+          from: { id: 10, is_bot: false, first_name: 'Dev', username: 'dev' },
+          message: { message_id: 999, date: Math.floor(Date.now() / 1000), chat: { id: 700, type: 'private' } },
+          chat_instance: 'ci-parity',
+          data: opt1Btn.callback_data,
+        },
+      });
+      await waitFor(() => (
+        !session.pty.state().running
+        && apiCalls.slice(idxBeforeQuestion).some(c => c.method === 'sendMessage' && c.payload.text?.includes('Resposta recebida:'))
+      ));
 
       // 4.5. Verificar /usage exibindo percentual restante e data formatada (sem timestamp bruto) para todos os provedores
       const resetSec = Math.floor(Date.parse('2026-12-07T00:41:11Z') / 1000);

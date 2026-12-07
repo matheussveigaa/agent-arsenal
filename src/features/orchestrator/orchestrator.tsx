@@ -290,17 +290,24 @@ function QuestionCard({ question, respond }: { question: Question; respond(answe
     onSubmit={event => { event.preventDefault(); if (!sending && answers.every(answer => answer.length)) void send(answers); }}>
     {question.prompts.map((prompt, index) => <fieldset key={prompt.key} disabled={sending}>
       <legend>{prompt.header && <small>{prompt.header} · </small>}{prompt.text}</legend>
-      {prompt.options.map(({ label, description }, optionIndex) => <label className="conversation-question-option" key={optionIndex}>
-        <input type={prompt.multiple ? 'checkbox' : 'radio'} name={`${groupId}-${index}`} value={label}
-          checked={selected[index].includes(label)} onChange={event => {
-            const checked = event.target.checked;
-            setSelected(previous => previous.map((choices, position) => position !== index ? choices : prompt.multiple
-              ? checked ? [...choices, label] : choices.filter(choice => choice !== label) : [label]));
-            if (!prompt.multiple) setCustom(previous => previous.map((value, position) => position === index ? '' : value));
-          }}/><span>{label}{description && <small>{description}</small>}</span>
-      </label>)}
-      {prompt.custom && <label className="conversation-question-custom">{prompt.options.length ? 'Outra resposta' : 'Resposta'}
+      {prompt.options.length > 0 && <div className="conversation-question-options">
+        {prompt.options.map(({ label, description }, optionIndex) => {
+          const isChecked = selected[index].includes(label);
+          return <label className={`conversation-question-option${isChecked ? ' is-selected' : ''}`} key={optionIndex}>
+            <input type={prompt.multiple ? 'checkbox' : 'radio'} name={`${groupId}-${index}`} value={label}
+              checked={isChecked} onChange={event => {
+                const checked = event.target.checked;
+                setSelected(previous => previous.map((choices, position) => position !== index ? choices : prompt.multiple
+                  ? checked ? [...choices, label] : choices.filter(choice => choice !== label) : [label]));
+                if (!prompt.multiple) setCustom(previous => previous.map((value, position) => position === index ? '' : value));
+              }}/><span>{label}{description && <small>{description}</small>}</span>
+          </label>;
+        })}
+      </div>}
+      {prompt.custom && <label className="conversation-question-custom">
+        <span>{prompt.options.length ? 'Outra resposta' : 'Resposta'}</span>
         <input type={prompt.secret ? 'password' : 'text'} autoComplete="off" maxLength={2000} value={custom[index]}
+          placeholder={prompt.options.length ? 'Digite outra resposta...' : 'Digite sua resposta...'}
           onChange={event => {
             const value = event.target.value;
             setCustom(previous => previous.map((text, position) => position === index ? value : text));
@@ -308,8 +315,10 @@ function QuestionCard({ question, respond }: { question: Question; respond(answe
           }}/>
       </label>}
     </fieldset>)}
-    <button type="submit" className="approval-allow" disabled={sending || answers.some(answer => !answer.length)}>Enviar respostas</button>
-    <button type="button" className="approval-deny" disabled={sending} onClick={() => void send(null)}>Dispensar pergunta</button>
+    <div className="conversation-question-actions">
+      <button type="submit" className="approval-allow" disabled={sending || answers.some(answer => !answer.length)}>Enviar respostas</button>
+      <button type="button" className="approval-deny" disabled={sending} onClick={() => void send(null)}>Dispensar pergunta</button>
+    </div>
     {error && <p className="conversation-note error" role="alert">{error}</p>}
   </form>;
 }

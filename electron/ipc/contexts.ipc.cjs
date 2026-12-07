@@ -1,7 +1,7 @@
 const memory = require('../services/contexts.cjs');
 
 function registerContextsIpc(ipcMain, ctx) {
-  const { clipboard, sessions, activeMemoryRuns, deletingSessions, selectedMemory, withMemory, withoutMemoryWatcher, contextChanged, handoffPrompt } = ctx;
+  const { clipboard, sessions, activeMemoryRuns, deletingSessions, selectedMemory, withMemory, withoutMemoryWatcher, contextChanged, handoffPrompt, telemetryHistory } = ctx;
 
   ipcMain.handle('context:list', (_, expected) => memory.listContexts(selectedMemory(expected)));
   ipcMain.handle('context:read', (_, expected, id) => memory.getContext(selectedMemory(expected), id));
@@ -50,7 +50,10 @@ function registerContextsIpc(ipcMain, ctx) {
 
   ipcMain.handle('context:purge', async (_, expected, trashId) => {
     const storage = selectedMemory(expected);
-    await withMemory(storage, () => withoutMemoryWatcher(storage, () => memory.purgeMemory(storage, trashId)));
+    await withMemory(storage, () => withoutMemoryWatcher(storage, async () => {
+      await telemetryHistory?.recordPurgedTrash(storage, trashId).catch(error => console.warn('Telemetry purge record:', error.message));
+      await memory.purgeMemory(storage, trashId);
+    }));
     contextChanged();
   });
 

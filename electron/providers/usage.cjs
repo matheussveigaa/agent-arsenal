@@ -1,8 +1,38 @@
 const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 const percentage = value => Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : undefined;
 
+function sanitizeByProvider(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const result = {};
+  let hasAny = false;
+  for (const [provider, count] of Object.entries(value)) {
+    if (typeof provider !== 'string' || !/^[a-z0-9_-]{1,40}$/i.test(provider)) continue;
+    const valid = tokenCount(count);
+    if (valid !== undefined) {
+      result[provider] = valid;
+      hasAny = true;
+    }
+  }
+  return hasAny ? result : undefined;
+}
+
 function tokenSnapshot(value) {
-  return { total: tokenCount(value?.total), current: tokenCount(value?.current), nativeTotal: tokenCount(value?.nativeTotal) };
+  const byProvider = sanitizeByProvider(value?.byProvider);
+  return {
+    total: tokenCount(value?.total),
+    current: tokenCount(value?.current),
+    nativeTotal: tokenCount(value?.nativeTotal),
+    ...(byProvider ? { byProvider } : {}),
+  };
+}
+
+function accumulateProviderUsage(baseByProvider, providerId, delta) {
+  const next = { ...(sanitizeByProvider(baseByProvider) ?? {}) };
+  const validDelta = tokenCount(delta);
+  if (typeof providerId === 'string' && /^[a-z0-9_-]{1,40}$/i.test(providerId) && validDelta !== undefined) {
+    next[providerId] = (next[providerId] ?? 0) + validDelta;
+  }
+  return Object.keys(next).length ? next : undefined;
 }
 
 function claudeLimits(info) {
@@ -199,4 +229,4 @@ function createLimitRefresher({ getDriver, getInvocation, getLimits, isBlocked, 
   return { refresh, cancel };
 }
 
-module.exports = { tokenCount, tokenSnapshot, claudeLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher };
+module.exports = { tokenCount, tokenSnapshot, sanitizeByProvider, accumulateProviderUsage, claudeLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher };

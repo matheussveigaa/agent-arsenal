@@ -1,4 +1,6 @@
 const MAX_TELEGRAM_LENGTH = 3900;
+const AUTONOMOUS_APPROVAL_PREFIX = 'Permissão aprovada automaticamente pelo modo autônomo';
+const HISTORY_APPROVAL_PREFIX = 'Comando aprovado automaticamente pelo histórico do Agent Arsenal.';
 const PT_BR_PERCENT = new Intl.NumberFormat('pt-BR', { style: 'percent', maximumFractionDigits: 1 });
 const PT_BR_DATE_TIME = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
 const CLAUDE_LIMIT_WINDOWS = {
@@ -9,6 +11,44 @@ const CLAUDE_LIMIT_WINDOWS = {
   seven_day_fable: '7 dias · Fable',
   overage: 'Uso adicional',
 };
+const EFFORT_LABELS = {
+  none: 'Nenhum',
+  minimal: 'Mínimo',
+  low: 'Baixo',
+  medium: 'Médio',
+  high: 'Alto',
+  xhigh: 'Muito alto',
+  max: 'Máximo',
+  ultra: 'Ultra',
+};
+const EFFORT_ALIASES = {
+  default: null,
+  padrao: null,
+  'padrão': null,
+  auto: null,
+  none: 'none',
+  nenhum: 'none',
+  minimal: 'minimal',
+  minimo: 'minimal',
+  'mínimo': 'minimal',
+  low: 'low',
+  baixo: 'low',
+  medium: 'medium',
+  medio: 'medium',
+  'médio': 'medium',
+  high: 'high',
+  alto: 'high',
+  xhigh: 'xhigh',
+  'muito alto': 'xhigh',
+  'muito-alto': 'xhigh',
+  'muito_alto': 'xhigh',
+  max: 'max',
+  maximo: 'max',
+  'máximo': 'max',
+  ultra: 'ultra',
+};
+const NON_CODEX_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const CODEX_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 
 function escapeHtml(text) {
   return String(text ?? '')
@@ -164,18 +204,80 @@ function formatApprovalMessage(approval) {
   return lines.join('\n\n');
 }
 
-function formatQuestionMessage(question) {
-  const lines = ['❓ <b>Pergunta do agente</b>'];
-  const items = Array.isArray(question.questions) ? question.questions : [question];
-  items.forEach((item, index) => {
+function parseAutoApprovalNotice(text) {
+  const source = String(text ?? '').trim();
+  if (!source) return null;
+  if (source === AUTONOMOUS_APPROVAL_PREFIX || source.startsWith(`${AUTONOMOUS_APPROVAL_PREFIX} · `)) {
+    const label = source.slice(AUTONOMOUS_APPROVAL_PREFIX.length).replace(/^\s*·\s*/, '').trim();
+    return { source: 'autonomous', label };
+  }
+  if (source === HISTORY_APPROVAL_PREFIX || source.startsWith(`${HISTORY_APPROVAL_PREFIX}\n`)) {
+    const label = source.slice(HISTORY_APPROVAL_PREFIX.length).trim();
+    return { source: 'history', label };
+  }
+  return null;
+}
+
+function formatAutoApprovalSummary({ autonomousCount = 0, historyCount = 0 } = {}) {
+  const auto = Math.max(0, Number(autonomousCount) || 0);
+  const hist = Math.max(0, Number(historyCount) || 0);
+  const total = auto + hist;
+  if (total <= 0) return '';
+  if (auto > 0 && hist === 0) {
+    const noun = auto === 1 ? 'permissão aprovada' : 'permissões aprovadas';
+    return `ℹ️ <b>${auto} ${noun} automaticamente</b> (modo autônomo)`;
+  }
+  if (hist > 0 && auto === 0) {
+    const noun = hist === 1 ? 'comando aprovado' : 'comandos aprovados';
+    return `ℹ️ <b>${hist} ${noun} automaticamente</b> (histórico)`;
+  }
+  return `ℹ️ <b>${total} permissões aprovadas automaticamente</b> (${auto} modo autônomo, ${hist} histórico)`;
+}
+
+function normalizeQuestionPrompts(question) {
+  const raw = Array.isArray(question?.prompts)
+    ? question.prompts
+    : Array.isArray(question?.questions)
+      ? question.questions
+      : question ? [question] : [];
+  return raw.map((item, idx) => {
+    const options = (Array.isArray(item?.options) ? item.options : [])
+      .map(opt => (typeof opt === 'string'
+        ? { label: opt, description: '' }
+        : { label: String(opt?.label ?? ''), description: opt?.description ? String(opt.description) : '' }))
+      .filter(opt => opt.label.trim());
+    return {
+      key: item?.key || item?.id || String(idx),
+      text: item?.text || item?.question || item?.prompt || 'Escolha uma opção:',
+      header: item?.header ? String(item.header) : '',
+      multiple: Boolean(item?.multiple ?? item?.multiSelect ?? item?.is_multi_select),
+      custom: item?.custom !== undefined ? Boolean(item.custom) : options.length === 0,
+      secret: Boolean(item?.secret),
+      options,
+    };
+  });
+}
+
+function formatQuestionMessage(question, stepIndex = undefined) {
+  const items = normalizeQuestionPrompts(question);
+  const singleStep = typeof stepIndex === 'number' && stepIndex >= 0 && stepIndex < items.length;
+  const headerTitle = singleStep && items.length > 1
+    ? `❓ <b>Pergunta do agente (${stepIndex + 1}/${items.length})</b>`
+    : '❓ <b>Pergunta do agente</b>';
+  const lines = [headerTitle];
+  const visible = singleStep ? [{ item: items[stepIndex], index: stepIndex }] : items.map((item, index) => ({ item, index }));
+  visible.forEach(({ item, index }) => {
     const header = item.header ? `[${escapeHtml(item.header)}] ` : '';
-    const prompt = escapeHtml(item.question || item.prompt || item.text || 'Escolha uma opção:');
-    lines.push(`${items.length > 1 ? `${index + 1}. ` : ''}${header}<b>${prompt}</b>`);
-    if (Array.isArray(item.options) && item.options.length) {
+    const prompt = escapeHtml(item.text);
+    const prefix = !singleStep && items.length > 1 ? `${index + 1}. ` : '';
+    lines.push(`${prefix}${header}<b>${prompt}</b>`);
+    if (item.multiple && item.options.length) {
+      lines.push('<i>Selecione uma ou mais opções e toque em Enviar seleção.</i>');
+    }
+    if (item.options.length) {
       item.options.forEach((opt, optIdx) => {
-        const label = typeof opt === 'string' ? opt : opt.label;
-        const desc = typeof opt === 'object' && opt.description ? ` — ${opt.description}` : '';
-        lines.push(`  ${optIdx + 1}. ${escapeHtml(label)}${escapeHtml(desc)}`);
+        const desc = opt.description ? ` — ${opt.description}` : '';
+        lines.push(`  ${optIdx + 1}. ${escapeHtml(opt.label)}${escapeHtml(desc)}`);
       });
     }
   });
@@ -279,17 +381,86 @@ function formatUsageMessage(usage, limits, options = undefined) {
   return lines.join('\n');
 }
 
-function formatStatusMessage({ project, contextName, session, git, pendingSkills }) {
+function formatEffortLabel(effort) {
+  if (!effort || typeof effort !== 'string') return 'Padrão';
+  const normalized = effort.trim().toLowerCase();
+  if (!normalized || normalized === 'default' || normalized === 'padrao' || normalized === 'padrão') {
+    return 'Padrão';
+  }
+  return EFFORT_LABELS[normalized] || effort;
+}
+
+function parseEffortInput(value) {
+  if (typeof value !== 'string') return { matched: false };
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return { matched: false };
+  if (Object.hasOwn(EFFORT_ALIASES, normalized)) {
+    return { matched: true, effort: EFFORT_ALIASES[normalized] ?? undefined };
+  }
+  return { matched: false };
+}
+
+function fallbackEffortLevels(driverId) {
+  return driverId === 'codex' ? [...CODEX_EFFORTS] : [...NON_CODEX_EFFORTS];
+}
+
+function resolveModelEfforts(modelItem, driverId, currentEffort = undefined) {
+  const allowed = driverId === 'codex' ? CODEX_EFFORTS : NON_CODEX_EFFORTS;
+  const base = Array.isArray(modelItem?.efforts)
+    ? modelItem.efforts
+    : fallbackEffortLevels(driverId);
+  const levels = base.filter(level => allowed.has(level));
+  if (currentEffort && allowed.has(currentEffort) && levels.length > 0 && !levels.includes(currentEffort)) {
+    levels.push(currentEffort);
+  }
+  return [...new Set(levels)];
+}
+
+function getSessionModelInfo(session, drivers = undefined) {
+  const driverId = session?.driver || '';
+  const provider = session?.name
+    || (driverId && drivers?.[driverId]?.displayName)
+    || driverId
+    || 'Padrão';
+  const configuredModel = session?.state?.configuration?.model;
+  const effectiveModel = session?.state?.effective?.model;
+  const rawModel = effectiveModel || (configuredModel && configuredModel !== 'default' ? configuredModel : '');
+  const model = rawModel || 'padrão';
+
+  const configuredEffort = session?.state?.configuration?.effort;
+  const effectiveEffort = session?.state?.effective?.effort;
+  const effort = configuredEffort || effectiveEffort || undefined;
+  const effortLabel = formatEffortLabel(effort);
+
+  return {
+    driverId,
+    provider,
+    model,
+    rawModel: rawModel || undefined,
+    configuredModel: configuredModel || undefined,
+    effort,
+    configuredEffort: configuredEffort || undefined,
+    effortLabel,
+  };
+}
+
+function formatSessionIndicator(session, drivers = undefined) {
+  const { provider, model, effortLabel } = getSessionModelInfo(session, drivers);
+  return `🤖 <b>${escapeHtml(provider)}</b> · <code>${escapeHtml(model)}</code> · Esforço: <b>${escapeHtml(effortLabel)}</b>`;
+}
+
+function formatStatusMessage({ project, contextName, session, git, pendingSkills, drivers }) {
   const lines = ['🧭 <b>Status do Agent Arsenal</b>'];
   lines.push(`• <b>Projeto:</b> <code>${escapeHtml(project || '(nenhum)')}</code>`);
   lines.push(`• <b>Contexto:</b> ${escapeHtml(contextName || '(nenhum)')}`);
   if (session) {
     const runState = session.exited ? 'encerrada' : session.state?.running ? 'executando' : 'aguardando';
-    const model = session.state?.configuration?.model || session.state?.effective?.model || 'padrão';
-    const effort = session.state?.configuration?.effort ? ` (${session.state.configuration.effort})` : '';
-    lines.push(`• <b>Sessão:</b> <code>${escapeHtml(session.id.slice(0, 8))}</code> · ${escapeHtml(session.name || session.driver)}`);
+    const info = getSessionModelInfo(session, drivers);
+    lines.push(`• <b>Sessão:</b> <code>${escapeHtml(session.id.slice(0, 8))}</code>`);
+    lines.push(`• <b>Provedor:</b> ${escapeHtml(info.provider)}`);
+    lines.push(`• <b>Modelo:</b> <code>${escapeHtml(info.model)}</code>`);
+    lines.push(`• <b>Esforço:</b> ${escapeHtml(info.effortLabel)}`);
     lines.push(`• <b>Estado:</b> ${escapeHtml(runState)} | Autônomo: ${session.state?.autonomous ? 'ON' : 'OFF'} | Fila: ${session.state?.queued ?? 0}`);
-    lines.push(`• <b>Modelo:</b> <code>${escapeHtml(model)}${escapeHtml(effort)}</code>`);
     if (session.state?.workflow) {
       lines.push(`• <b>Workflow:</b> ${escapeHtml(session.state.workflow.name)} (${escapeHtml(session.state.workflow.status)})`);
     }
@@ -319,15 +490,25 @@ function formatStatusMessage({ project, contextName, session, git, pendingSkills
 
 module.exports = {
   MAX_TELEGRAM_LENGTH,
+  EFFORT_LABELS,
   escapeHtml,
   markdownToTelegramHtml,
   splitPlainText,
   splitMarkdownForTelegram,
   formatPreviewText,
   formatApprovalMessage,
+  parseAutoApprovalNotice,
+  formatAutoApprovalSummary,
+  normalizeQuestionPrompts,
   formatQuestionMessage,
   formatUsageMessage,
   formatResetDate,
   formatLimitLabel,
+  formatEffortLabel,
+  parseEffortInput,
+  fallbackEffortLevels,
+  resolveModelEfforts,
+  getSessionModelInfo,
+  formatSessionIndicator,
   formatStatusMessage,
 };

@@ -10,6 +10,7 @@ const { startWorker } = require('../../electron/services/worker-transport.cjs');
 const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
 const { createCommandApprovals } = require('../../electron/services/command-approvals.cjs');
 const { antigravityLimits } = require('../../electron/providers/usage.cjs');
+const { parseQuestionForm, buildQuestionResponse } = require('../../electron/providers/antigravity/approval-adapter.cjs');
 const { createWorkflowStore, prepareWorkflow } = require('../../electron/services/workflows.cjs');
 const { trackAntigravityTerminal } = require('../../electron/providers/antigravity/terminal.cjs');
 const { spawn } = require('node:child_process');
@@ -137,4 +138,94 @@ test('Antigravity registra ID e tokens da linha de status sem cruzar dois termin
     })));
   } finally { await Promise.all(trackers.map(tracker => tracker.close())); }
   assert.deepEqual(ids, [[{ id: nativeId, total: 107 }], [{ id: other, total: 108 }]]);
+});
+
+test('Antigravity mescla campo Other na pergunta, exibe título legível e responde com const ou otherKey', { timeout: 10000 }, async t => {
+  const form = parseQuestionForm({
+    message: 'Configuração do Telegram',
+    requestedSchema: {
+      type: 'object',
+      properties: {
+        q0: {
+          type: 'string',
+          title: 'Como devem aparecer os avisos no Telegram?',
+          oneOf: [
+            { const: '1', title: '(Recommended) Agrupar em 1 mensagem editável' },
+            { const: '2', title: 'Mostrar apenas 1 vez por sessão' },
+          ],
+        },
+        q0_other: {
+          type: 'string',
+          title: 'Other',
+        },
+        q1: {
+          type: 'array',
+          title: 'Quais canais?',
+          items: {
+            type: 'string',
+            anyOf: [
+              { const: 'a', title: 'Desktop' },
+              { const: 'b', title: 'Telegram' },
+            ],
+          },
+        },
+        q1_other: {
+          type: 'string',
+          title: 'Other',
+        },
+      },
+      required: [],
+    },
+  });
+
+  assert.ok(form);
+  assert.equal(form.prompts.length, 2);
+  assert.equal(form.prompts[0].key, 'q0');
+  assert.equal(form.prompts[0].custom, true);
+  assert.deepEqual(form.prompts[0].options, [
+    { label: '(Recommended) Agrupar em 1 mensagem editável' },
+    { label: 'Mostrar apenas 1 vez por sessão' },
+  ]);
+  assert.equal(form.prompts[1].key, 'q1');
+  assert.equal(form.prompts[1].multiple, true);
+  assert.equal(form.prompts[1].custom, true);
+
+  assert.deepEqual(
+    buildQuestionResponse(form.meta, [['(Recommended) Agrupar em 1 mensagem editável'], ['Desktop', 'Email']]),
+    { action: 'accept', content: { q0: '1', q1: ['a'], q1_other: 'Email' } },
+  );
+  assert.deepEqual(
+    buildQuestionResponse(form.meta, [['Resumo no fim'], ['Telegram']]),
+    { action: 'accept', content: { q0_other: 'Resumo no fim', q1: ['b'] } },
+  );
+  assert.deepEqual(buildQuestionResponse(form.meta, null), { action: 'cancel' });
+
+  // Roundtrip real via ACP fixture: selecionar opção funciona sem preencher Other
+  const cwd = await temp(t);
+  const turn = run(t, cwd, { prompt: 'question-test' });
+  let seenPrompts;
+  turn.worker.onApproval(() => {
+    const [q] = turn.worker.questions();
+    if (!q) return;
+    seenPrompts = q.prompts;
+    assert.equal(turn.worker.answer(q.id, [['Agrupado']]), true);
+  });
+  const result = await turn.done;
+  assert.equal(result.exitCode, 0);
+  assert.equal(seenPrompts.length, 1);
+  assert.equal(seenPrompts[0].custom, true);
+  assert.deepEqual(seenPrompts[0].options, [{ label: 'Agrupado' }, { label: 'Silencioso' }]);
+  assert.ok(result.report.includes('"action":"accept"'));
+  assert.ok(result.report.includes('"q0":"1"'));
+
+  // Roundtrip real via ACP fixture: responder com texto livre envia q0_other
+  const customTurn = run(t, cwd, { prompt: 'question-test' });
+  customTurn.worker.onApproval(() => {
+    const [q] = customTurn.worker.questions();
+    if (!q) return;
+    assert.equal(customTurn.worker.answer(q.id, [['Modo personalizado']]), true);
+  });
+  const customResult = await customTurn.done;
+  assert.equal(customResult.exitCode, 0);
+  assert.ok(customResult.report.includes('"q0_other":"Modo personalizado"'));
 });

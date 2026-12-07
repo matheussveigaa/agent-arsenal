@@ -77,6 +77,13 @@ if (args.includes('-p')) {
     send({ jsonrpc: '2.0', id: request, result: { stopReason: 'end_turn', usage } });
   };
   let request;
+  let approvalRemaining = 0;
+  let approvalCommand = '';
+  let approvalMulti = false;
+  const askApproval = commandText => send({ jsonrpc: '2.0', id: 'approval', method: 'session/request_permission', params: { sessionId: id,
+    toolCall: { name: 'run_command', rawInput: { CommandLine: commandText } },
+    options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
+  } });
   readline.createInterface({ input: process.stdin }).on('line', line => {
     const message = JSON.parse(line);
     assert.equal(message.jsonrpc, '2.0');
@@ -93,7 +100,18 @@ if (args.includes('-p')) {
       }
       if (method === 'session/fork') { assert.equal(params.sessionId, sessionId); id = forkId; }
       else if (method === 'session/resume') id = params.sessionId;
-      respond({ sessionId: id, configOptions: options() });
+      respond({
+        sessionId: id,
+        configOptions: options(),
+        models: {
+          availableModels: [
+            { modelId: 'gemini-pro-low' },
+            { modelId: 'gemini-pro-high' },
+            { modelId: 'gemini-flash-low' },
+            { modelId: 'gemini-flash-high' },
+          ],
+        },
+      });
     } else if (method === 'session/set_config_option') {
       if (params.configId === 'model') model = params.value;
       else if (params.configId === 'thought_level') effort = params.value;
@@ -102,6 +120,7 @@ if (args.includes('-p')) {
       assert.equal(params.sessionId, id);
       const text = params.prompt[0].text;
       const command = /^approval (.+)$/.exec(text)?.[1];
+      const approvalTest = /^approval-test (.+)$/m.exec(text);
       if (/^chat-mcp-test$/m.test(text)) {
         const { tryChatMcp } = require('./chat-mcp-client.cjs');
         const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
@@ -119,14 +138,67 @@ if (args.includes('-p')) {
         fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity',
           value: { providerContinuation: true, threadId: id } }) + '\n');
         complete(rpcId, 'Trabalho retomado por antigravity');
+      } else if (/^question-test$/m.test(text)) {
+        request = rpcId;
+        send({
+          jsonrpc: '2.0',
+          id: 'elicitation',
+          method: 'elicitation/create',
+          params: {
+            sessionId: id,
+            message: 'Escolha o comportamento desejado',
+            requestedSchema: {
+              type: 'object',
+              properties: {
+                q0: {
+                  type: 'string',
+                  title: 'Qual modo preferido?',
+                  oneOf: [
+                    { const: '1', title: 'Agrupado' },
+                    { const: '2', title: 'Silencioso' },
+                  ],
+                },
+                q0_other: {
+                  type: 'string',
+                  title: 'Other',
+                },
+              },
+              required: [],
+            },
+          },
+        });
+      } else if (approvalTest) {
+        const { command: testCmd, count = 1 } = JSON.parse(approvalTest[1]);
+        request = rpcId;
+        approvalMulti = true;
+        approvalRemaining = Math.max(1, Number(count) || 1);
+        approvalCommand = testCmd;
+        askApproval(approvalCommand);
       } else if (command) {
         request = rpcId;
-        send({ jsonrpc: '2.0', id: 'approval', method: 'session/request_permission', params: { sessionId: id,
-          toolCall: { name: 'run_command', rawInput: { CommandLine: command } },
-          options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
-        } });
+        approvalMulti = false;
+        askApproval(command);
       } else complete(rpcId, `${text} / ${params.prompt.slice(1).map(part => part.mimeType).join()} / ${model} / ${effort}`);
-    } else if (rpcId === 'approval') complete(request, message.result.outcome.optionId ?? 'cancelled');
+    } else if (rpcId === 'elicitation') {
+      complete(request, `Resposta recebida: ${JSON.stringify(message.result)}`);
+    } else if (rpcId === 'approval') {
+      if (approvalMulti) {
+        const allowed = message.result.outcome.optionId === 'yes';
+        if (!allowed) {
+          approvalMulti = false;
+          complete(request, 'Permission denied');
+        } else {
+          approvalRemaining -= 1;
+          if (approvalRemaining > 0) askApproval(approvalCommand);
+          else {
+            approvalMulti = false;
+            complete(request, 'Permission granted');
+          }
+        }
+      } else {
+        complete(request, message.result.outcome.optionId ?? 'cancelled');
+      }
+    }
     else if (method === 'session/close') respond({});
     else throw new Error('Unexpected method: ' + method);
   });

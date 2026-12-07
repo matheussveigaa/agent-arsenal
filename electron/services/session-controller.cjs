@@ -21,6 +21,7 @@ function createSessionController(deps) {
     registry,
     workflowStore,
     projectStore,
+    telemetryHistory,
     activeMemoryRuns,
     deletingSessions,
     getProject,
@@ -185,21 +186,23 @@ function createSessionController(deps) {
 
   async function deleteAgent(expected, contextId, id) {
     const storage = selectedMemory(expected);
-    const session = await withMemory(storage, async () => {
+    const { current: session, record } = await withMemory(storage, async () => {
       if (deletingSessions.has(id)) throw new Error('A sessão já está sendo excluída.');
-      await memory.readAgent(storage, contextId, id);
+      const saved = await memory.readAgent(storage, contextId, id);
       const current = activeMemoryRuns.get(id)?.session ?? sessions.get(id);
       if (current && (current.contextStorage !== storage || current.contextId !== contextId)) {
         throw new Error('A sessão não pertence a este contexto.');
       }
       deletingSessions.set(id, { storage, contextId });
-      return current;
+      return { current, record: saved };
     });
     try {
       await stopSession(session);
       await session?.finished;
       if (session) session.discarded = true;
+      const finalRecord = session ? { ...record, driver: session.driver ?? record.driver, agent: session.name ?? record.agent, usage: session.usage ?? record.usage } : record;
       await withMemory(storage, async () => {
+        await telemetryHistory?.recordDeletedSession(finalRecord).catch(error => console.warn('Telemetry delete record:', error.message));
         await projectStore().forgetSession(expected, id);
         await memory.deleteAgent(storage, contextId, id);
         if (session && sessions.get(id) === session) {

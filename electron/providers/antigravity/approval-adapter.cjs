@@ -21,21 +21,97 @@ function antigravityModels(session, item) {
   }).filter(Boolean);
 }
 
-function questionForm(params) {
+function isOtherField(entry, previous, required) {
+  if (!previous || !previous.options.length || previous.otherKey) return false;
+  if (entry.multiple || entry.options.length || required.has(entry.key)) return false;
+  const key = entry.key.toLowerCase();
+  const prevKey = previous.key.toLowerCase();
+  if (key === 'other' || key === `${prevKey}_other` || key === `${prevKey}other`) return true;
+  return /^(?:other|outra(?:\s+resposta)?)$/i.test(String(entry.rawTitle ?? '').trim());
+}
+
+function parseQuestionForm(params) {
   const properties = params.requestedSchema?.properties;
   const fields = Object.entries(properties ?? {});
   if (!fields.length || fields.length > 16) return;
-  const prompts = fields.map(([key, field]) => {
+  const required = new Set(Array.isArray(params.requestedSchema?.required) ? params.requestedSchema.required : []);
+  const parsed = fields.map(([key, field]) => {
     const multiple = field.type === 'array';
     const schema = multiple ? field.items : field;
     if (schema?.type !== 'string') return;
     const choices = schema.oneOf ?? schema.anyOf ?? schema.enum?.map(value => ({ const: value, title: value })) ?? [];
-    const options = choices.filter(choice => typeof choice.const === 'string' && choice.const.trim())
-      .map(choice => ({ label: choice.const, description: choice.title === choice.const ? undefined : choice.title }));
+    const valid = choices.filter(choice => typeof choice?.const === 'string' && choice.const.trim());
+    const titles = valid.map(choice => (typeof choice.title === 'string' ? choice.title.trim() : ''));
+    const useTitles = valid.length > 0 && titles.every(Boolean) && new Set(titles).size === valid.length;
+    const valueByLabel = new Map();
+    const options = valid.map((choice, idx) => {
+      const label = useTitles ? titles[idx] : choice.const;
+      const description = useTitles
+        ? (typeof choice.description === 'string' && choice.description.trim() ? choice.description.trim() : undefined)
+        : (titles[idx] && titles[idx] !== choice.const ? titles[idx] : (typeof choice.description === 'string' && choice.description.trim() ? choice.description.trim() : undefined));
+      valueByLabel.set(label, choice.const);
+      return description ? { label, description } : { label };
+    });
     if (multiple && !options.length) return;
-    return { key, text: field.title ?? field.description ?? params.message ?? key, multiple, custom: !options.length, options };
+    return {
+      key,
+      rawTitle: field.title,
+      text: field.title ?? field.description ?? params.message ?? key,
+      multiple,
+      custom: !options.length,
+      secret: false,
+      options,
+      valueByLabel,
+      otherKey: undefined,
+    };
   });
-  if (prompts.every(Boolean)) return prompts;
+  if (!parsed.every(Boolean)) return;
+  const merged = [];
+  for (const entry of parsed) {
+    const previous = merged.at(-1);
+    if (isOtherField(entry, previous, required)) {
+      previous.custom = true;
+      previous.otherKey = entry.key;
+    } else {
+      merged.push(entry);
+    }
+  }
+  if (!merged.length) return;
+  const prompts = merged.map(({ key, text, multiple, custom, secret, options }) => ({
+    key, text, multiple, custom, secret, options,
+  }));
+  return { prompts, meta: merged };
+}
+
+function buildQuestionResponse(meta, answers) {
+  if (!answers) return { action: 'cancel' };
+  const content = {};
+  meta.forEach((entry, index) => {
+    const selected = answers[index] ?? [];
+    if (!entry.options.length) {
+      content[entry.key] = selected[0];
+    } else if (entry.multiple) {
+      const known = [];
+      const custom = [];
+      for (const item of selected) {
+        if (entry.valueByLabel.has(item)) known.push(entry.valueByLabel.get(item));
+        else custom.push(item);
+      }
+      if (known.length) content[entry.key] = known;
+      if (custom.length && entry.otherKey) content[entry.otherKey] = custom.join(', ');
+      else if (custom.length) content[entry.key] = [...known, ...custom];
+    } else {
+      const chosen = selected[0];
+      if (entry.valueByLabel.has(chosen)) content[entry.key] = entry.valueByLabel.get(chosen);
+      else if (entry.otherKey) content[entry.otherKey] = chosen;
+      else content[entry.key] = chosen;
+    }
+  });
+  return { action: 'accept', content };
+}
+
+function questionForm(params) {
+  return parseQuestionForm(params)?.prompts;
 }
 
 function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [], bootstrap, transfer, mcpServers = [], showFileChange, editPreview }) {
@@ -93,10 +169,9 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
           allowed => answer(allowed ? allow : reject), command);
         }
       } else if (method === 'elicitation/create') {
-        const prompts = !transfer && prompting && params.sessionId === sessionId && questionForm(params);
-        if (!prompts) respond({ action: 'decline' });
-        else io.question(id, prompts, answers => respond(answers ? { action: 'accept', content: Object.fromEntries(prompts.map(
-          ({ key, multiple }, index) => [key, multiple ? answers[index] : answers[index][0]])) } : { action: 'cancel' }));
+        const form = !transfer && prompting && params.sessionId === sessionId && parseQuestionForm(params);
+        if (!form) respond({ action: 'decline' });
+        else io.question(id, form.prompts, answers => respond(buildQuestionResponse(form.meta, answers)));
       } else io.send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Solicitação não suportada.' } });
     } else if (id === 5) io.finish(error ? 1 : 0);
     else if (error) fail(io, error.message ?? 'O Antigravity não concluiu a operação.');
@@ -152,4 +227,4 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
   } };
 }
 
-module.exports = { initialize, rpc, antigravityModels, antigravityAdapter };
+module.exports = { initialize, rpc, antigravityModels, antigravityAdapter, parseQuestionForm, buildQuestionResponse, questionForm };

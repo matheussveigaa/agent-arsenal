@@ -6,9 +6,17 @@ const {
   splitMarkdownForTelegram,
   formatPreviewText,
   formatApprovalMessage,
+  parseAutoApprovalNotice,
+  formatAutoApprovalSummary,
+  normalizeQuestionPrompts,
   formatQuestionMessage,
   formatUsageMessage,
   formatStatusMessage,
+  formatEffortLabel,
+  parseEffortInput,
+  resolveModelEfforts,
+  getSessionModelInfo,
+  formatSessionIndicator,
 } = require('./telegram-format.cjs');
 
 const LONG_DOCUMENT_THRESHOLD = 14000;
@@ -26,7 +34,8 @@ const BOT_COMMANDS = [
   { command: 'stop', description: 'Encerrar sessão atual' },
   { command: 'delete', description: 'Excluir sessão vinculada' },
   { command: 'provider', description: 'Trocar provedor (Claude, Codex, Antigravity)' },
-  { command: 'model', description: 'Trocar modelo ou esforço' },
+  { command: 'model', description: 'Trocar modelo e esforço' },
+  { command: 'effort', description: 'Trocar nível de esforço do modelo atual' },
   { command: 'autonomous', description: 'Alternar modo autônomo (on/off)' },
   { command: 'skills', description: 'Selecionar skills para a próxima mensagem' },
   { command: 'workflow', description: 'Executar ou controlar workflow' },
@@ -158,6 +167,8 @@ function createTelegramBotService({
   // Per-session sync state
   const deliveredCounts = new Map(); // sessionId -> number of history items already synced
   const streamingState = new Map(); // `${key}|${sessionId}` -> { messageId, lastText, timer, pendingText }
+  const autoApprovalNotices = new Map(); // `${key}|${sessionId}` -> { messageId, autonomousCount, historyCount, lastHtml }
+  const sessionEventQueues = new Map(); // sessionId -> Promise<void>
   const postedApprovals = new Map(); // `${key}|${sessionId}|${requestId}` -> { chatId, threadId, messageId }
   const postedQuestions = new Map(); // `${key}|${sessionId}|${requestId}` -> { chatId, threadId, messageId, selected: Set<string>, multi: boolean, question }
   const syncingSessions = new Set(); // sessionId currently being auto-synced to forum
@@ -284,6 +295,7 @@ function createTelegramBotService({
       lastForumSyncError = '';
       deliveredCounts.set(session.id, info?.history?.length ?? 0);
       const projectLabel = project ? path.basename(project) : '—';
+      const syncedInfo = info || session;
       await safeSendHtml(
         api,
         created.chatId,
@@ -292,7 +304,7 @@ function createTelegramBotService({
           '🖥️ <b>Sessão sincronizada do desktop</b>',
           `Projeto: <code>${escapeHtml(projectLabel)}</code>`,
           `Contexto: <b>${escapeHtml(contextName)}</b>`,
-          `Provedor: <b>${escapeHtml(driverName)}</b>`,
+          formatSessionIndicator(syncedInfo, controller.drivers),
           `Sessão: <code>${escapeHtml(session.id.slice(0, 8))}</code>`,
         ].join('\n'),
       );
@@ -332,14 +344,45 @@ function createTelegramBotService({
     }
   }
 
-  async function sendFormattedMarkdown(api, chatId, threadId, markdown) {
+  async function safeEditHtml(api, chatId, messageId, html, extra = {}) {
+    try {
+      return await api.editMessageText(chatId, messageId, html, { parse_mode: 'HTML', ...extra });
+    } catch (error) {
+      const desc = String(error?.description || error?.message || '');
+      if (/message is not modified/i.test(desc)) return null;
+      if (!/can't parse entities/i.test(desc)) throw error;
+      const plain = html.replace(/<[^>]+>/g, '');
+      return api.editMessageText(chatId, messageId, plain.slice(0, 4096), extra);
+    }
+  }
+
+  function enqueueSessionEvent(sessionId, task) {
+    if (!sessionId) return task();
+    const prev = sessionEventQueues.get(sessionId) || Promise.resolve();
+    const next = prev.catch(() => {}).then(task);
+    const tracked = next.finally(() => {
+      if (sessionEventQueues.get(sessionId) === tracked) {
+        sessionEventQueues.delete(sessionId);
+      }
+    });
+    sessionEventQueues.set(sessionId, tracked);
+    return next;
+  }
+
+  async function sendFormattedMarkdown(api, chatId, threadId, markdown, { footerHtml = '' } = {}) {
     const text = String(markdown ?? '').trim();
     if (!text) return;
+    const suffix = footerHtml ? `\n\n${footerHtml}` : '';
     if (text.length > LONG_DOCUMENT_THRESHOLD) {
       const preview = text.slice(0, 1200) + '\n\n... (resposta completa anexada em arquivo)';
       const chunks = splitMarkdownForTelegram(preview);
-      for (const chunk of chunks) {
-        await api.sendMessage(chatId, chunk.text, threadOptions(threadId, chunk.parseMode ? { parse_mode: chunk.parseMode } : {}));
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunk = chunks[i];
+        const isLast = i === chunks.length - 1;
+        const body = isLast && suffix && chunk.parseMode === 'HTML' && (chunk.text.length + suffix.length) <= 4096
+          ? chunk.text + suffix
+          : chunk.text;
+        await api.sendMessage(chatId, body, threadOptions(threadId, chunk.parseMode ? { parse_mode: chunk.parseMode } : {}));
       }
       await api.sendDocument(
         chatId,
@@ -349,12 +392,24 @@ function createTelegramBotService({
       return;
     }
     const chunks = splitMarkdownForTelegram(text);
-    for (const chunk of chunks) {
-      try {
-        await api.sendMessage(chatId, chunk.text, threadOptions(threadId, chunk.parseMode ? { parse_mode: chunk.parseMode } : {}));
-      } catch {
-        await api.sendMessage(chatId, chunk.text.replace(/<[^>]+>/g, '').slice(0, 4096), threadOptions(threadId));
+    let footerSent = !suffix;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i];
+      const isLast = i === chunks.length - 1;
+      let body = chunk.text;
+      if (isLast && suffix && chunk.parseMode === 'HTML' && (body.length + suffix.length) <= 4096) {
+        body += suffix;
+        footerSent = true;
       }
+      try {
+        await api.sendMessage(chatId, body, threadOptions(threadId, chunk.parseMode ? { parse_mode: chunk.parseMode } : {}));
+      } catch {
+        const plainFooter = footerSent && footerHtml ? `\n\n${footerHtml.replace(/<[^>]+>/g, '')}` : '';
+        await api.sendMessage(chatId, (chunk.text.replace(/<[^>]+>/g, '') + plainFooter).slice(0, 4096), threadOptions(threadId));
+      }
+    }
+    if (!footerSent && footerHtml) {
+      await safeSendHtml(api, chatId, threadId, footerHtml);
     }
   }
 
@@ -449,14 +504,16 @@ function createTelegramBotService({
     return { ...resolved, sessionId: launched.id, session: info };
   }
 
-  async function flushStreamMessage(api, streamKey, chatId, threadId) {
+  async function flushStreamMessage(api, streamKey, chatId, threadId, sessionId) {
     const entry = streamingState.get(streamKey);
     if (!entry) return;
     entry.timer = null;
     const text = entry.pendingText;
     if (!text || text === entry.lastText) return;
-    const snippet = text.length > 3500 ? `...\n${text.slice(-3400)}` : text;
-    const formatted = `⏳ <b>Em andamento...</b>\n\n${escapeHtml(snippet)}`;
+    const session = sessionId ? controller.getSessionInfo(sessionId) : null;
+    const indicator = session ? `\n${formatSessionIndicator(session, controller.drivers)}` : '';
+    const snippet = text.length > 3400 ? `...\n${text.slice(-3300)}` : text;
+    const formatted = `⏳ <b>Em andamento...</b>${indicator}\n\n${escapeHtml(snippet)}`;
     try {
       if (!entry.messageId) {
         const sent = await api.sendMessage(chatId, formatted, threadOptions(threadId, { parse_mode: 'HTML' }));
@@ -476,6 +533,126 @@ function createTelegramBotService({
     if (entry?.timer) clearTimeout(entry.timer);
     streamingState.delete(streamKey);
     return entry;
+  }
+
+  function clearAutoApprovalFor(key, sessionId) {
+    autoApprovalNotices.delete(`${key}|${sessionId}`);
+  }
+
+  function clearAutoApprovalForSession(sessionId) {
+    const suffix = `|${sessionId}`;
+    for (const mapKey of autoApprovalNotices.keys()) {
+      if (mapKey.endsWith(suffix)) autoApprovalNotices.delete(mapKey);
+    }
+  }
+
+  function recordAutoApproval(key, sessionId, parsed) {
+    const mapKey = `${key}|${sessionId}`;
+    let group = autoApprovalNotices.get(mapKey);
+    if (!group) {
+      group = { messageId: null, autonomousCount: 0, historyCount: 0, lastHtml: '' };
+      autoApprovalNotices.set(mapKey, group);
+    }
+    if (parsed.source === 'history') group.historyCount += 1;
+    else group.autonomousCount += 1;
+    return group;
+  }
+
+  async function flushAutoApprovalMessage(api, key, sessionId, chatId, threadId) {
+    const mapKey = `${key}|${sessionId}`;
+    const group = autoApprovalNotices.get(mapKey);
+    if (!group) return;
+    const html = formatAutoApprovalSummary(group);
+    if (!html || html === group.lastHtml) return;
+    if (group.messageId) {
+      try {
+        await safeEditHtml(api, chatId, group.messageId, html);
+        group.lastHtml = html;
+        return;
+      } catch {
+        // Fall back to sending a new message if the previous one was deleted or cannot be edited
+      }
+    }
+    const sent = await safeSendHtml(api, chatId, threadId, html);
+    if (sent?.message_id) group.messageId = sent.message_id;
+    group.lastHtml = html;
+  }
+
+  function buildQuestionKeyboard({ mapKey, bindingKey, session, requestId, prompts, stepIndex, selected }) {
+    const prompt = prompts[stepIndex] || { options: [], multiple: false, custom: true };
+    const kb = new InlineKeyboard();
+    prompt.options.forEach((opt, idx) => {
+      const prefix = `${prompt.multiple && selected.has(opt.label) ? '✅ ' : ''}${idx + 1}. `;
+      const maxLabel = Math.max(12, 54 - prefix.length);
+      const shortLabel = opt.label.length > maxLabel ? `${opt.label.slice(0, maxLabel - 1)}…` : opt.label;
+      kb.text(`${prefix}${shortLabel}`, registerCallback({
+        action: 'question-opt',
+        mapKey,
+        sessionId: session.id,
+        project: session.project,
+        contextId: session.contextId,
+        requestId,
+        stepIndex,
+        index: idx,
+      })).row();
+    });
+    if (prompt.multiple && prompt.options.length) {
+      kb.text(stepIndex + 1 < prompts.length ? '➡️ Próxima pergunta' : '📨 Enviar seleção', registerCallback({
+        action: 'question-submit',
+        mapKey,
+        sessionId: session.id,
+        project: session.project,
+        contextId: session.contextId,
+        requestId,
+        stepIndex,
+      })).row();
+    }
+    if (prompt.custom || !prompt.options.length) {
+      kb.text('✍️ Responder por texto', registerCallback({
+        action: 'question-text',
+        mapKey,
+        bindingKey,
+        sessionId: session.id,
+        project: session.project,
+        contextId: session.contextId,
+        requestId,
+        stepIndex,
+      }));
+    }
+    kb.text('🚫 Cancelar', registerCallback({
+      action: 'question-cancel',
+      mapKey,
+      bindingKey,
+      sessionId: session.id,
+      project: session.project,
+      contextId: session.contextId,
+      requestId,
+    }));
+    return kb;
+  }
+
+  async function advanceOrFinishQuestion(api, mapKey, state, stepAnswer) {
+    const { prompts, stepIndex, session, question, chatId, messageId, bindingKey } = state;
+    state.answers[stepIndex] = stepAnswer;
+    state.selected.clear();
+    if (stepIndex + 1 < prompts.length) {
+      state.stepIndex = stepIndex + 1;
+      const kb = buildQuestionKeyboard({
+        mapKey,
+        bindingKey,
+        session,
+        requestId: question.id,
+        prompts,
+        stepIndex: state.stepIndex,
+        selected: state.selected,
+      });
+      await safeEditHtml(api, chatId, messageId, formatQuestionMessage(question, state.stepIndex), { reply_markup: kb }).catch(() => {});
+      return false;
+    }
+    controller.answerQuestion(session.project, session.contextId, session.id, question.id, state.answers);
+    postedQuestions.delete(mapKey);
+    await api.editMessageReplyMarkup(chatId, messageId, { reply_markup: undefined }).catch(() => {});
+    return true;
   }
 
   async function syncApprovalsAndQuestions(api, session, bindings) {
@@ -498,6 +675,12 @@ function createTelegramBotService({
       const [, sessId, reqId] = mapKey.split('|');
       if (sessId === session.id && !activeQuestionIds.has(reqId)) {
         postedQuestions.delete(mapKey);
+        if (posted.bindingKey) {
+          const pendingText = awaitingQuestionText.get(posted.bindingKey);
+          if (pendingText && pendingText.sessionId === session.id && pendingText.requestId === reqId) {
+            awaitingQuestionText.delete(posted.bindingKey);
+          }
+        }
         try {
           await api.editMessageReplyMarkup(posted.chatId, posted.messageId, { reply_markup: undefined });
         } catch {}
@@ -523,61 +706,148 @@ function createTelegramBotService({
       for (const question of session.state?.questions || []) {
         const mapKey = `${binding.key}|${session.id}|${question.id}`;
         if (postedQuestions.has(mapKey)) continue;
-        const items = Array.isArray(question.questions) ? question.questions : [question];
-        const first = items[0] || {};
-        const kb = new InlineKeyboard();
-        const options = Array.isArray(first.options) ? first.options : [];
-        if (items.length === 1 && options.length) {
-          options.forEach((opt, idx) => {
-            const label = typeof opt === 'string' ? opt : opt.label;
-            kb.text(String(label).slice(0, 48), registerCallback({
-              action: 'question-opt',
-              mapKey,
-              sessionId: session.id,
-              project: session.project,
-              contextId: session.contextId,
-              requestId: question.id,
-              label,
-              index: idx,
-              multi: Boolean(first.multiSelect || first.is_multi_select),
-            })).row();
-          });
-          if (first.multiSelect || first.is_multi_select) {
-            kb.text('📨 Enviar seleção', registerCallback({
-              action: 'question-submit',
-              mapKey,
-              sessionId: session.id,
-              project: session.project,
-              contextId: session.contextId,
-              requestId: question.id,
-            })).row();
-          }
-        }
-        kb.text('✍️ Responder por texto', registerCallback({
-          action: 'question-text',
+        const prompts = normalizeQuestionPrompts(question);
+        if (!prompts.length) continue;
+        const selected = new Set();
+        const kb = buildQuestionKeyboard({
+          mapKey,
           bindingKey: binding.key,
-          sessionId: session.id,
-          project: session.project,
-          contextId: session.contextId,
+          session,
           requestId: question.id,
-        }))
-          .text('🚫 Cancelar', registerCallback({
-            action: 'question-cancel',
-            sessionId: session.id,
-            project: session.project,
-            contextId: session.contextId,
-            requestId: question.id,
-          }));
-
-        const sent = await safeSendHtml(api, chatId, threadId, formatQuestionMessage(question), { reply_markup: kb });
+          prompts,
+          stepIndex: 0,
+          selected,
+        });
+        const sent = await safeSendHtml(api, chatId, threadId, formatQuestionMessage(question, 0), { reply_markup: kb });
         postedQuestions.set(mapKey, {
           chatId,
           threadId,
           messageId: sent.message_id,
-          selected: new Set(),
-          multi: Boolean(first.multiSelect || first.is_multi_select),
+          bindingKey: binding.key,
+          session,
+          prompts,
+          stepIndex: 0,
+          selected,
+          answers: prompts.map(() => []),
           question,
         });
+      }
+    }
+  }
+
+  async function processSessionControllerEvent(event) {
+    if (!bot) return;
+    const api = bot.api;
+
+    if (event.type === 'conversation-changed' && event.id) {
+      const bindings = await configStore.findBindingsBySession(event.id);
+      if (!bindings.length) return;
+      const session = controller.getSessionInfo(event.id);
+      if (!session) return;
+
+      await syncApprovalsAndQuestions(api, session, bindings);
+
+      const history = session.history || [];
+      const prevCount = deliveredCounts.get(event.id) ?? 0;
+      if (history.length > prevCount) {
+        const newEntries = history.slice(prevCount);
+        deliveredCounts.set(event.id, history.length);
+        let dirtyAutoApproval = false;
+        const flushAutoApprovals = async () => {
+          if (!dirtyAutoApproval) return;
+          dirtyAutoApproval = false;
+          for (const binding of bindings) {
+            const { chatId, threadId } = parseBindingKey(binding.key);
+            await flushAutoApprovalMessage(api, binding.key, event.id, chatId, threadId);
+          }
+        };
+
+        for (const entry of newEntries) {
+          if (entry.kind === 'user') {
+            await flushAutoApprovals();
+            for (const binding of bindings) {
+              clearAutoApprovalFor(binding.key, event.id);
+            }
+          } else if (entry.kind === 'assistant' && entry.text) {
+            await flushAutoApprovals();
+            const indicator = formatSessionIndicator(session, controller.drivers);
+            for (const binding of bindings) {
+              const { chatId, threadId } = parseBindingKey(binding.key);
+              clearAutoApprovalFor(binding.key, event.id);
+              const stream = clearStreamFor(binding.key, event.id);
+              if (stream?.messageId) {
+                try { await api.deleteMessage(chatId, stream.messageId); } catch {}
+              }
+              await sendFormattedMarkdown(api, chatId, threadId, entry.text, { footerHtml: indicator });
+            }
+          } else if (entry.kind === 'error' && entry.text) {
+            await flushAutoApprovals();
+            for (const binding of bindings) {
+              const { chatId, threadId } = parseBindingKey(binding.key);
+              clearAutoApprovalFor(binding.key, event.id);
+              clearStreamFor(binding.key, event.id);
+              await safeSendHtml(api, chatId, threadId, `⚠️ <b>Erro:</b> ${escapeHtml(entry.text)}`);
+            }
+          } else if (entry.kind === 'notice' && entry.text) {
+            const autoApproval = parseAutoApprovalNotice(entry.text);
+            if (autoApproval) {
+              for (const binding of bindings) {
+                recordAutoApproval(binding.key, event.id, autoApproval);
+              }
+              dirtyAutoApproval = true;
+            } else {
+              await flushAutoApprovals();
+              for (const binding of bindings) {
+                const { chatId, threadId } = parseBindingKey(binding.key);
+                await safeSendHtml(api, chatId, threadId, `ℹ️ ${escapeHtml(entry.text)}`);
+              }
+            }
+          }
+        }
+        await flushAutoApprovals();
+      }
+      await syncTopicName(api, session, bindings);
+      return;
+    }
+
+    if (event.type === 'session-provider' && event.id && event.provider) {
+      const bindings = await configStore.findBindingsBySession(event.id);
+      const session = controller.getSessionInfo(event.id);
+      const updatedSession = session
+        ? { ...session, driver: event.provider.driver, name: event.provider.name || event.provider.driver }
+        : { driver: event.provider.driver, name: event.provider.name || event.provider.driver };
+      const indicator = formatSessionIndicator(updatedSession, controller.drivers);
+      for (const binding of bindings) {
+        const { chatId, threadId } = parseBindingKey(binding.key);
+        await safeSendHtml(
+          api,
+          chatId,
+          threadId,
+          `🔄 Provedor alterado para <b>${escapeHtml(event.provider.name || event.provider.driver)}</b>.\n${indicator}`,
+        );
+      }
+      if (session) {
+        await syncTopicName(api, updatedSession, bindings);
+      }
+      return;
+    }
+
+    if (event.type === 'session-error' && event.id && event.text) {
+      const bindings = await configStore.findBindingsBySession(event.id);
+      for (const binding of bindings) {
+        const { chatId, threadId } = parseBindingKey(binding.key);
+        await safeSendHtml(api, chatId, threadId, `⚠️ ${escapeHtml(event.text)}`);
+      }
+      return;
+    }
+
+    if (event.type === 'exit' && event.id) {
+      const bindings = await configStore.findBindingsBySession(event.id);
+      clearAutoApprovalForSession(event.id);
+      for (const binding of bindings) {
+        const { chatId, threadId } = parseBindingKey(binding.key);
+        clearStreamFor(binding.key, event.id);
+        await safeSendHtml(api, chatId, threadId, `⏹️ Sessão encerrada (código ${escapeHtml(event.exitCode ?? 0)}).`);
       }
     }
   }
@@ -609,10 +879,10 @@ function createTelegramBotService({
         entry.pendingText = previewText;
         if (!entry.timer) {
           if (streamThrottleMs <= 0) {
-            await flushStreamMessage(api, streamKey, chatId, threadId);
+            await flushStreamMessage(api, streamKey, chatId, threadId, event.id);
           } else {
             entry.timer = setTimeout(() => {
-              void flushStreamMessage(api, streamKey, chatId, threadId);
+              void flushStreamMessage(api, streamKey, chatId, threadId, event.id);
             }, streamThrottleMs);
           }
         }
@@ -620,81 +890,8 @@ function createTelegramBotService({
       return;
     }
 
-    if (event.type === 'conversation-changed' && event.id) {
-      const bindings = await configStore.findBindingsBySession(event.id);
-      if (!bindings.length) return;
-      const session = controller.getSessionInfo(event.id);
-      if (!session) return;
-
-      await syncApprovalsAndQuestions(api, session, bindings);
-
-      const history = session.history || [];
-      const prevCount = deliveredCounts.get(event.id) ?? 0;
-      if (history.length > prevCount) {
-        const newEntries = history.slice(prevCount);
-        deliveredCounts.set(event.id, history.length);
-        for (const entry of newEntries) {
-          if (entry.kind === 'assistant' && entry.text) {
-            for (const binding of bindings) {
-              const { chatId, threadId } = parseBindingKey(binding.key);
-              const stream = clearStreamFor(binding.key, event.id);
-              if (stream?.messageId) {
-                try { await api.deleteMessage(chatId, stream.messageId); } catch {}
-              }
-              await sendFormattedMarkdown(api, chatId, threadId, entry.text);
-            }
-          } else if (entry.kind === 'error' && entry.text) {
-            for (const binding of bindings) {
-              const { chatId, threadId } = parseBindingKey(binding.key);
-              clearStreamFor(binding.key, event.id);
-              await safeSendHtml(api, chatId, threadId, `⚠️ <b>Erro:</b> ${escapeHtml(entry.text)}`);
-            }
-          } else if (entry.kind === 'notice' && entry.text) {
-            for (const binding of bindings) {
-              const { chatId, threadId } = parseBindingKey(binding.key);
-              await safeSendHtml(api, chatId, threadId, `ℹ️ ${escapeHtml(entry.text)}`);
-            }
-          }
-        }
-      }
-      await syncTopicName(api, session, bindings);
-      return;
-    }
-
-    if (event.type === 'session-provider' && event.id && event.provider) {
-      const bindings = await configStore.findBindingsBySession(event.id);
-      const session = controller.getSessionInfo(event.id);
-      for (const binding of bindings) {
-        const { chatId, threadId } = parseBindingKey(binding.key);
-        await safeSendHtml(
-          api,
-          chatId,
-          threadId,
-          `🔄 Provedor alterado para <b>${escapeHtml(event.provider.name || event.provider.driver)}</b>.`,
-        );
-      }
-      if (session) {
-        await syncTopicName(api, { ...session, driver: event.provider.driver, name: event.provider.name || event.provider.driver }, bindings);
-      }
-      return;
-    }
-
-    if (event.type === 'session-error' && event.id && event.text) {
-      const bindings = await configStore.findBindingsBySession(event.id);
-      for (const binding of bindings) {
-        const { chatId, threadId } = parseBindingKey(binding.key);
-        await safeSendHtml(api, chatId, threadId, `⚠️ ${escapeHtml(event.text)}`);
-      }
-      return;
-    }
-
-    if (event.type === 'exit' && event.id) {
-      const bindings = await configStore.findBindingsBySession(event.id);
-      for (const binding of bindings) {
-        const { chatId, threadId } = parseBindingKey(binding.key);
-        clearStreamFor(binding.key, event.id);
-        await safeSendHtml(api, chatId, threadId, `⏹️ Sessão encerrada (código ${escapeHtml(event.exitCode ?? 0)}).`);
-      }
+    if (event.id && ['conversation-changed', 'session-provider', 'session-error', 'exit'].includes(event.type)) {
+      return enqueueSessionEvent(event.id, () => processSessionControllerEvent(event));
     }
   }
 
@@ -767,7 +964,8 @@ function createTelegramBotService({
         '',
         '<b>Configuração do Chat</b>',
         '/provider — trocar provedor (Claude, Codex, Antigravity)',
-        '/model — trocar modelo / esforço',
+        '/model [modelo] [esforço] — trocar modelo e esforço',
+        '/effort [nível] — trocar nível de esforço do modelo atual',
         '/autonomous [on|off] — alternar modo autônomo',
         '/skills — selecionar skills para a próxima mensagem',
         '/workflow — executar ou controlar workflow',
@@ -842,6 +1040,7 @@ function createTelegramBotService({
         session,
         git,
         pendingSkills: pendingSkills.get(key) || [],
+        drivers: controller.drivers,
       });
       await safeSendHtml(ctx.api, ctx.chat.id, threadId, html);
     });
@@ -1017,18 +1216,19 @@ function createTelegramBotService({
           }
           if (topic) {
             const created = await ensureActiveSession(topic.key, { autoCreate: true, driverOverride: availableDriver, initialPrompt });
+            const indicator = formatSessionIndicator(created.session, controller.drivers);
             await safeSendHtml(
               ctx.api,
               topic.chatId,
               topic.threadId,
-              `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.`,
+              `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.\n${indicator}`,
             );
             if (ctx.chat.id !== topic.chatId || threadId !== topic.threadId) {
               await safeSendHtml(
                 ctx.api,
                 ctx.chat.id,
                 threadId,
-                `✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.`,
+                `✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.\n${indicator}`,
               );
             }
             return;
@@ -1037,6 +1237,7 @@ function createTelegramBotService({
         // Clear current session binding so ensureActiveSession creates a fresh one
         await configStore.setBinding(key, { project: resolved.project, contextId: resolved.contextId, sessionId: null });
         const created = await ensureActiveSession(key, { autoCreate: true, driverOverride, initialPrompt });
+        const indicator = formatSessionIndicator(created.session, controller.drivers);
         const fallbackWarning = topicError
           ? `\n\n⚠️ Não foi possível criar o tópico automaticamente: ${escapeHtml(topicError)}`
           : '';
@@ -1044,7 +1245,7 @@ function createTelegramBotService({
           ctx.api,
           ctx.chat.id,
           threadId,
-          `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.${fallbackWarning}`,
+          `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.\n${indicator}${fallbackWarning}`,
         );
       } catch (error) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
@@ -1070,7 +1271,8 @@ function createTelegramBotService({
         }, { announce: true }));
         const info = controller.getSessionInfo(resumed.id);
         deliveredCounts.set(resumed.id, info?.history?.length ?? 0);
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `▶️ Sessão <code>${escapeHtml(resumed.id.slice(0, 8))}</code> retomada (${fresh ? 'nova conversa com memória' : 'continuação'}).`);
+        const indicator = info ? `\n${formatSessionIndicator(info, controller.drivers)}` : '';
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `▶️ Sessão <code>${escapeHtml(resumed.id.slice(0, 8))}</code> retomada (${fresh ? 'nova conversa com memória' : 'continuação'}).${indicator}`);
       } catch (error) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
       }
@@ -1143,39 +1345,273 @@ function createTelegramBotService({
         ctx.chat.id,
         threadId,
         session && !session.exited
-          ? `🔄 <b>Trocar provedor da sessão</b> (atual: ${escapeHtml(session.name)}):`
+          ? `🔄 <b>Trocar provedor da sessão</b>\n${formatSessionIndicator(session, controller.drivers)}`
           : '🔄 <b>Definir provedor padrão para novas sessões:</b>',
         { reply_markup: kb },
       );
     });
 
+    function isSameActiveModel(session, candidateModelId, isDefault = false) {
+      const configured = session?.state?.configuration?.model;
+      const effective = session?.state?.effective?.model;
+      if (configured) return candidateModelId === configured;
+      if (effective && candidateModelId === effective) return true;
+      if (candidateModelId === 'default' || isDefault) return true;
+      return false;
+    }
+
+    function buildEffortSelectionView({
+      project,
+      contextId,
+      sessionId,
+      session,
+      modelId,
+      modelLabel,
+      efforts,
+      defaultEffort,
+      isDefault = false,
+      onlyEffort = false,
+      showBack = true,
+    }) {
+      const indicator = formatSessionIndicator(session, controller.drivers);
+      const sameModel = onlyEffort || isSameActiveModel(session, modelId, isDefault);
+      const currentConfiguredModel = session?.state?.configuration?.model;
+      const currentConfiguredEffort = sameModel ? session?.state?.configuration?.effort : undefined;
+      const keepCurrentModel = onlyEffort || sameModel;
+      const targetModel = modelId === 'default' ? undefined : modelId;
+      const providerName = session?.name || controller.drivers?.[session?.driver]?.displayName || session?.driver || 'Sessão';
+
+      const kb = new InlineKeyboard();
+      const defaultMark = sameModel && !currentConfiguredEffort ? '✅ ' : '';
+      const defaultSuffix = defaultEffort ? ` (${formatEffortLabel(defaultEffort)})` : '';
+      kb.text(`${defaultMark}Padrão${defaultSuffix}`.slice(0, 56), registerCallback({
+        action: 'change-model',
+        project,
+        contextId,
+        sessionId,
+        model: targetModel,
+        keepCurrentModel,
+        currentConfiguredModel,
+        effort: undefined,
+        providerName,
+      })).row();
+
+      for (let i = 0; i < efforts.length; i += 2) {
+        for (const level of efforts.slice(i, i + 2)) {
+          const mark = sameModel && currentConfiguredEffort === level ? '✅ ' : '';
+          kb.text(`${mark}${formatEffortLabel(level)}`.slice(0, 28), registerCallback({
+            action: 'change-model',
+            project,
+            contextId,
+            sessionId,
+            model: targetModel,
+            keepCurrentModel,
+            currentConfiguredModel,
+            effort: level,
+            providerName,
+          }));
+        }
+        kb.row();
+      }
+
+      if (showBack) {
+        kb.text('⬅️ Voltar aos modelos', registerCallback({
+          action: 'back-to-models',
+          project,
+          contextId,
+          sessionId,
+        }));
+      }
+      kb.text('Cancelar', registerCallback({ action: 'noop' }));
+
+      const heading = onlyEffort
+        ? '⚡ <b>Alterar esforço do modelo atual</b>'
+        : `⚡ <b>Esforço para ${escapeHtml(modelLabel || modelId)}</b>`;
+      const html = `${heading}\n${indicator}\n\nEscolha o nível de esforço desejado:`;
+      return { html, reply_markup: kb };
+    }
+
+    function buildModelListView({ project, contextId, sessionId, session, models }) {
+      const indicator = formatSessionIndicator(session, controller.drivers);
+      const info = getSessionModelInfo(session, controller.drivers);
+      const currentModelItem = models.find(m => m.id === info.configuredModel)
+        || models.find(m => m.id === info.rawModel)
+        || models.find(m => m.isDefault);
+      const currentEfforts = resolveModelEfforts(currentModelItem, session.driver, info.effort);
+
+      if (!models.length) {
+        if (!currentEfforts.length) {
+          return {
+            html: `Nenhum catálogo de modelos retornado para <b>${escapeHtml(info.provider)}</b>.\n${indicator}`,
+            reply_markup: undefined,
+          };
+        }
+        const effortView = buildEffortSelectionView({
+          project,
+          contextId,
+          sessionId,
+          session,
+          modelId: info.configuredModel,
+          modelLabel: info.model,
+          efforts: currentEfforts,
+          defaultEffort: currentModelItem?.defaultEffort,
+          onlyEffort: true,
+          showBack: false,
+        });
+        return {
+          html: `🧠 <b>Modelo e esforço</b>\n${indicator}\n\n<i>Catálogo de modelos indisponível no momento. Você ainda pode ajustar o esforço:</i>`,
+          reply_markup: effortView.reply_markup,
+        };
+      }
+
+      const kb = new InlineKeyboard();
+      for (const item of models.slice(0, 15)) {
+        const mark = isSameActiveModel(session, item.id, item.isDefault) ? '✅ ' : '';
+        kb.text(`${mark}${item.label || item.id}`.slice(0, 56), registerCallback({
+          action: 'select-model',
+          project,
+          contextId,
+          sessionId,
+          model: item.id,
+          modelLabel: item.label || item.id,
+          efforts: Array.isArray(item.efforts) ? item.efforts : undefined,
+          defaultEffort: item.defaultEffort,
+          isDefault: Boolean(item.isDefault),
+        })).row();
+      }
+      if (currentEfforts.length) {
+        kb.text(`⚡ Alterar esforço (${info.effortLabel})`.slice(0, 56), registerCallback({
+          action: 'select-effort-only',
+          project,
+          contextId,
+          sessionId,
+        })).row();
+      }
+      kb.text('Cancelar', registerCallback({ action: 'noop' }));
+
+      const html = [
+        '🧠 <b>Modelo e esforço</b>',
+        indicator,
+        '',
+        'Selecione um modelo (em seguida escolha o esforço) ou altere apenas o esforço atual:',
+      ].join('\n');
+      return { html, reply_markup: kb };
+    }
+
+    async function applySessionModelAndReply(api, chatId, threadId, { project, contextId, sessionId, options }) {
+      await controller.changeSessionModel(project, contextId, sessionId, options);
+      const updated = controller.getSessionInfo(sessionId);
+      const indicator = updated
+        ? formatSessionIndicator(updated, controller.drivers)
+        : `🤖 <code>${escapeHtml(options.model || 'padrão')}</code> · Esforço: <b>${escapeHtml(formatEffortLabel(options.effort))}</b>`;
+      await safeSendHtml(api, chatId, threadId, `✅ Configuração atualizada!\n${indicator}`);
+    }
+
     instance.command('model', async ctx => {
       const threadId = ctx.message?.message_thread_id;
       const key = bindingKey(ctx.chat.id, threadId);
+      const rawArgs = (ctx.match || '').trim();
       try {
         const { project, contextId, sessionId, session } = await ensureActiveSession(key, { autoCreate: false });
         if (!session) {
           await safeSendHtml(ctx.api, ctx.chat.id, threadId, 'Nenhuma sessão ativa. Use /new ou /sessions primeiro.');
           return;
         }
-        const models = await controller.harnessModels(project, session.driver);
-        if (!models.length) {
-          await safeSendHtml(ctx.api, ctx.chat.id, threadId, `Nenhum catálogo de modelos retornado para ${escapeHtml(session.name)}.`);
-          return;
-        }
-        const currentModel = session.state?.configuration?.model || session.state?.effective?.model;
-        const kb = new InlineKeyboard();
-        for (const item of models.slice(0, 15)) {
-          const mark = item.id === currentModel ? '✅ ' : '';
-          kb.text(`${mark}${item.label || item.id}`.slice(0, 56), registerCallback({
-            action: 'change-model',
+        const models = await controller.harnessModels(project, session.driver).catch(() => []);
+        if (rawArgs) {
+          const parts = rawArgs.split(/\s+/);
+          const currentConfiguredModel = session.state?.configuration?.model;
+          const singleEffort = parseEffortInput(rawArgs);
+          if (singleEffort.matched && !models.some(m => m.id === rawArgs)) {
+            await applySessionModelAndReply(ctx.api, ctx.chat.id, threadId, {
+              project,
+              contextId,
+              sessionId,
+              options: { model: currentConfiguredModel, effort: singleEffort.effort },
+            });
+            return;
+          }
+          const modelArg = parts[0];
+          const effortArg = parts.slice(1).join(' ');
+          const parsedEffort = effortArg ? parseEffortInput(effortArg) : { matched: false };
+          if (effortArg && !parsedEffort.matched) {
+            await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ Nível de esforço inválido: <code>${escapeHtml(effortArg)}</code>.`);
+            return;
+          }
+          const matchedModel = models.find(m => m.id === modelArg);
+          const sameModel = isSameActiveModel(session, modelArg, matchedModel?.isDefault);
+          const targetModel = sameModel
+            ? currentConfiguredModel
+            : (modelArg === 'default' ? undefined : modelArg);
+          const targetEffort = effortArg ? parsedEffort.effort : session.state?.configuration?.effort;
+          await applySessionModelAndReply(ctx.api, ctx.chat.id, threadId, {
             project,
             contextId,
             sessionId,
-            model: item.id,
-          })).row();
+            options: { model: targetModel, effort: targetEffort },
+          });
+          return;
         }
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `🧠 <b>Modelos disponíveis (${escapeHtml(session.name)}):</b>`, { reply_markup: kb });
+        const view = buildModelListView({ project, contextId, sessionId, session, models });
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, view.html, view.reply_markup ? { reply_markup: view.reply_markup } : {});
+      } catch (error) {
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+      }
+    });
+
+    instance.command('effort', async ctx => {
+      const threadId = ctx.message?.message_thread_id;
+      const key = bindingKey(ctx.chat.id, threadId);
+      const rawArg = (ctx.match || '').trim();
+      try {
+        const { project, contextId, sessionId, session } = await ensureActiveSession(key, { autoCreate: false });
+        if (!session) {
+          await safeSendHtml(ctx.api, ctx.chat.id, threadId, 'Nenhuma sessão ativa. Use /new ou /sessions primeiro.');
+          return;
+        }
+        const currentConfiguredModel = session.state?.configuration?.model;
+        if (rawArg) {
+          const parsed = parseEffortInput(rawArg);
+          if (!parsed.matched) {
+            await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ Nível de esforço inválido: <code>${escapeHtml(rawArg)}</code>. Use /effort sem argumentos para escolher pelas opções.`);
+            return;
+          }
+          await applySessionModelAndReply(ctx.api, ctx.chat.id, threadId, {
+            project,
+            contextId,
+            sessionId,
+            options: { model: currentConfiguredModel, effort: parsed.effort },
+          });
+          return;
+        }
+        const models = await controller.harnessModels(project, session.driver).catch(() => []);
+        const info = getSessionModelInfo(session, controller.drivers);
+        const currentModelItem = models.find(m => m.id === info.configuredModel)
+          || models.find(m => m.id === info.rawModel)
+          || models.find(m => m.isDefault);
+        const efforts = resolveModelEfforts(currentModelItem, session.driver, info.effort);
+        if (!efforts.length) {
+          await safeSendHtml(
+            ctx.api,
+            ctx.chat.id,
+            threadId,
+            `ℹ️ O modelo atual (<code>${escapeHtml(info.model)}</code>) não possui níveis de esforço configuráveis.\n${formatSessionIndicator(session, controller.drivers)}`,
+          );
+          return;
+        }
+        const view = buildEffortSelectionView({
+          project,
+          contextId,
+          sessionId,
+          session,
+          modelId: currentConfiguredModel,
+          modelLabel: currentModelItem?.label || info.model,
+          efforts,
+          defaultEffort: currentModelItem?.defaultEffort,
+          onlyEffort: true,
+          showBack: models.length > 0,
+        });
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, view.html, { reply_markup: view.reply_markup });
       } catch (error) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
       }
@@ -1377,8 +1813,9 @@ function createTelegramBotService({
             await configStore.setBinding(payload.key, { project: payload.project, contextId: payload.contextId, sessionId: payload.sessionId });
             const info = controller.getSessionInfo(payload.sessionId);
             if (info) deliveredCounts.set(payload.sessionId, info.history?.length ?? 0);
+            const indicator = info ? `\n${formatSessionIndicator(info, controller.drivers)}` : '';
             await ctx.answerCallbackQuery({ text: 'Sessão vinculada!' });
-            await ctx.editMessageText(`✅ Sessão <code>${escapeHtml(payload.sessionId.slice(0, 8))}</code> vinculada a este chat.`, { parse_mode: 'HTML' }).catch(() => {});
+            await ctx.editMessageText(`✅ Sessão <code>${escapeHtml(payload.sessionId.slice(0, 8))}</code> vinculada a este chat.${indicator}`, { parse_mode: 'HTML' }).catch(() => {});
             break;
           }
 
@@ -1410,23 +1847,25 @@ function createTelegramBotService({
                 }
                 if (topic) {
                   const created = await ensureActiveSession(topic.key, { autoCreate: true, driverOverride: availableDriver });
+                  const indicator = formatSessionIndicator(created.session, controller.drivers);
                   await safeSendHtml(
                     ctx.api,
                     topic.chatId,
                     topic.threadId,
-                    `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.`,
+                    `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.\n${indicator}`,
                   );
                   await ctx.answerCallbackQuery({ text: 'Tópico e sessão criados!' });
-                  await ctx.editMessageText(`✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.`, { parse_mode: 'HTML' }).catch(() => {});
+                  await ctx.editMessageText(`✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.\n${indicator}`, { parse_mode: 'HTML' }).catch(() => {});
                   break;
                 }
               }
             }
             await configStore.setBinding(payload.key, { project: payload.project, contextId: payload.contextId, sessionId: null });
             const created = await ensureActiveSession(payload.key, { autoCreate: true });
+            const indicator = formatSessionIndicator(created.session, controller.drivers);
             const warning = topicError ? `\n\n⚠️ Não foi possível criar o tópico automaticamente: ${escapeHtml(topicError)}` : '';
             await ctx.answerCallbackQuery({ text: 'Sessão criada!' });
-            await ctx.editMessageText(`✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> (${escapeHtml(created.session.name)}) iniciada.${warning}`, { parse_mode: 'HTML' }).catch(() => {});
+            await ctx.editMessageText(`✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> (${escapeHtml(created.session.name)}) iniciada.\n${indicator}${warning}`, { parse_mode: 'HTML' }).catch(() => {});
             break;
           }
 
@@ -1441,23 +1880,143 @@ function createTelegramBotService({
           case 'change-provider': {
             const resolved = await resolveBinding(payload.key);
             const session = resolved.sessionId ? controller.getSessionInfo(resolved.sessionId) : null;
+            const providerDisplay = controller.drivers?.[payload.provider]?.displayName || payload.provider;
             if (session && session.integrated && !session.exited) {
-              await ctx.answerCallbackQuery({ text: 'Transferindo sessão...' });
-              await controller.changeSessionProvider(resolved.project, resolved.contextId, resolved.sessionId, payload.provider);
-              await ctx.editMessageText(`✅ Provedor alterado para <b>${escapeHtml(payload.provider)}</b>.`, { parse_mode: 'HTML' }).catch(() => {});
+              await ctx.answerCallbackQuery({ text: 'Transferindo sessão...' }).catch(() => {});
+              try {
+                await controller.changeSessionProvider(resolved.project, resolved.contextId, resolved.sessionId, payload.provider);
+                const updated = controller.getSessionInfo(resolved.sessionId);
+                const indicator = updated ? `\n${formatSessionIndicator(updated, controller.drivers)}` : '';
+                await ctx.editMessageText(`✅ Provedor alterado para <b>${escapeHtml(providerDisplay)}</b>.${indicator}`, { parse_mode: 'HTML' }).catch(() => {});
+              } catch (err) {
+                await ctx.editMessageText(`⚠️ ${escapeHtml(err?.message || 'Erro ao alterar provedor.')}`, { parse_mode: 'HTML' }).catch(() => {});
+              }
             } else {
               await configStore.updateConfig({ defaultDriver: payload.provider });
               await ctx.answerCallbackQuery({ text: 'Provedor padrão atualizado!' });
-              await ctx.editMessageText(`✅ Provedor padrão definido para <b>${escapeHtml(payload.provider)}</b>.`, { parse_mode: 'HTML' }).catch(() => {});
+              await ctx.editMessageText(`✅ Provedor padrão definido para <b>${escapeHtml(providerDisplay)}</b>.`, { parse_mode: 'HTML' }).catch(() => {});
             }
             break;
           }
 
-          case 'change-model':
-            await ctx.answerCallbackQuery({ text: 'Atualizando modelo...' });
-            await controller.changeSessionModel(payload.project, payload.contextId, payload.sessionId, { model: payload.model });
-            await ctx.editMessageText(`✅ Modelo alterado para <code>${escapeHtml(payload.model)}</code>.`, { parse_mode: 'HTML' }).catch(() => {});
+          case 'select-model': {
+            const session = controller.getSessionInfo(payload.sessionId);
+            if (!session || session.exited) {
+              await ctx.answerCallbackQuery({ text: 'Sessão não está mais ativa.', show_alert: true });
+              break;
+            }
+            const efforts = resolveModelEfforts(
+              { efforts: payload.efforts },
+              session.driver,
+              session.state?.configuration?.effort,
+            );
+            if (!efforts.length) {
+              await ctx.answerCallbackQuery({ text: 'Atualizando modelo...' }).catch(() => {});
+              const sameModel = isSameActiveModel(session, payload.model, payload.isDefault);
+              const targetModel = sameModel
+                ? session.state?.configuration?.model
+                : (payload.model === 'default' ? undefined : payload.model);
+              try {
+                await controller.changeSessionModel(payload.project, payload.contextId, payload.sessionId, {
+                  model: targetModel,
+                  effort: undefined,
+                });
+                const updated = controller.getSessionInfo(payload.sessionId);
+                const indicator = formatSessionIndicator(updated || session, controller.drivers);
+                await ctx.editMessageText(`✅ Configuração atualizada!\n${indicator}`, { parse_mode: 'HTML' }).catch(() => {});
+              } catch (err) {
+                await ctx.editMessageText(`⚠️ ${escapeHtml(err?.message || 'Erro ao atualizar modelo.')}`, { parse_mode: 'HTML' }).catch(() => {});
+              }
+              break;
+            }
+            const view = buildEffortSelectionView({
+              project: payload.project,
+              contextId: payload.contextId,
+              sessionId: payload.sessionId,
+              session,
+              modelId: payload.model,
+              modelLabel: payload.modelLabel,
+              efforts,
+              defaultEffort: payload.defaultEffort,
+              isDefault: Boolean(payload.isDefault),
+              onlyEffort: false,
+              showBack: true,
+            });
+            await ctx.answerCallbackQuery({ text: 'Escolha o nível de esforço.' });
+            await ctx.editMessageText(view.html, { parse_mode: 'HTML', reply_markup: view.reply_markup }).catch(() => {});
             break;
+          }
+
+          case 'select-effort-only': {
+            const session = controller.getSessionInfo(payload.sessionId);
+            if (!session || session.exited) {
+              await ctx.answerCallbackQuery({ text: 'Sessão não está mais ativa.', show_alert: true });
+              break;
+            }
+            const models = await controller.harnessModels(payload.project, session.driver).catch(() => []);
+            const info = getSessionModelInfo(session, controller.drivers);
+            const currentModelItem = models.find(m => m.id === info.configuredModel)
+              || models.find(m => m.id === info.rawModel)
+              || models.find(m => m.isDefault);
+            const efforts = resolveModelEfforts(currentModelItem, session.driver, info.effort);
+            if (!efforts.length) {
+              await ctx.answerCallbackQuery({ text: 'Este modelo não possui níveis de esforço configuráveis.', show_alert: true });
+              break;
+            }
+            const view = buildEffortSelectionView({
+              project: payload.project,
+              contextId: payload.contextId,
+              sessionId: payload.sessionId,
+              session,
+              modelId: session.state?.configuration?.model,
+              modelLabel: currentModelItem?.label || info.model,
+              efforts,
+              defaultEffort: currentModelItem?.defaultEffort,
+              onlyEffort: true,
+              showBack: models.length > 0,
+            });
+            await ctx.answerCallbackQuery({ text: 'Escolha o nível de esforço.' });
+            await ctx.editMessageText(view.html, { parse_mode: 'HTML', reply_markup: view.reply_markup }).catch(() => {});
+            break;
+          }
+
+          case 'back-to-models': {
+            const session = controller.getSessionInfo(payload.sessionId);
+            if (!session || session.exited) {
+              await ctx.answerCallbackQuery({ text: 'Sessão não está mais ativa.', show_alert: true });
+              break;
+            }
+            const models = await controller.harnessModels(payload.project, session.driver).catch(() => []);
+            const view = buildModelListView({
+              project: payload.project,
+              contextId: payload.contextId,
+              sessionId: payload.sessionId,
+              session,
+              models,
+            });
+            await ctx.answerCallbackQuery({ text: 'Lista de modelos.' });
+            await ctx.editMessageText(view.html, { parse_mode: 'HTML', ...(view.reply_markup ? { reply_markup: view.reply_markup } : {}) }).catch(() => {});
+            break;
+          }
+
+          case 'change-model': {
+            await ctx.answerCallbackQuery({ text: 'Atualizando modelo e esforço...' }).catch(() => {});
+            const targetOptions = {
+              model: payload.keepCurrentModel ? payload.currentConfiguredModel : payload.model,
+              effort: payload.effort,
+            };
+            try {
+              await controller.changeSessionModel(payload.project, payload.contextId, payload.sessionId, targetOptions);
+              const updated = controller.getSessionInfo(payload.sessionId);
+              const indicator = updated
+                ? formatSessionIndicator(updated, controller.drivers)
+                : `🤖 <b>${escapeHtml(payload.providerName || 'Sessão')}</b> · <code>${escapeHtml(targetOptions.model || 'padrão')}</code> · Esforço: <b>${escapeHtml(formatEffortLabel(targetOptions.effort))}</b>`;
+              await ctx.editMessageText(`✅ Configuração atualizada!\n${indicator}`, { parse_mode: 'HTML' }).catch(() => {});
+            } catch (err) {
+              await ctx.editMessageText(`⚠️ ${escapeHtml(err?.message || 'Erro ao atualizar modelo e esforço.')}`, { parse_mode: 'HTML' }).catch(() => {});
+            }
+            break;
+          }
 
           case 'toggle-skill': {
             const list = pendingSkills.get(payload.key) || [];
@@ -1507,46 +2066,81 @@ function createTelegramBotService({
 
           case 'question-opt': {
             const state = postedQuestions.get(payload.mapKey);
-            if (payload.multi && state) {
-              if (state.selected.has(payload.label)) state.selected.delete(payload.label);
-              else state.selected.add(payload.label);
-              await ctx.answerCallbackQuery({ text: `Selecionadas: ${[...state.selected].join(', ') || '(nenhuma)'}` });
-            } else {
-              controller.answerQuestion(payload.project, payload.contextId, payload.sessionId, payload.requestId, [[payload.label]]);
-              await ctx.answerCallbackQuery({ text: `Respondido: ${payload.label}` });
+            if (!state) {
+              await ctx.answerCallbackQuery({ text: 'Esta pergunta já foi encerrada.' });
               await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+              break;
+            }
+            const stepIndex = typeof payload.stepIndex === 'number' ? payload.stepIndex : state.stepIndex;
+            const prompt = state.prompts[stepIndex];
+            const option = prompt?.options?.[payload.index];
+            if (!prompt || !option || stepIndex !== state.stepIndex) {
+              await ctx.answerCallbackQuery({ text: 'Opção desatualizada.' });
+              break;
+            }
+            if (prompt.multiple) {
+              if (state.selected.has(option.label)) state.selected.delete(option.label);
+              else state.selected.add(option.label);
+              const kb = buildQuestionKeyboard({
+                mapKey: payload.mapKey,
+                bindingKey: state.bindingKey,
+                session: state.session,
+                requestId: state.question.id,
+                prompts: state.prompts,
+                stepIndex: state.stepIndex,
+                selected: state.selected,
+              });
+              await ctx.editMessageReplyMarkup({ reply_markup: kb }).catch(() => {});
+              await ctx.answerCallbackQuery({ text: `Selecionadas: ${state.selected.size}` });
+            } else {
+              const finished = await advanceOrFinishQuestion(ctx.api, payload.mapKey, state, [option.label]);
+              await ctx.answerCallbackQuery({ text: finished ? 'Resposta enviada!' : `Respondido (${stepIndex + 1}/${state.prompts.length}). Próxima pergunta...` });
             }
             break;
           }
 
           case 'question-submit': {
             const state = postedQuestions.get(payload.mapKey);
-            const selected = state ? [...state.selected] : [];
+            if (!state) {
+              await ctx.answerCallbackQuery({ text: 'Esta pergunta já foi encerrada.' });
+              await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+              break;
+            }
+            const selected = [...state.selected];
             if (!selected.length) {
               await ctx.answerCallbackQuery({ text: 'Selecione ao menos uma opção.', show_alert: true });
               break;
             }
-            controller.answerQuestion(payload.project, payload.contextId, payload.sessionId, payload.requestId, [selected]);
-            await ctx.answerCallbackQuery({ text: 'Resposta enviada!' });
-            await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+            const finished = await advanceOrFinishQuestion(ctx.api, payload.mapKey, state, selected);
+            await ctx.answerCallbackQuery({ text: finished ? 'Resposta enviada!' : 'Seleção salva. Próxima pergunta...' });
             break;
           }
 
-          case 'question-text':
+          case 'question-text': {
+            const state = postedQuestions.get(payload.mapKey);
             awaitingQuestionText.set(payload.bindingKey, {
+              mapKey: payload.mapKey,
               sessionId: payload.sessionId,
               project: payload.project,
               contextId: payload.contextId,
               requestId: payload.requestId,
+              stepIndex: state ? state.stepIndex : (payload.stepIndex ?? 0),
             });
             await ctx.answerCallbackQuery({ text: 'Envie sua resposta como mensagem de texto.' });
             break;
+          }
 
-          case 'question-cancel':
+          case 'question-cancel': {
+            if (payload.bindingKey) {
+              const pendingText = awaitingQuestionText.get(payload.bindingKey);
+              if (pendingText && pendingText.requestId === payload.requestId) awaitingQuestionText.delete(payload.bindingKey);
+            }
+            if (payload.mapKey) postedQuestions.delete(payload.mapKey);
             controller.answerQuestion(payload.project, payload.contextId, payload.sessionId, payload.requestId, null);
             await ctx.answerCallbackQuery({ text: 'Pergunta cancelada.' });
             await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
             break;
+          }
 
           default:
             await ctx.answerCallbackQuery().catch(() => {});
@@ -1615,8 +2209,20 @@ function createTelegramBotService({
       if (pendingQ) {
         awaitingQuestionText.delete(key);
         try {
-          controller.answerQuestion(pendingQ.project, pendingQ.contextId, pendingQ.sessionId, pendingQ.requestId, [[text]]);
-          await safeSendHtml(ctx.api, ctx.chat.id, threadId, '✅ Resposta enviada ao agente.');
+          const state = pendingQ.mapKey ? postedQuestions.get(pendingQ.mapKey) : null;
+          if (state) {
+            const prompt = state.prompts[state.stepIndex];
+            const combined = prompt?.multiple && state.selected.size
+              ? [...new Set([...state.selected, text])]
+              : [text];
+            const finished = await advanceOrFinishQuestion(ctx.api, pendingQ.mapKey, state, combined);
+            await safeSendHtml(ctx.api, ctx.chat.id, threadId, finished
+              ? '✅ Resposta enviada ao agente.'
+              : `✅ Resposta registrada (${state.stepIndex}/${state.prompts.length}). Responda à próxima pergunta acima.`);
+          } else {
+            controller.answerQuestion(pendingQ.project, pendingQ.contextId, pendingQ.sessionId, pendingQ.requestId, [[text]]);
+            await safeSendHtml(ctx.api, ctx.chat.id, threadId, '✅ Resposta enviada ao agente.');
+          }
         } catch (error) {
           await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
         }
@@ -1696,6 +2302,8 @@ function createTelegramBotService({
       if (entry.timer) clearTimeout(entry.timer);
     }
     streamingState.clear();
+    autoApprovalNotices.clear();
+    sessionEventQueues.clear();
     const current = bot;
     bot = null;
     if (current) {

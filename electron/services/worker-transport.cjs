@@ -245,6 +245,7 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
     },
     write() {},
     resize() {},
+    get pid() { return closed ? undefined : processHandle.pid; },
     pause() { if (!adapter) { processHandle.stdout.pause(); processHandle.stderr.pause(); } },
     resume() { processHandle.stdout.resume(); processHandle.stderr.resume(); },
     kill,
