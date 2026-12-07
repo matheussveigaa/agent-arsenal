@@ -6,7 +6,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { Bot } = require('grammy');
 const { createTelegramConfigStore } = require('../../electron/services/telegram-config.cjs');
-const { createTelegramBotService, formatTopicName } = require('../../electron/services/telegram-bot.cjs');
+const { createTelegramBotService, formatTopicName, BOT_COMMANDS } = require('../../electron/services/telegram-bot.cjs');
 
 function createMockBotFactory(calls) {
   let msgId = 100;
@@ -355,6 +355,14 @@ test('telegram-bot cria, renomeia e sincroniza tópicos automaticamente (/setfor
   });
   const bot = await service.start({ polling: false });
   t.after(() => service.stop());
+
+  // 0. Verifica registro automático dos comandos no menu '/' do Telegram (setMyCommands)
+  const setCommandsCall = apiCalls.find(c => c.method === 'setMyCommands');
+  assert.ok(setCommandsCall);
+  assert.equal(setCommandsCall.payload.commands.length, BOT_COMMANDS.length);
+  for (const required of ['help', 'status', 'new', 'sessions', 'provider', 'model', 'setforum', 'unsetforum', 'pair']) {
+    assert.ok(setCommandsCall.payload.commands.some(c => c.command === required), `comando ausente em setMyCommands: ${required}`);
+  }
 
   // 1. /setforum rejeita chat privado e aceita supergrupo com Tópicos
   await bot.handleUpdate(makeMessageUpdate(1, { chatId: 500, userId: 42, text: '/setforum' }));

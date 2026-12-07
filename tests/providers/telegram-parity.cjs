@@ -214,6 +214,10 @@ for (const providerId of listProviderIds()) {
     const bot = await service.start({ polling: false });
     t.after(() => service.stop());
 
+    // 0. Menu nativo '/' registrado automaticamente via setMyCommands para todos os provedores
+    const setCmds = apiCalls.find(c => c.method === 'setMyCommands');
+    assert.ok(setCmds && Array.isArray(setCmds.payload.commands) && setCmds.payload.commands.length >= 20, `setMyCommands ausente para ${providerId}`);
+
     // 1. Abrir sessão com o provedor específico via /new <provider>
     await bot.handleUpdate(makeMsg(1, `/new ${providerId}`));
     assert.equal(sessions.size, 1);

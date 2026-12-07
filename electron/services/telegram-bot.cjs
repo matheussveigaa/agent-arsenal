@@ -13,6 +13,33 @@ const {
 
 const LONG_DOCUMENT_THRESHOLD = 14000;
 
+const BOT_COMMANDS = [
+  { command: 'help', description: 'Ver ajuda e comandos disponíveis' },
+  { command: 'status', description: 'Status da sessão atual e git status' },
+  { command: 'projects', description: 'Listar e trocar de projeto' },
+  { command: 'contexts', description: 'Listar e trocar de contexto' },
+  { command: 'newcontext', description: 'Criar novo contexto' },
+  { command: 'sessions', description: 'Listar e selecionar sessões' },
+  { command: 'new', description: 'Abrir novo chat integrado' },
+  { command: 'resume', description: 'Retomar sessão vinculada' },
+  { command: 'interrupt', description: 'Interromper turno em execução' },
+  { command: 'stop', description: 'Encerrar sessão atual' },
+  { command: 'delete', description: 'Excluir sessão vinculada' },
+  { command: 'provider', description: 'Trocar provedor (Claude, Codex, Antigravity)' },
+  { command: 'model', description: 'Trocar modelo ou esforço' },
+  { command: 'autonomous', description: 'Alternar modo autônomo (on/off)' },
+  { command: 'skills', description: 'Selecionar skills para a próxima mensagem' },
+  { command: 'workflow', description: 'Executar ou controlar workflow' },
+  { command: 'queue', description: 'Gerenciar fila de mensagens' },
+  { command: 'usage', description: 'Ver uso de tokens e limites' },
+  { command: 'memory', description: 'Ler ou salvar notas do contexto/projeto' },
+  { command: 'handoff', description: 'Ler ou salvar repasse da sessão' },
+  { command: 'setforum', description: 'Vincular este grupo com Tópicos automáticos' },
+  { command: 'unsetforum', description: 'Desvincular grupo de Tópicos automático' },
+  { command: 'pair', description: 'Parear conta com código do Agent Arsenal' },
+  { command: 'start', description: 'Iniciar conversa com o bot' },
+];
+
 function bindingKey(chatId, threadId) {
   return threadId ? `${chatId}:${threadId}` : `${chatId}`;
 }
@@ -1565,6 +1592,9 @@ function createTelegramBotService({
 
     try {
       await instance.init();
+      await instance.api.setMyCommands(BOT_COMMANDS).catch(error => {
+        console.warn('Telegram setMyCommands:', error?.message || error);
+      });
       const username = instance.botInfo?.username || '';
       if (polling) {
         runningPromise = instance.start({
@@ -1613,4 +1643,4 @@ function createTelegramBotService({
   };
 }
 
-module.exports = { createTelegramBotService, bindingKey, parseBindingKey, formatTopicName };
+module.exports = { createTelegramBotService, bindingKey, parseBindingKey, formatTopicName, BOT_COMMANDS };
