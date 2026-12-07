@@ -226,6 +226,8 @@ export interface ArsenalEvent {
   status?: TelegramBotStatus;
 }
 
+export type CavemanMode = 'off' | 'lite' | 'full' | 'ultra';
+
 export interface LaunchOptions extends SessionModel {
   driver: string;
   integrated?: boolean;
@@ -235,6 +237,7 @@ export interface LaunchOptions extends SessionModel {
   skills?: { id: string; scope: string }[];
   contextId: string;
   parentId?: string;
+  cavemanMode?: CavemanMode;
 }
 
 export interface ResumeOptions {
@@ -297,6 +300,7 @@ export interface ArsenalApi {
   stop(id: string): Promise<void>;
   decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>;
   setAutonomous(project: string, context: string, id: string, enabled: boolean): Promise<void>;
+  setCavemanMode(project: string, context: string, id: string, mode: CavemanMode): Promise<void>;
   answerQuestion(project: string, context: string, id: string, request: string, answers: string[][] | null): Promise<void>;
   openConversationLink(project: string, href: string): Promise<void>;
   refreshSessionLimits(project: string, context: string, id: string): Promise<void>;

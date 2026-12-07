@@ -5,6 +5,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { stripVTControlCharacters } = require('node:util');
 const { setTimeout: delay } = require('node:timers/promises');
 const { reportedModel } = require('../providers/models.cjs');
+const { buildCavemanInstruction, normalizeCavemanMode } = require('./caveman.cjs');
 
 const contextId = /^(geral|[a-f0-9-]{36})$/;
 const runId = /^[a-f0-9-]{36}$/;
@@ -551,7 +552,32 @@ function archiveOutput(output) {
   return stripVTControlCharacters(output).replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim();
 }
 
-function buildContextPrompt(context, id, task, { includeSummary = true, parent = undefined, previousId = id, instructions = '', limit = Infinity, chatTools = false } = {}) {
+function hashText(value) {
+  return createHash('sha256').update(value || '').digest('hex');
+}
+
+function createPromptSyncState() {
+  return { sent: false, headerKey: '', summaryKey: '', cavemanMode: '' };
+}
+
+function resetPromptSyncState(state) {
+  if (!state || typeof state !== 'object') return;
+  state.sent = false;
+  state.headerKey = '';
+  state.summaryKey = '';
+  state.cavemanMode = '';
+}
+
+function buildContextPromptWithMeta(context, id, task, {
+  includeSummary = true,
+  parent = undefined,
+  previousId = id,
+  instructions = '',
+  limit = Infinity,
+  chatTools = false,
+  cavemanMode = 'off',
+  syncState = undefined,
+} = {}) {
   const directory = context.location;
   const own = context.runs.find(run => run.id === previousId);
   const activity = linkedRuns(context.runs, previousId, parent?.id)
@@ -568,7 +594,9 @@ function buildContextPrompt(context, id, task, { includeSummary = true, parent =
     orchestrator?.handoff && 'Repasse do orquestrador:\n' + orchestrator.handoff.slice(0, 300),
     activity && 'Atividade recente:\n' + activity,
   ].filter(Boolean) : [];
-  const header = [
+  const normalizedCaveman = normalizeCavemanMode(cavemanMode, 'off');
+  const cavemanInstruction = buildCavemanInstruction(normalizedCaveman);
+  const baseHeader = [
     'Contexto compartilhado do Agent Arsenal: ' + context.name,
     instructions && 'Instruções do AGENTS.md na raiz do projeto:\n' + instructions + '\nConsulte também os arquivos de instruções aplicáveis aos diretórios em que trabalhar.',
     parent
@@ -581,10 +609,46 @@ function buildContextPrompt(context, id, task, { includeSummary = true, parent =
     'Quando o usuário pedir para registrar um repasse, devolva na resposta um resumo de até 1.500 caracteres com progresso, arquivos, verificações e próximos passos. O usuário pode revisar e salvar pela sessão no app. Omita credenciais.',
     'Referência do repasse local, criado ao salvar: "' + path.join(directory, 'handoffs', id + '.md') + '".',
   ].filter(Boolean).join('\n\n');
+  const fullHeader = [baseHeader, cavemanInstruction].filter(Boolean).join('\n\n');
+  const summaryText = summary.join('\n\n');
+  const headerKey = hashText(baseHeader);
+  const summaryKey = hashText(summaryText);
+
+  let header = fullHeader;
+  let includeDeltaSummary = true;
+  if (syncState?.sent) {
+    const headerChanged = syncState.headerKey !== headerKey;
+    const cavemanChanged = syncState.cavemanMode !== normalizedCaveman;
+    if (!headerChanged) {
+      const continuity = 'Contexto compartilhado: ' + context.name + ' (instruções e AGENTS.md já enviados nesta conversa; mantenha-os ativos).';
+      if (cavemanChanged) {
+        const cavemanUpdate = cavemanInstruction || 'Modo Caveman desativado: volte ao estilo de resposta normal.';
+        header = [continuity, cavemanUpdate].join('\n\n');
+      } else {
+        header = continuity;
+      }
+    }
+    includeDeltaSummary = syncState.summaryKey !== summaryKey;
+  }
+
   const request = task ? 'Pedido atual:\n' + task : 'Aguarde a próxima instrução do usuário. Nenhum trabalho foi solicitado nesta abertura.';
   const available = limit - header.length - request.length - 4;
-  const excerpt = summary.join('\n\n').slice(0, Math.max(0, available));
-  return [header, excerpt, request].filter(Boolean).join('\n\n');
+  const excerpt = includeDeltaSummary ? summaryText.slice(0, Math.max(0, available)) : '';
+  const prompt = [header, excerpt, request].filter(Boolean).join('\n\n');
+  const commit = () => {
+    if (!syncState) return;
+    syncState.sent = true;
+    syncState.headerKey = headerKey;
+    syncState.summaryKey = summaryKey;
+    syncState.cavemanMode = normalizedCaveman;
+  };
+  return { prompt, commit };
 }
 
-module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, readAgent, readAgentRecord, readConversation, readWorkflow, archiveOutput, LOG_LIMIT, buildContextPrompt };
+function buildContextPrompt(context, id, task, options = {}) {
+  const { prompt, commit } = buildContextPromptWithMeta(context, id, task, options);
+  if (options.syncState && !options.deferCommit) commit();
+  return prompt;
+}
+
+module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, readAgent, readAgentRecord, readConversation, readWorkflow, archiveOutput, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };

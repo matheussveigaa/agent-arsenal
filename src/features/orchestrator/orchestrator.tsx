@@ -9,6 +9,7 @@ import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conver
 import { levelLabels, providerIcons, type HarnessModel, type SessionModel } from './session-models';
 import imageLimits from '../../../shared/limits.json';
 import providerMetadata from '../../../shared/providers.json';
+import type { CavemanMode } from '../../../shared/ipc';
 import './orchestrator.css';
 import { WorkflowStatus, type Workflow, type WorkflowRun } from '../workflows/workflows';
 
@@ -27,7 +28,7 @@ type ConversationPage = { entries: Entry[]; before?: number };
 export type Conversation = ConversationPage & { running: boolean; queued: number; configuration?: SessionModel;
   workflow?: WorkflowRun;
   usage?: TokenUsage; limits?: ProviderLimit[];
-  effective?: SessionModel; changingModel?: boolean; changingProvider?: boolean; autonomous?: boolean; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
+  effective?: SessionModel; changingModel?: boolean; changingProvider?: boolean; autonomous?: boolean; cavemanMode?: CavemanMode; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
   pendingMessages?: { id: string; message: string; imageCount?: number }[] };
 export type SessionActivity = { running: boolean; queued: number; approvals: number; questions?: number };
 export type ChatSkillRef = { id: string; scope: string };
@@ -41,7 +42,14 @@ const commands = [
   { name: 'subagente', label: 'Configurar um subagente' },
   { name: 'skills', label: 'Selecionar skills para a próxima mensagem' },
   { name: 'mcp', label: 'Ver como conectar servidores MCP' },
+  { name: 'caveman', label: 'Alterar modo Caveman (off|lite|full|ultra)' },
 ] as const;
+const cavemanOptions: { value: CavemanMode; label: string }[] = [
+  { value: 'ultra', label: 'Caveman: Ultra' },
+  { value: 'full', label: 'Caveman: Full' },
+  { value: 'lite', label: 'Caveman: Lite' },
+  { value: 'off', label: 'Caveman: Off' },
+];
 export type ChatPanel = 'model' | 'status' | 'resume';
 const sameSkill = (left: ChatSkillRef, right: ChatSkillRef) => left.id === right.id && left.scope === right.scope;
 
@@ -565,10 +573,10 @@ function ChatProviderIcon({ provider }: { provider: string }) {
 }
 
 export function OrchestratorComposer({ session, conversation, modelOpen, closePanel, draft, updateDraft, delegate, openPanel, entries, running, recovering,
-  autonomous, provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow }: {
+  autonomous, cavemanMode = 'ultra', provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow }: {
   session: AgentSession; conversation?: Conversation; modelOpen: boolean; closePanel(): void;
   draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
-  openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean; autonomous: boolean;
+  openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean; autonomous: boolean; cavemanMode?: CavemanMode;
   provider: string; providers: { id: string; name: string }[]; changingModel: boolean; changingProvider: boolean;
   skills: ChatSkill[];
   workflows: Workflow[]; workflow?: string; selectWorkflow(id?: string): void;
@@ -582,6 +590,7 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
   const [canContinue, setCanContinue] = useState(false);
   const switching = Boolean(requestedProvider) || changingProvider;
   const [togglingAutonomous, setTogglingAutonomous] = useState(false);
+  const [changingCaveman, setChangingCaveman] = useState(false);
   const [pasting, setPasting] = useState(false);
   const [error, setError] = useState('');
   const [menuIndex, setMenuIndex] = useState(0);
@@ -653,6 +662,18 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
     }
   }
 
+  async function changeCavemanMode(mode: CavemanMode) {
+    setChangingCaveman(true);
+    setError('');
+    try {
+      await window.arsenal.setCavemanMode(project, contextId, id, mode);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setChangingCaveman(false);
+    }
+  }
+
   function recall(direction: number) {
     if (!history.current && direction < 0) {
       history.current = { index: -1, original: message,
@@ -685,6 +706,21 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
     const command = commands.find(command => command.name === name?.toLowerCase());
     if (command) {
       if (images.length) { setError('Remova as imagens para usar /' + command.name + '.'); return; }
+      if (command.name === 'caveman') {
+        const modeArg = args?.trim().toLowerCase();
+        const validModes: CavemanMode[] = ['off', 'lite', 'full', 'ultra'];
+        const nextMode: CavemanMode = !modeArg
+          ? (cavemanMode === 'off' ? 'ultra' : 'off')
+          : (validModes.includes(modeArg as CavemanMode) ? modeArg as CavemanMode : '' as CavemanMode);
+        if (!nextMode) {
+          setError('Use /caveman [off|lite|full|ultra].');
+          return;
+        }
+        await changeCavemanMode(nextMode);
+        history.current = undefined;
+        updateDraft(current => ({ ...current, message: '' }));
+        return;
+      }
       if (args && command.name !== 'subagente') { setError('Use /' + command.name + ' para abrir o seletor.'); return; }
       if (command.name === 'subagente') delegate(args?.trim() ?? '');
       else if (command.name === 'skills' || command.name === 'mcp') setExtras(command.name);
@@ -837,6 +873,13 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
             onChange={event => selectWorkflow(event.target.value || undefined)}>
             <option value="">Sem workflow</option>
             {workflows.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+          <ChevronDown size={14} aria-hidden="true"/>
+        </label>
+        <label className="orchestrator-picker" title="Nível de compressão de saída (Modo Caveman) para economizar tokens">
+          <select aria-label="Modo Caveman" value={cavemanMode} disabled={changingCaveman || switching}
+            onChange={event => void changeCavemanMode(event.target.value as CavemanMode)}>
+            {cavemanOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select>
           <ChevronDown size={14} aria-hidden="true"/>
         </label>

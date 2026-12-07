@@ -6,9 +6,11 @@ const { startWorker } = require('./worker-transport.cjs');
 const { approvalAdapter } = require('../providers/registry.cjs');
 const { openChatMcp, toolText } = require('./chat-mcp.cjs');
 const { workflowSummary, stepOutcome, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch } = require('./workflows.cjs');
+const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode, parseCavemanMode } = require('./caveman.cjs');
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
-  usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild }) {
+  usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
+  cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
   const events = new EventEmitter();
   const queue = [];
   let worker;
@@ -27,6 +29,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   let changingModel = false;
   let providerChange;
   let autonomous = false;
+  let cavemanMode = normalizeCavemanMode(initialCavemanMode, DEFAULT_CAVEMAN_MODE);
   let effective = {};
   const emptyPreview = { drafts: [], tools: [] };
   const mcpName = 'agent_arsenal_' + randomUUID().slice(0, 8);
@@ -34,7 +37,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   function state() {
     return {
       running, queued: queue.length, approvals: workers().flatMap(active => active.approvals()), questions: workers().flatMap(active => active.questions()),
-      configuration, effective, changingModel, changingProvider: Boolean(providerChange), autonomous,
+      configuration, effective, changingModel, changingProvider: Boolean(providerChange), autonomous, cavemanMode,
       workflow: workflowSummary(workflow, { waitingSubagents }),
       pendingMessages: queue.filter(turn => !turn.handoff && !turn.change && !turn.workflow && !turn.workflowControl).map(({ id, message, images }) =>
         ({ id, message, ...(images?.length ? { imageCount: images.length } : {}) })),
@@ -434,6 +437,14 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           }
         }
       }
+      events.emit('state');
+      return true;
+    },
+    setCavemanMode(mode) {
+      if (closing) return false;
+      const next = parseCavemanMode(mode);
+      if (cavemanMode === next) return true;
+      cavemanMode = next;
       events.emit('state');
       return true;
     },

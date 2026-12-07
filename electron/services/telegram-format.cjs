@@ -461,7 +461,8 @@ function formatStatusMessage({ project, contextName, session, git, pendingSkills
     lines.push(`• <b>Provedor:</b> ${escapeHtml(info.provider)}`);
     lines.push(`• <b>Modelo:</b> <code>${escapeHtml(info.model)}</code>`);
     lines.push(`• <b>Esforço:</b> ${escapeHtml(info.effortLabel)}`);
-    lines.push(`• <b>Estado:</b> ${escapeHtml(runState)} | Autônomo: ${session.state?.autonomous ? 'ON' : 'OFF'} | Fila: ${session.state?.queued ?? 0}`);
+    const caveman = session.state?.cavemanMode || 'ultra';
+    lines.push(`• <b>Estado:</b> ${escapeHtml(runState)} | Autônomo: ${session.state?.autonomous ? 'ON' : 'OFF'} | Caveman: ${escapeHtml(caveman.toUpperCase())} | Fila: ${session.state?.queued ?? 0}`);
     if (session.state?.workflow) {
       lines.push(`• <b>Workflow:</b> ${escapeHtml(session.state.workflow.name)} (${escapeHtml(session.state.workflow.status)})`);
     }

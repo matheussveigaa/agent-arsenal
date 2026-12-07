@@ -73,7 +73,8 @@ function registerContextsIpc(ipcMain, ctx) {
     if (typeof task !== 'string' || !task.trim() || task.length > 10000 || task.includes('\0')) throw new Error('Informe uma tarefa com até 10.000 caracteres.');
     const context = await memory.getContext(session.contextStorage, session.contextId, { sessionId: id });
     if (sessions.get(id) !== session || session.exited) throw new Error('O terminal foi encerrado.');
-    clipboard.writeText(memory.buildContextPrompt(context, id, task.trim()));
+    const { DEFAULT_CAVEMAN_MODE } = require('../services/caveman.cjs');
+    clipboard.writeText(memory.buildContextPrompt(context, id, task.trim(), { cavemanMode: session.cavemanMode ?? DEFAULT_CAVEMAN_MODE }));
   });
 
   ipcMain.handle('handoff:copy', async (_, projectPath, contextId, agentId) => {

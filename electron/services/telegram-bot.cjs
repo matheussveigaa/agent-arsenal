@@ -18,6 +18,7 @@ const {
   getSessionModelInfo,
   formatSessionIndicator,
 } = require('./telegram-format.cjs');
+const { DEFAULT_CAVEMAN_MODE, cavemanLabel, parseCavemanMode } = require('./caveman.cjs');
 
 const LONG_DOCUMENT_THRESHOLD = 14000;
 
@@ -37,6 +38,7 @@ const BOT_COMMANDS = [
   { command: 'model', description: 'Trocar modelo e esforço' },
   { command: 'effort', description: 'Trocar nível de esforço do modelo atual' },
   { command: 'autonomous', description: 'Alternar modo autônomo (on/off)' },
+  { command: 'caveman', description: 'Alterar modo Caveman (off|lite|full|ultra)' },
   { command: 'skills', description: 'Selecionar skills para a próxima mensagem' },
   { command: 'workflow', description: 'Executar ou controlar workflow' },
   { command: 'queue', description: 'Gerenciar fila de mensagens' },
@@ -967,6 +969,7 @@ function createTelegramBotService({
         '/model [modelo] [esforço] — trocar modelo e esforço',
         '/effort [nível] — trocar nível de esforço do modelo atual',
         '/autonomous [on|off] — alternar modo autônomo',
+        '/caveman [off|lite|full|ultra] — alterar compressão de saída (padrão: ultra)',
         '/skills — selecionar skills para a próxima mensagem',
         '/workflow — executar ou controlar workflow',
         '/queue — gerenciar fila de mensagens',
@@ -1630,6 +1633,25 @@ function createTelegramBotService({
         const next = arg === 'on' || arg === 'true' ? true : arg === 'off' || arg === 'false' ? false : !session.state?.autonomous;
         controller.setAutonomous(project, contextId, sessionId, next);
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚡ Modo autônomo: <b>${next ? 'ATIVADO' : 'DESATIVADO'}</b>.`);
+      } catch (error) {
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+      }
+    });
+
+    instance.command('caveman', async ctx => {
+      const threadId = ctx.message?.message_thread_id;
+      const key = bindingKey(ctx.chat.id, threadId);
+      const arg = (ctx.match || '').trim().toLowerCase();
+      try {
+        const { project, contextId, sessionId, session } = await ensureActiveSession(key, { autoCreate: false });
+        if (!session) {
+          await safeSendHtml(ctx.api, ctx.chat.id, threadId, 'Nenhuma sessão ativa. Use /new ou /sessions primeiro.');
+          return;
+        }
+        const current = session.state?.cavemanMode ?? DEFAULT_CAVEMAN_MODE;
+        const next = arg ? parseCavemanMode(arg) : (current === 'off' ? DEFAULT_CAVEMAN_MODE : 'off');
+        controller.setCavemanMode(project, contextId, sessionId, next);
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `🦴 Modo Caveman: <b>${escapeHtml(cavemanLabel(next))}</b> (<code>${escapeHtml(next)}</code>).`);
       } catch (error) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
       }

@@ -48,6 +48,8 @@ contextBridge.exposeInMainWorld('arsenal', {
     ipcRenderer.invoke('session:approval', project, context, id, request, allowed, remember),
   setAutonomous: (project, context, id, enabled) =>
     ipcRenderer.invoke('session:autonomous', project, context, id, enabled),
+  setCavemanMode: (project, context, id, mode) =>
+    ipcRenderer.invoke('session:caveman', project, context, id, mode),
   launch: (options) => ipcRenderer.invoke('session:launch', options),
   harnessModels: (project, driver) => ipcRenderer.invoke('harness:models', project, driver),
   changeSessionModel: (project, context, id, options) => ipcRenderer.invoke('session:model', project, context, id, options),

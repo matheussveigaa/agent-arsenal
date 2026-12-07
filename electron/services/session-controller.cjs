@@ -11,6 +11,7 @@ const { tokenSnapshot } = require('../providers/usage.cjs');
 const { modelCatalog, launchOptions } = require('../providers/models.cjs');
 const { prepareWorkflow, restoreWorkflow, workflowSummary } = require('./workflows.cjs');
 const { findCodexConversation } = require('../providers/codex/history.cjs');
+const { DEFAULT_CAVEMAN_MODE, parseCavemanMode } = require('./caveman.cjs');
 
 const execFileAsync = promisify(execFile);
 
@@ -235,8 +236,10 @@ function createSessionController(deps) {
     const instructions = await readProjectInstructions(session.directory);
     const selectedSkills = resolveSkills(Array.isArray(selections) && selections.length ? await registry.load(session.directory) : [], selections);
     const request = buildSkillRequest(text.trim() || 'Considere as imagens anexadas.', selectedSkills);
+    const cavemanMode = session.pty.state().cavemanMode ?? session.cavemanMode ?? DEFAULT_CAVEMAN_MODE;
     const buildPrompt = (task, step) => memory.buildContextPrompt(context, id, task, {
-      instructions, limit: 16000, chatTools: step?.execution !== 'subagent',
+      instructions, limit: 16000, chatTools: step?.execution !== 'subagent', cavemanMode,
+      ...(step?.execution !== 'subagent' && session.promptSync ? { syncState: session.promptSync } : {}),
     });
     const message = memory.archiveOutput(text.trim());
     let workflow;
@@ -251,7 +254,9 @@ function createSessionController(deps) {
     }
     if (workflow) session.pty.startWorkflow(workflow);
     else {
-      const prompt = memory.buildContextPrompt(context, id, request, { instructions, limit: 16000, chatTools: true });
+      const { prompt, commit } = memory.buildContextPromptWithMeta(context, id, request, {
+        instructions, limit: 16000, chatTools: true, cavemanMode, syncState: session.promptSync,
+      });
       if (prompt.length > 16000 || prompt.includes('\0')) {
         throw new Error('Reduza o tamanho da mensagem, das skills ou do AGENTS.md para continuar.');
       }
@@ -260,6 +265,7 @@ function createSessionController(deps) {
       if (!session.pty.push({ prompt, message, text, images, skills, label: '[Você] ' + message.replace(/\n/g, '\r\n') + imageLabel })) {
         throw new Error('A fila de mensagens do orquestrador está cheia.');
       }
+      commit();
     }
     if (!session.task && !session.title) {
       session.title = (message || 'Considere as imagens anexadas.').slice(0, 500);
@@ -312,6 +318,17 @@ function createSessionController(deps) {
       || session.exited || session.stopping || typeof enabled !== 'boolean' || !session.pty.setAutonomous?.(enabled)) {
       throw new Error('Esta sessão não está disponível para alterar o modo autônomo.');
     }
+  }
+
+  function setCavemanMode(expected, contextId, id, mode) {
+    const storage = selectedMemory(expected);
+    const session = sessions.get(id);
+    const next = parseCavemanMode(mode);
+    if (!session?.conversation || session.contextStorage !== storage || session.contextId !== contextId
+      || session.exited || session.stopping || !session.pty.setCavemanMode?.(next)) {
+      throw new Error('Esta sessão não está disponível para alterar o modo Caveman.');
+    }
+    session.cavemanMode = next;
   }
 
   function answerQuestion(expected, contextId, id, requestId, answers) {
@@ -367,7 +384,8 @@ function createSessionController(deps) {
     const session = sessions.get(id);
     if (!session) return null;
     const state = session.handoffQueue && !session.exited ? session.pty.state() : {
-      running: !session.exited, queued: 0, approvals: [], questions: [], autonomous: false, pendingMessages: [],
+      running: !session.exited, queued: 0, approvals: [], questions: [], autonomous: false,
+      cavemanMode: session.cavemanMode ?? DEFAULT_CAVEMAN_MODE, pendingMessages: [],
     };
     const preview = session.handoffQueue && !session.exited ? session.pty.preview() : { drafts: [], tools: [] };
     return {
@@ -454,6 +472,7 @@ function createSessionController(deps) {
     removeMessage,
     decideApproval,
     setAutonomous,
+    setCavemanMode,
     answerQuestion,
     refreshSessionLimits,
     harnessModels,

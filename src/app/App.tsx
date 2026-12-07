@@ -629,6 +629,7 @@ export function App() {
         openPanel={panel => setChatPanel({ id: current.id, panel })} entries={chat?.conversation?.entries ?? []}
         running={activity[current.id]?.running ?? chat?.conversation?.running ?? false} recovering={recoveringDraft === current.id}
         autonomous={Boolean(chat?.conversation?.autonomous)}
+        cavemanMode={chat?.conversation?.cavemanMode ?? 'ultra'}
         provider={current.driver}
         providers={snapshot.harnesses.filter(item => item.path || item.id === current.driver)}
         changingModel={Boolean(chat?.conversation?.changingModel)} changingProvider={Boolean(chat?.conversation?.changingProvider)}
