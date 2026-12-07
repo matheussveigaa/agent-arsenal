@@ -1,0 +1,464 @@
+const { EventEmitter } = require('node:events');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const fs = require('node:fs');
+const memory = require('./contexts.cjs');
+const { resolveSkills, buildSkillRequest } = require('./session-skills.cjs');
+const { readProjectInstructions } = require('./project-instructions.cjs');
+const { validateMessageImages } = require('./message-images.cjs');
+const { conversationLog } = require('./conversation-log.cjs');
+const { tokenSnapshot } = require('../providers/usage.cjs');
+const { modelCatalog, launchOptions } = require('../providers/models.cjs');
+const { prepareWorkflow, restoreWorkflow, workflowSummary } = require('./workflows.cjs');
+const { findCodexConversation } = require('../providers/codex/history.cjs');
+
+const execFileAsync = promisify(execFile);
+
+function createSessionController(deps) {
+  const {
+    sessions,
+    drivers,
+    registry,
+    workflowStore,
+    projectStore,
+    activeMemoryRuns,
+    deletingSessions,
+    getProject,
+    selectedMemory,
+    activateProject,
+    snapshot,
+    withMemory,
+    launchSession,
+    stopSession,
+    prepareSessionTransfer,
+    onEmit,
+  } = deps;
+
+  const events = new EventEmitter();
+  events.setMaxListeners(50);
+
+  function emit(event) {
+    try { onEmit?.(event); } catch (error) { console.warn('Emit listener:', error?.message || error); }
+    events.emit('event', event);
+  }
+
+  function onEvent(listener) {
+    events.on('event', listener);
+    return () => events.off('event', listener);
+  }
+
+  function contextChanged() {
+    emit({ type: 'context-changed' });
+  }
+
+  function integratedSession(expected, contextId, id) {
+    const storage = selectedMemory(expected);
+    const session = sessions.get(id);
+    if (!session?.handoffQueue || session.contextStorage !== storage || session.contextId !== contextId
+      || session.exited || session.stopping || deletingSessions.has(id)) {
+      throw new Error('O orquestrador integrado foi encerrado.');
+    }
+    return session;
+  }
+
+  async function selectProject(directory) {
+    const saved = await projectStore().load();
+    if (!saved.projects.some(item => item.directory === directory) || !fs.existsSync(directory)) {
+      throw new Error('O projeto salvo está indisponível.');
+    }
+    await activateProject(directory);
+    await projectStore().select(directory);
+    emit({ type: 'workspace-changed' });
+    return snapshot();
+  }
+
+  async function listContexts(expected) {
+    return memory.listContexts(selectedMemory(expected));
+  }
+
+  async function readContext(expected, contextId) {
+    return memory.getContext(selectedMemory(expected), contextId);
+  }
+
+  async function createContext(expected, name) {
+    const storage = selectedMemory(expected);
+    const created = await withMemory(storage, () => memory.createContext(storage, name));
+    contextChanged();
+    return created;
+  }
+
+  async function saveMemory(expected, contextId, kind, text) {
+    const storage = selectedMemory(expected);
+    await withMemory(storage, () => memory.saveMemory(storage, contextId, kind, text));
+    contextChanged();
+  }
+
+  async function saveHandoff(expected, contextId, sessionId, text) {
+    const storage = selectedMemory(expected);
+    await withMemory(storage, () => {
+      if (deletingSessions.has(sessionId)) throw new Error('A sessão está sendo excluída.');
+      return memory.saveHandoff(storage, contextId, sessionId, text);
+    });
+    contextChanged();
+  }
+
+  async function readConversation(expected, contextId, id, before) {
+    const storage = selectedMemory(expected);
+    const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
+    if (session?.conversation && session.contextStorage === storage && session.contextId === contextId) {
+      const page = { ...session.conversation.page(before), usage: session.usage, limits: session.limits };
+      if (session.mode === 'background-subagent') {
+        return { ...page, running: !session.exited, queued: 0 };
+      }
+      return { ...page, ...session.pty.state(), preview: session.pty.preview() };
+    }
+    if (session?.driver === 'antigravity' && session.contextStorage === storage && session.contextId === contextId) {
+      return { ...conversationLog().page(before), usage: session.usage, running: false, queued: 0 };
+    }
+    const log = conversationLog(await memory.readConversation(storage, contextId, id));
+    const agent = await memory.readAgentRecord(storage, contextId, id);
+    if (!log.revision()) {
+      const { mode, task, result } = agent;
+      if (mode === 'background-subagent') {
+        log.add({ kind: 'user', text: task });
+        log.add({ kind: 'assistant', text: result });
+      }
+    }
+    const workflow = agent.integrated && before === undefined ? restoreWorkflow(await memory.readWorkflow(storage, contextId, id)) : undefined;
+    return { ...log.page(before), usage: tokenSnapshot(agent.usage), workflow: workflowSummary(workflow), running: false, queued: 0 };
+  }
+
+  async function launch(options, { announce = false } = {}) {
+    const directory = getProject();
+    if (!directory || options?.project !== directory || !fs.existsSync(directory)) {
+      throw new Error('Selecione um projeto válido.');
+    }
+    const contextStorage = selectedMemory(directory);
+    const session = await withMemory(contextStorage, () => launchSession(options, directory, contextStorage));
+    if (announce) emit({ type: 'session-launched', session });
+    return session;
+  }
+
+  async function resumeAgent(options, { announce = false } = {}) {
+    const directory = getProject();
+    const contextStorage = selectedMemory(options?.project);
+    const session = await withMemory(contextStorage, async () => {
+      if (deletingSessions.has(options.id)) throw new Error('A sessão está sendo excluída.');
+      const current = sessions.get(options.id);
+      const switchToIntegrated = options.integrated === true;
+      if (current && !current.exited) {
+        if (!switchToIntegrated || current.handoffQueue || current.mode !== 'interactive'
+          || current.contextStorage !== contextStorage || current.contextId !== options.contextId) {
+          throw new Error('Este agente já está em execução.');
+        }
+        await stopSession(current);
+        await current.finished;
+      }
+      if (activeMemoryRuns.has(options.id)) throw new Error('A gravação da sessão anterior ainda está sendo concluída.');
+      const previous = await memory.readAgent(contextStorage, options.contextId, options.id);
+      if (previous.workflowChild) throw new Error('Retome esta etapa pelo workflow do orquestrador.');
+      const driver = previous.driver || Object.values(drivers).find(candidate => candidate.displayName === previous.agent)?.id;
+      if (previous.mode === 'background-subagent' && previous.exitCode === 0) throw new Error('O subagente já foi concluído.');
+      const background = previous.mode === 'background-subagent';
+      if (switchToIntegrated && !background && driver === 'codex' && !previous.nativeId) {
+        const context = await memory.getContext(contextStorage, options.contextId);
+        previous.nativeId = await findCodexConversation(directory, context.name, options.id, [previous.startedAt, previous.endedAt])
+          .catch(error => { console.warn('Codex conversation lookup:', error.message); });
+      }
+      if (!background && current?.exited) {
+        clearTimeout(current.flushTimer);
+        sessions.delete(options.id);
+      }
+      return launchSession({
+        driver, contextId: options.contextId,
+        mode: background ? 'background-subagent' : 'interactive',
+        integrated: previous.integrated === true || switchToIntegrated,
+        parentId: previous.parentId,
+        prompt: background ? previous.task : '',
+      }, directory, contextStorage, { previous, fresh: options.fresh === true });
+    });
+    if (announce) emit({ type: 'session-launched', session });
+    return session;
+  }
+
+  async function deleteAgent(expected, contextId, id) {
+    const storage = selectedMemory(expected);
+    const session = await withMemory(storage, async () => {
+      if (deletingSessions.has(id)) throw new Error('A sessão já está sendo excluída.');
+      await memory.readAgent(storage, contextId, id);
+      const current = activeMemoryRuns.get(id)?.session ?? sessions.get(id);
+      if (current && (current.contextStorage !== storage || current.contextId !== contextId)) {
+        throw new Error('A sessão não pertence a este contexto.');
+      }
+      deletingSessions.set(id, { storage, contextId });
+      return current;
+    });
+    try {
+      await stopSession(session);
+      await session?.finished;
+      if (session) session.discarded = true;
+      await withMemory(storage, async () => {
+        await projectStore().forgetSession(expected, id);
+        await memory.deleteAgent(storage, contextId, id);
+        if (session && sessions.get(id) === session) {
+          clearTimeout(session.flushTimer);
+          sessions.delete(id);
+        }
+      });
+    } catch (error) {
+      if (session) session.discarded = false;
+      throw error;
+    } finally {
+      deletingSessions.delete(id);
+      contextChanged();
+    }
+  }
+
+  async function sendPrompt(id, text, attachments, workflowId, selections = []) {
+    const session = sessions.get(id);
+    if (!session?.handoffQueue || session.exited || session.stopping) {
+      throw new Error('O orquestrador integrado foi encerrado.');
+    }
+    const images = validateMessageImages(attachments);
+    if (typeof text !== 'string' || (!text.trim() && !images.length) || text.length > 10000 || text.includes('\0')) {
+      throw new Error('Informe uma mensagem com até 10.000 caracteres ou anexe uma imagem.');
+    }
+    const context = await memory.getContext(session.contextStorage, session.contextId, { sessionId: id });
+    if (sessions.get(id) !== session || session.stopping || session.exited) {
+      throw new Error('O orquestrador integrado foi encerrado.');
+    }
+    const instructions = await readProjectInstructions(session.directory);
+    const selectedSkills = resolveSkills(Array.isArray(selections) && selections.length ? await registry.load(session.directory) : [], selections);
+    const request = buildSkillRequest(text.trim() || 'Considere as imagens anexadas.', selectedSkills);
+    const buildPrompt = task => memory.buildContextPrompt(context, id, task, { instructions, limit: 16000 });
+    const message = memory.archiveOutput(text.trim());
+    let workflow;
+    if (workflowId !== undefined) {
+      const definition = (await workflowStore.list()).find(item => item.id === workflowId);
+      if (!definition) throw new Error('O workflow selecionado não existe mais.');
+      const catalog = definition.steps.some(step => step.kind === 'skill') ? await registry.load(session.directory) : [];
+      workflow = prepareWorkflow(definition, catalog, { request, message, images, buildPrompt });
+    }
+    if (sessions.get(id) !== session || session.stopping || session.exited) {
+      throw new Error('O orquestrador integrado foi encerrado.');
+    }
+    if (workflow) session.pty.startWorkflow(workflow);
+    else {
+      const prompt = memory.buildContextPrompt(context, id, request, { instructions, limit: 16000, chatTools: true });
+      if (prompt.length > 16000 || prompt.includes('\0')) {
+        throw new Error('Reduza o tamanho da mensagem, das skills ou do AGENTS.md para continuar.');
+      }
+      const imageLabel = images.length ? ` [${images.length} ${images.length === 1 ? 'imagem anexada' : 'imagens anexadas'}]` : '';
+      const skills = selectedSkills.map(({ id: skillId, scope, name }) => ({ id: skillId, scope, name }));
+      if (!session.pty.push({ prompt, message, text, images, skills, label: '[Você] ' + message.replace(/\n/g, '\r\n') + imageLabel })) {
+        throw new Error('A fila de mensagens do orquestrador está cheia.');
+      }
+    }
+    if (!session.task && !session.title) {
+      session.title = (message || 'Considere as imagens anexadas.').slice(0, 500);
+      await session.saveTitle(session.title).then(contextChanged, error => {
+        console.warn('Session title:', error.message);
+      });
+    }
+  }
+
+  function controlWorkflow(id, runId, action, confirmed) {
+    const session = sessions.get(id);
+    if (!session?.handoffQueue || session.exited || session.stopping) {
+      throw new Error('Reabra o chat integrado para controlar o workflow.');
+    }
+    session.pty.controlWorkflow(runId, action, confirmed);
+  }
+
+  function interrupt(id) {
+    const session = sessions.get(id);
+    if (!session?.handoffQueue || session.exited || session.stopping) {
+      throw new Error('O orquestrador integrado foi encerrado.');
+    }
+    session.pty.interrupt();
+  }
+
+  function stop(id) {
+    return stopSession(sessions.get(id));
+  }
+
+  function removeMessage(id, messageId, recover) {
+    const session = sessions.get(id);
+    const draft = session?.handoffQueue && !session.stopping && !session.exited && session.pty.removeMessage(messageId);
+    if (!draft) throw new Error('A mensagem já saiu da fila.');
+    if (recover === true) return draft;
+  }
+
+  function decideApproval(expected, contextId, id, requestId, allowed, remember) {
+    const storage = selectedMemory(expected);
+    const session = sessions.get(id);
+    if (!session?.conversation || session.contextStorage !== storage || session.contextId !== contextId
+      || session.exited || session.stopping || !session.pty.decide(requestId, allowed, remember === true)) {
+      throw new Error('Esta solicitação de permissão já não está disponível.');
+    }
+  }
+
+  function setAutonomous(expected, contextId, id, enabled) {
+    const storage = selectedMemory(expected);
+    const session = sessions.get(id);
+    if (!session?.conversation || session.contextStorage !== storage || session.contextId !== contextId
+      || session.exited || session.stopping || typeof enabled !== 'boolean' || !session.pty.setAutonomous?.(enabled)) {
+      throw new Error('Esta sessão não está disponível para alterar o modo autônomo.');
+    }
+  }
+
+  function answerQuestion(expected, contextId, id, requestId, answers) {
+    const storage = selectedMemory(expected);
+    const session = sessions.get(id);
+    if (!session?.conversation || session.contextStorage !== storage || session.contextId !== contextId
+      || session.exited || session.stopping || !session.pty.answer(requestId, answers)) {
+      throw new Error('A pergunta foi encerrada ou a resposta não é válida.');
+    }
+  }
+
+  function refreshSessionLimits(expected, contextId, id) {
+    const storage = selectedMemory(expected);
+    const session = sessions.get(id);
+    if (session?.contextStorage === storage && session.contextId === contextId) session.refreshLimits?.();
+  }
+
+  async function harnessModels(expected, driverId) {
+    selectedMemory(expected);
+    const driver = Object.hasOwn(drivers, driverId) ? drivers[driverId] : null;
+    if (!driver) throw new Error('Harness inválido.');
+    const binary = await driver.detectBinaryPath();
+    return binary ? modelCatalog(driver, binary, expected) : [];
+  }
+
+  function changeSessionModel(expected, contextId, id, options) {
+    const session = integratedSession(expected, contextId, id);
+    const configuration = launchOptions(options, session.driver);
+    return session.pty.changeModel(configuration, () => prepareSessionTransfer(session, id), session.saveModel);
+  }
+
+  async function changeSessionProvider(expected, contextId, id, providerId) {
+    const session = integratedSession(expected, contextId, id);
+    if (typeof providerId !== 'string' || !Object.hasOwn(drivers, providerId) || providerId === session.driver) {
+      throw new Error('Selecione outro provedor disponível para esta conversa.');
+    }
+    const driver = drivers[providerId];
+    const binary = await driver.detectBinaryPath();
+    if (!binary) throw new Error(`Nenhuma instalação acessível de ${driver.displayName} foi encontrada.`);
+    const target = { driver, command: binary, prefix: [] };
+    if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
+      const { command, commandArgs } = await driver.getNpmShimInvocation(binary, []);
+      Object.assign(target, { command, prefix: commandArgs });
+    }
+    if (integratedSession(expected, contextId, id) !== session || session.driver === providerId) {
+      throw new Error('A conversa já mudou de sessão ou provedor.');
+    }
+    await session.pty.changeProvider(target, () => prepareSessionTransfer(session, id),
+      (settings, nativeId, usage, effective) => session.saveProvider(target, settings, nativeId, usage, effective));
+  }
+
+  function getSessionInfo(id) {
+    const session = sessions.get(id);
+    if (!session) return null;
+    const state = session.handoffQueue && !session.exited ? session.pty.state() : {
+      running: !session.exited, queued: 0, approvals: [], questions: [], autonomous: false, pendingMessages: [],
+    };
+    const preview = session.handoffQueue && !session.exited ? session.pty.preview() : { drafts: [], tools: [] };
+    return {
+      id,
+      driver: session.driver,
+      name: session.name,
+      mode: session.mode,
+      integrated: Boolean(session.handoffQueue),
+      project: session.directory,
+      contextId: session.contextId,
+      title: session.title,
+      task: session.task,
+      exited: session.exited,
+      exitCode: session.exitCode,
+      usage: session.usage,
+      limits: session.limits,
+      state,
+      preview,
+      history: session.conversation ? session.conversation.history() : [],
+    };
+  }
+
+  function listLiveSessions(projectDir, contextId) {
+    const list = [];
+    for (const [id, session] of sessions.entries()) {
+      if (projectDir && session.directory !== projectDir) continue;
+      if (contextId && session.contextId !== contextId) continue;
+      if (session.mode === 'background-subagent') continue;
+      list.push(getSessionInfo(id));
+    }
+    return list;
+  }
+
+  async function listWorkflows() {
+    return workflowStore.list();
+  }
+
+  async function listSkills(projectDir) {
+    const loaded = await registry.load(projectDir);
+    return loaded
+      .filter(skill => Boolean(skill.instructions))
+      .map(({ instructions, skillDirectory, ...skill }) => ({ ...skill, usable: true }));
+  }
+
+  async function gitStatus(directory) {
+    if (!directory || !fs.existsSync(directory)) {
+      return { available: false, error: 'Nenhum projeto selecionado.' };
+    }
+    try {
+      const { stdout } = await execFileAsync('git', ['status', '--short', '--branch'], {
+        cwd: directory,
+        timeout: 5000,
+        windowsHide: true,
+      });
+      const lines = stdout.replace(/\r\n/g, '\n').trimEnd().split('\n').filter(Boolean);
+      const branchLine = lines[0]?.startsWith('## ') ? lines[0].slice(3) : '';
+      const files = lines.slice(branchLine ? 1 : 0);
+      return { available: true, branch: branchLine || '(desconhecida)', files, raw: stdout.trim() };
+    } catch (error) {
+      return { available: false, error: error?.stderr?.trim() || error?.message || 'Repositório git indisponível.' };
+    }
+  }
+
+  return {
+    emit,
+    onEvent,
+    contextChanged,
+    getProject,
+    snapshot,
+    selectProject,
+    listContexts,
+    readContext,
+    createContext,
+    saveMemory,
+    saveHandoff,
+    readConversation,
+    launch,
+    resumeAgent,
+    deleteAgent,
+    sendPrompt,
+    controlWorkflow,
+    interrupt,
+    stop,
+    removeMessage,
+    decideApproval,
+    setAutonomous,
+    answerQuestion,
+    refreshSessionLimits,
+    harnessModels,
+    changeSessionModel,
+    changeSessionProvider,
+    getSessionInfo,
+    listLiveSessions,
+    listWorkflows,
+    listSkills,
+    gitStatus,
+    drivers,
+  };
+}
+
+module.exports = { createSessionController };

@@ -1,7 +1,7 @@
 import { GithubSkillsImport } from '../features/skills/github-skills';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, Code2, FileText, FolderOpen, GitFork, Layers3, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
+import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, Code2, FileText, FolderOpen, GitFork, Layers3, Plus, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, type AgentSession as Session } from '../features/orchestrator/agents';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
 import { Projects, type ProjectItem } from '../features/projects/projects';
@@ -15,6 +15,7 @@ import { CliDiagnostics, type CliDiagnostic } from '../features/orchestrator/cli
 import { providerIcons, useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from '../features/orchestrator/session-models';
 import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from '../features/contexts/contexts';
 import { WorkflowEditor, type Workflow } from '../features/workflows/workflows';
+import { TelegramSettings } from '../features/telegram/telegram-settings';
 import { CodeViewer, type GitOriginalResult, type WorkspaceDirResult, type WorkspaceEntry, type WorkspaceFileResult } from '../features/code-viewer/code-viewer';
 import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../shared/ui/ui';
 import type { ArsenalApi, ArsenalEvent as Event, Harness, Skill, Snapshot } from '../../shared/ipc';
@@ -36,6 +37,7 @@ const navigation = [
   { id: 'specs', label: 'Especificações', Icon: Layers3 },
   { id: 'skills', label: 'Skills', Icon: Blocks },
   { id: 'workflows', label: 'Workflows', Icon: GitFork },
+  { id: 'telegram', label: 'Telegram', Icon: Send },
 ];
 
 export function App() {
@@ -470,9 +472,10 @@ export function App() {
       {id === 'skills' && <small>{snapshot.skills.length}</small>}
     </button>)}
   </nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
-  <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'workflows' ? 'WORKFLOWS' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
-  <div className="workspace-panes"><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions"><button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
+  <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'workflows' ? 'WORKFLOWS' : page === 'telegram' ? 'TELEGRAM' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
+  <div className="workspace-panes"><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : page === 'telegram' ? 'Controle remoto via Telegram' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : page === 'telegram' ? 'Opere suas sessões, provedores, aprovações e git status pelo celular.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions"><button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
   {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
+  {page === 'telegram' && <TelegramSettings harnesses={snapshot.harnesses}/>}
   {page === 'workflows' && <WorkflowEditor workflows={workflows} skills={snapshot.skills} setWorkflows={setWorkflows}
     loadError={workflowLoadError} workspace={snapshot.project} harnesses={snapshot.harnesses}/>}
   {page === 'specs' && <Specifications key={snapshot.project ?? ''} workspace={snapshot.project} emptyContent={

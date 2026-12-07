@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -21,10 +21,14 @@ const { validateMessageImages } = require('./services/message-images.cjs');
 const { conversationLog } = require('./services/conversation-log.cjs');
 const { tokenSnapshot, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./services/workflows.cjs');
+const { createSessionController } = require('./services/session-controller.cjs');
+const { createTelegramConfigStore } = require('./services/telegram-config.cjs');
+const { createTelegramBotService } = require('./services/telegram-bot.cjs');
 const { registerProjectsIpc } = require('./ipc/projects.ipc.cjs');
 const { registerWorkspaceIpc } = require('./ipc/workspace.ipc.cjs');
 const { registerContextsIpc } = require('./ipc/contexts.ipc.cjs');
 const { registerWorkflowsIpc } = require('./ipc/workflows.ipc.cjs');
+const { registerTelegramIpc } = require('./ipc/telegram.ipc.cjs');
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.agentarsenal.desktop');
 const windowIcon = path.join(__dirname, process.platform === 'win32' ? '../resources/icon.ico' : '../resources/icon-512.png');
@@ -37,7 +41,11 @@ const projectStore = () => projects ??= createProjectStore(app.getPath('userData
 const commandApprovals = createCommandApprovals(app.getPath('userData'));
 const workflowStore = createWorkflowStore(app.getPath('userData'));
 const drivers = createDrivers();
-const emit = event => { if (window && !window.isDestroyed()) window.webContents.send('arsenal:event', event); };
+let controller;
+const emit = event => {
+  if (controller) controller.emit(event);
+  else if (window && !window.isDestroyed()) window.webContents.send('arsenal:event', event);
+};
 const registry = new SkillRegistry(() => emit({ type: 'workspace-changed' }), path.join(app.getPath('userData'), 'github-skills'));
 const contextChanged = () => emit({ type: 'context-changed' });
 let contextWatcher;
@@ -194,21 +202,25 @@ app.whenReady().then(async () => {
     } else registry.watch(null);
   } catch (error) { console.warn('Project restore:', error.message); }
   createWindow();
+  void telegramBotService.start().catch(error => console.warn('Telegram bot start:', error.message));
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
 });
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
-  if (quitReady || !sessions.size) return;
+  if (quitReady || (!sessions.size && telegramBotService.getStatus().state === 'disconnected')) return;
   event.preventDefault();
   if (shuttingDown) return;
   shuttingDown = true;
-  void Promise.allSettled([...sessions.values()].map(async session => {
-    if (!session.exited) session.interrupted = true;
-    const finished = session.finished;
-    try { await stopSession(session); }
-    finally { await session.saveOutput(); }
-    await finished;
-  })).then(() => {
+  void Promise.allSettled([
+    telegramBotService.stop(),
+    ...[...sessions.values()].map(async session => {
+      if (!session.exited) session.interrupted = true;
+      const finished = session.finished;
+      try { await stopSession(session); }
+      finally { await session.saveOutput(); }
+      await finished;
+    }),
+  ]).then(() => {
     quitReady = true;
     app.quit();
   });
@@ -256,160 +268,46 @@ registerContextsIpc(ipcMain, {
 });
 
 registerWorkflowsIpc(ipcMain, { workflowStore });
-ipcMain.handle('agent:conversation', async (_, expected, contextId, id, before) => {
-  const storage = selectedMemory(expected);
-  const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
-  if (session?.conversation && session.contextStorage === storage && session.contextId === contextId) {
-    const page = { ...session.conversation.page(before), usage: session.usage, limits: session.limits };
-    if (session.mode === 'background-subagent') {
-      return { ...page, running: !session.exited, queued: 0 };
-    }
-    return { ...page, ...session.pty.state(), preview: session.pty.preview() };
-  }
-  if (session?.driver === 'antigravity' && session.contextStorage === storage && session.contextId === contextId) {
-    return { ...conversationLog().page(before), usage: session.usage, running: false, queued: 0 };
-  }
-  const log = conversationLog(await memory.readConversation(storage, contextId, id));
-  const agent = await memory.readAgentRecord(storage, contextId, id);
-  if (!log.revision()) {
-    const { mode, task, result } = agent;
-    if (mode === 'background-subagent') {
-      log.add({ kind: 'user', text: task });
-      log.add({ kind: 'assistant', text: result });
-    }
-  }
-  const workflow = agent.integrated && before === undefined ? restoreWorkflow(await memory.readWorkflow(storage, contextId, id)) : undefined;
-  return { ...log.page(before), usage: tokenSnapshot(agent.usage), workflow: workflowSummary(workflow), running: false, queued: 0 };
+
+controller = createSessionController({
+  sessions,
+  drivers,
+  registry,
+  workflowStore,
+  projectStore,
+  activeMemoryRuns,
+  deletingSessions,
+  getProject: () => project,
+  selectedMemory,
+  activateProject,
+  snapshot,
+  withMemory,
+  launchSession: (...args) => launchSession(...args),
+  stopSession: (...args) => stopSession(...args),
+  prepareSessionTransfer: (...args) => prepareSessionTransfer(...args),
+  onEmit: event => {
+    if (window && !window.isDestroyed()) window.webContents.send('arsenal:event', event);
+  },
 });
+
+const telegramConfigStore = createTelegramConfigStore(app.getPath('userData'), { safeStorage });
+const telegramBotService = createTelegramBotService({
+  configStore: telegramConfigStore,
+  controller,
+});
+registerTelegramIpc(ipcMain, { configStore: telegramConfigStore, botService: telegramBotService, drivers });
+
+ipcMain.handle('agent:conversation', (_, expected, contextId, id, before) => controller.readConversation(expected, contextId, id, before));
 
 ipcMain.handle('session:refresh-limits', (event, expected, contextId, id) => {
   if (event.senderFrame !== window?.webContents.mainFrame) return;
-  const storage = selectedMemory(expected);
-  const session = sessions.get(id);
-  if (session?.contextStorage === storage && session.contextId === contextId) session.refreshLimits?.();
+  controller.refreshSessionLimits(expected, contextId, id);
 });
-ipcMain.handle('agent:delete', async (_, expected, contextId, id) => {
-  const storage = selectedMemory(expected);
-  const session = await withMemory(storage, async () => {
-    if (deletingSessions.has(id)) throw new Error('A sessão já está sendo excluída.');
-    await memory.readAgent(storage, contextId, id);
-    const current = activeMemoryRuns.get(id)?.session ?? sessions.get(id);
-    if (current && (current.contextStorage !== storage || current.contextId !== contextId)) {
-      throw new Error('A sessão não pertence a este contexto.');
-    }
-    deletingSessions.set(id, { storage, contextId });
-    return current;
-  });
-  try {
-    // The integrated terminal can save a handoff while stopping, so release the memory lock first.
-    await stopSession(session);
-    await session?.finished;
-    if (session) session.discarded = true;
-    await withMemory(storage, async () => {
-      await projectStore().forgetSession(expected, id);
-      await memory.deleteAgent(storage, contextId, id);
-      if (session && sessions.get(id) === session) {
-        clearTimeout(session.flushTimer);
-        sessions.delete(id);
-      }
-    });
-  } catch (error) {
-    if (session) session.discarded = false;
-    throw error;
-  } finally {
-    deletingSessions.delete(id);
-    contextChanged();
-  }
-});
-ipcMain.handle('agent:resume', async (_, options) => {
-  const directory = project;
-  const contextStorage = selectedMemory(options?.project);
-  return withMemory(contextStorage, async () => {
-    if (deletingSessions.has(options.id)) throw new Error('A sessão está sendo excluída.');
-    const current = sessions.get(options.id);
-    const switchToIntegrated = options.integrated === true;
-    if (current && !current.exited) {
-      if (!switchToIntegrated || current.handoffQueue || current.mode !== 'interactive'
-        || current.contextStorage !== contextStorage || current.contextId !== options.contextId) {
-        throw new Error('Este agente já está em execução.');
-      }
-      await stopSession(current);
-      await current.finished;
-    }
-    if (activeMemoryRuns.has(options.id)) throw new Error('A gravação da sessão anterior ainda está sendo concluída.');
-    const previous = await memory.readAgent(contextStorage, options.contextId, options.id);
-    if (previous.workflowChild) throw new Error('Retome esta etapa pelo workflow do orquestrador.');
-    const driver = previous.driver || Object.values(drivers).find(candidate => candidate.displayName === previous.agent)?.id;
-    if (previous.mode === 'background-subagent' && previous.exitCode === 0) throw new Error('O subagente já foi concluído.');
-    const background = previous.mode === 'background-subagent';
-    if (switchToIntegrated && !background && driver === 'codex' && !previous.nativeId) {
-      const context = await memory.getContext(contextStorage, options.contextId);
-      previous.nativeId = await findCodexConversation(directory, context.name, options.id, [previous.startedAt, previous.endedAt])
-        .catch(error => { console.warn('Codex conversation lookup:', error.message); });
-    }
-    if (!background && current?.exited) {
-      clearTimeout(current.flushTimer);
-      sessions.delete(options.id);
-    }
-    return launchSession({
-      driver, contextId: options.contextId,
-      mode: background ? 'background-subagent' : 'interactive',
-      integrated: previous.integrated === true || switchToIntegrated,
-      parentId: previous.parentId,
-      prompt: background ? previous.task : '',
-    }, directory, contextStorage, { previous, fresh: options.fresh === true });
-  });
-});
-ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId, selections = []) => {
-  const session = sessions.get(id);
-  if (!session?.handoffQueue || session.exited || session.stopping) throw new Error('O orquestrador integrado foi encerrado.');
-  const images = validateMessageImages(attachments);
-  if (typeof text !== 'string' || (!text.trim() && !images.length) || text.length > 10000 || text.includes('\0')) {
-    throw new Error('Informe uma mensagem com até 10.000 caracteres ou anexe uma imagem.');
-  }
-  const context = await memory.getContext(session.contextStorage, session.contextId, { sessionId: id });
-  if (sessions.get(id) !== session || session.stopping || session.exited) throw new Error('O orquestrador integrado foi encerrado.');
-  const instructions = await readProjectInstructions(session.directory);
-  const selectedSkills = resolveSkills(Array.isArray(selections) && selections.length ? await registry.load(session.directory) : [], selections);
-  const request = buildSkillRequest(text.trim() || 'Considere as imagens anexadas.', selectedSkills);
-  const buildPrompt = task => memory.buildContextPrompt(context, id, task, { instructions, limit: 16000 });
-  const message = memory.archiveOutput(text.trim());
-  let workflow;
-  if (workflowId !== undefined) {
-    const definition = (await workflowStore.list()).find(item => item.id === workflowId);
-    if (!definition) throw new Error('O workflow selecionado não existe mais.');
-    const catalog = definition.steps.some(step => step.kind === 'skill') ? await registry.load(session.directory) : [];
-    workflow = prepareWorkflow(definition, catalog, { request, message, images, buildPrompt });
-  }
-  if (sessions.get(id) !== session || session.stopping || session.exited) throw new Error('O orquestrador integrado foi encerrado.');
-  if (workflow) session.pty.startWorkflow(workflow);
-  else {
-    const prompt = memory.buildContextPrompt(context, id, request,
-      { instructions, limit: 16000, chatTools: true });
-    if (prompt.length > 16000 || prompt.includes('\0')) throw new Error('Reduza o tamanho da mensagem, das skills ou do AGENTS.md para continuar.');
-    const imageLabel = images.length ? ` [${images.length} ${images.length === 1 ? 'imagem anexada' : 'imagens anexadas'}]` : '';
-    const skills = selectedSkills.map(({ id, scope, name }) => ({ id, scope, name }));
-    if (!session.pty.push({ prompt, message, text, images, skills, label: '[Você] ' + message.replace(/\n/g, '\r\n') + imageLabel })) {
-      throw new Error('A fila de mensagens do orquestrador está cheia.');
-    }
-  }
-  if (!session.task && !session.title) {
-    session.title = (message || 'Considere as imagens anexadas.').slice(0, 500);
-    await session.saveTitle(session.title).then(contextChanged, error => {
-      console.warn('Session title:', error.message);
-    });
-  }
-});
-ipcMain.handle('session:workflow', (_, id, runId, action, confirmed) => {
-  const session = sessions.get(id);
-  if (!session?.handoffQueue || session.exited || session.stopping) throw new Error('Reabra o chat integrado para controlar o workflow.');
-  session.pty.controlWorkflow(runId, action, confirmed);
-});
-ipcMain.handle('session:interrupt', (_, id) => {
-  const session = sessions.get(id);
-  if (!session?.handoffQueue || session.exited || session.stopping) throw new Error('O orquestrador integrado foi encerrado.');
-  session.pty.interrupt();
-});
+ipcMain.handle('agent:delete', (_, expected, contextId, id) => controller.deleteAgent(expected, contextId, id));
+ipcMain.handle('agent:resume', (_, options) => controller.resumeAgent(options));
+ipcMain.handle('session:prompt', (_, id, text, attachments, workflowId, selections = []) => controller.sendPrompt(id, text, attachments, workflowId, selections));
+ipcMain.handle('session:workflow', (_, id, runId, action, confirmed) => controller.controlWorkflow(id, runId, action, confirmed));
+ipcMain.handle('session:interrupt', (_, id) => controller.interrupt(id));
 async function prepareSessionTransfer(session, id) {
   const { contextStorage: storage, contextId } = session;
   const context = await memory.getContext(storage, contextId, { sessionId: id });
@@ -436,88 +334,22 @@ async function prepareSessionTransfer(session, id) {
       tarefaOriginal: own.task, repasseDaSessão: own.handoff, subagentes: linked });
   return { prompt, images };
 }
-function integratedSession(expected, contextId, id) {
-  const storage = selectedMemory(expected);
-  const session = sessions.get(id);
-  if (!session?.handoffQueue || session.contextStorage !== storage || session.contextId !== contextId
-    || session.exited || session.stopping || deletingSessions.has(id)) throw new Error('O orquestrador integrado foi encerrado.');
-  return session;
-}
-ipcMain.handle('session:model', (_, expected, contextId, id, options) => {
-  const session = integratedSession(expected, contextId, id);
-  const configuration = launchOptions(options, session.driver);
-  return session.pty.changeModel(configuration, () => prepareSessionTransfer(session, id), session.saveModel);
-});
-ipcMain.handle('session:provider', async (_, expected, contextId, id, providerId) => {
-  const session = integratedSession(expected, contextId, id);
-  if (typeof providerId !== 'string' || !Object.hasOwn(drivers, providerId) || providerId === session.driver) {
-    throw new Error('Selecione outro provedor disponível para esta conversa.');
-  }
-  const driver = drivers[providerId];
-  const binary = await driver.detectBinaryPath();
-  if (!binary) throw new Error(`Nenhuma instalação acessível de ${driver.displayName} foi encontrada.`);
-  const target = { driver, command: binary, prefix: [] };
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
-    const { command, commandArgs } = await driver.getNpmShimInvocation(binary, []);
-    Object.assign(target, { command, prefix: commandArgs });
-  }
-  if (integratedSession(expected, contextId, id) !== session || session.driver === providerId) {
-    throw new Error('A conversa já mudou de sessão ou provedor.');
-  }
-  await session.pty.changeProvider(target, () => prepareSessionTransfer(session, id),
-    (settings, nativeId, usage, effective) => session.saveProvider(target, settings, nativeId, usage, effective));
-});
-ipcMain.handle('session:remove-message', (_, id, messageId, recover) => {
-  const session = sessions.get(id);
-  const draft = session?.handoffQueue && !session.stopping && !session.exited && session.pty.removeMessage(messageId);
-  if (!draft) throw new Error('A mensagem já saiu da fila.');
-  if (recover === true) return draft;
-});
+ipcMain.handle('session:model', (_, expected, contextId, id, options) => controller.changeSessionModel(expected, contextId, id, options));
+ipcMain.handle('session:provider', (_, expected, contextId, id, providerId) => controller.changeSessionProvider(expected, contextId, id, providerId));
+ipcMain.handle('session:remove-message', (_, id, messageId, recover) => controller.removeMessage(id, messageId, recover));
 ipcMain.handle('terminal:copy', (_, text) => {
   if (typeof text === 'string') clipboard.writeText(text);
 });
 ipcMain.handle('terminal:paste', () => clipboard.readText());
-ipcMain.handle('session:approval', (_, expected, contextId, id, requestId, allowed, remember) => {
-  const storage = selectedMemory(expected);
-  const session = sessions.get(id);
-  if (!session?.conversation || session.contextStorage !== storage || session.contextId !== contextId
-    || session.exited || session.stopping || !session.pty.decide(requestId, allowed, remember === true)) {
-    throw new Error('Esta solicitação de permissão já não está disponível.');
-  }
-});
-ipcMain.handle('session:autonomous', (_, expected, contextId, id, enabled) => {
-  const storage = selectedMemory(expected);
-  const session = sessions.get(id);
-  if (!session?.conversation || session.contextStorage !== storage || session.contextId !== contextId
-    || session.exited || session.stopping || typeof enabled !== 'boolean' || !session.pty.setAutonomous?.(enabled)) {
-    throw new Error('Esta sessão não está disponível para alterar o modo autônomo.');
-  }
-});
-ipcMain.handle('session:answer', (_, expected, contextId, id, requestId, answers) => {
-  const storage = selectedMemory(expected);
-  const session = sessions.get(id);
-  if (!session?.conversation || session.contextStorage !== storage || session.contextId !== contextId
-    || session.exited || session.stopping || !session.pty.answer(requestId, answers)) {
-    throw new Error('A pergunta foi encerrada ou a resposta não é válida.');
-  }
-});
-ipcMain.handle('session:launch', async (_, options) => {
-  const directory = project;
-  if (!directory || options?.project !== directory || !fs.existsSync(directory)) throw new Error('Selecione um projeto válido.');
-  const contextStorage = selectedMemory(directory);
-  return withMemory(contextStorage, () => launchSession(options, directory, contextStorage));
-});
+ipcMain.handle('session:approval', (_, expected, contextId, id, requestId, allowed, remember) => controller.decideApproval(expected, contextId, id, requestId, allowed, remember));
+ipcMain.handle('session:autonomous', (_, expected, contextId, id, enabled) => controller.setAutonomous(expected, contextId, id, enabled));
+ipcMain.handle('session:answer', (_, expected, contextId, id, requestId, answers) => controller.answerQuestion(expected, contextId, id, requestId, answers));
+ipcMain.handle('session:launch', (_, options) => controller.launch(options));
 ipcMain.handle('harness:diagnostic', (_, id) => {
   if (!Object.hasOwn(drivers, id)) throw new Error('Provedor não reconhecido.');
   return drivers[id].diagnostic();
 });
-ipcMain.handle('harness:models', async (_, expected, id) => {
-  selectedMemory(expected);
-  const driver = Object.hasOwn(drivers, id) ? drivers[id] : null;
-  if (!driver) throw new Error('Harness inválido.');
-  const binary = await driver.detectBinaryPath();
-  return binary ? modelCatalog(driver, binary, expected) : [];
-});
+ipcMain.handle('harness:models', (_, expected, id) => controller.harnessModels(expected, id));
 
 async function launchSession(options, directory, contextStorage, restore, workflowChild, signal) {
   if (shuttingDown) throw new Error('O aplicativo está sendo encerrado.');

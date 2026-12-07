@@ -89,3 +89,22 @@ Ao fechar o app, os processos são encerrados e a árvore, os resultados e o tre
 ## Painel do terminal
 
 A Central de agentes fica acima do terminal e tem rolagem própria. Arraste o divisor entre os painéis para ajustar a altura. Com o foco no divisor, use **↑**, **↓**, **Home** e **End**. Os controles **Maximizar altura** e **Recolher painel** ajustam a área ocupada sem encerrar a sessão. Use **Abrir em janela separada** para mover o terminal e **Encaixar embaixo** ou feche a janela para devolvê-lo ao painel.
+
+## Telegram
+
+Você pode controlar sessões integradas de Claude Code, Codex e Antigravity diretamente pelo Telegram, sem precisar expor portas ou configurar webhook (o bot usa *long polling* local).
+
+### Configuração
+
+1. **Crie um bot no Telegram:** abra uma conversa com `@BotFather`, envie `/newbot`, defina o nome e o username (terminado em `bot`) e copie o token gerado.
+2. **Conecte no Agent Arsenal:** abra a aba **Telegram**, cole o token em **Token do @BotFather**, escolha o **Provedor padrão para novas sessões** e clique em **Salvar e conectar**. O status mudará para **Conectado (@seu_bot)**. O token fica salvo localmente em `telegram.json` na pasta de dados do app (criptografado pelo sistema operacional quando suportado).
+3. **Pareie sua conta:** em **Usuários Autorizados**, clique em **Gerar código de pareamento** (código de 6 dígitos válido por 5 minutos) e envie `/pair <código>` para o bot no Telegram. Apenas contas pareadas têm acesso; você pode remover um usuário a qualquer momento pela lista.
+
+### Uso e comandos
+
+- **Chat privado:** envie mensagens de texto ou imagens (PNG, JPEG, WebP, GIF) para conversar com a sessão vinculada. Se não houver sessão ativa, o app cria uma automaticamente no projeto e contexto atuais. Aprovações de permissão e perguntas do agente aparecem com botões no Telegram em sincronia com o desktop; respostas muito longas também são enviadas como arquivo `.md`.
+- **Modo Tópicos (opcional):** crie um grupo privado no Telegram com **Tópicos** ativados e adicione o bot como administrador. Cada tópico é vinculado automaticamente a uma sessão independente.
+- **Comandos principais:**
+  - Geral: `/help`, `/status`, `/projects`, `/contexts`, `/newcontext <nome>`
+  - Sessões: `/sessions`, `/new [provedor] [tarefa]`, `/resume [fresh]`, `/interrupt`, `/stop`, `/delete`
+  - Configuração e memória: `/provider`, `/model`, `/autonomous [on|off]`, `/skills`, `/workflow`, `/queue`, `/usage`, `/memory [context|project] [texto]`, `/handoff [texto]`

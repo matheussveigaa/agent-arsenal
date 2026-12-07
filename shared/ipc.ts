@@ -44,6 +44,36 @@ export interface Snapshot {
   selection: { contextId?: string; agentId?: string };
 }
 
+export interface TelegramUser {
+  id: number;
+  username: string;
+  name: string;
+  pairedAt: string;
+}
+
+export interface TelegramBotStatus {
+  state: 'disconnected' | 'connecting' | 'connected' | 'error';
+  botUsername: string;
+  error: string;
+}
+
+export interface TelegramState {
+  enabled: boolean;
+  hasToken: boolean;
+  tokenPreview: string;
+  allowedUsers: TelegramUser[];
+  defaultDriver: string;
+  pairCode: { code: string; expiresAt: number } | null;
+  status: TelegramBotStatus;
+}
+
+export interface TelegramConfigPatch {
+  enabled?: boolean;
+  token?: string;
+  clearToken?: boolean;
+  defaultDriver?: string;
+}
+
 export interface ArsenalEvent {
   type: string;
   id?: string;
@@ -54,6 +84,7 @@ export interface ArsenalEvent {
   preview?: ConversationPreview;
   session?: AgentSession;
   provider?: Pick<AgentSession, 'driver' | 'name' | 'model' | 'effort' | 'nativeResume'>;
+  status?: TelegramBotStatus;
 }
 
 export interface LaunchOptions extends SessionModel {
@@ -144,6 +175,12 @@ export interface ArsenalApi {
   detach(id: string): void;
   write(id: string, data: string): void;
   resize(id: string, cols: number, rows: number): void;
+
+  // Telegram
+  telegramState(): Promise<TelegramState>;
+  telegramSave(patch: TelegramConfigPatch): Promise<TelegramState>;
+  telegramCreatePairCode(): Promise<TelegramState>;
+  telegramRemoveUser(userId: number): Promise<TelegramState>;
 
   // Eventos do processo principal
   onEvent(fn: (event: ArsenalEvent) => void): () => void;

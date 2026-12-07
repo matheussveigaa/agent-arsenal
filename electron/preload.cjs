@@ -58,5 +58,9 @@ contextBridge.exposeInMainWorld('arsenal', {
   write: (id, data) => ipcRenderer.send('session:write', id, data),
   resize: (id, cols, rows) => ipcRenderer.send('session:resize', id, cols, rows),
   stop: (id) => ipcRenderer.invoke('session:stop', id),
+  telegramState: () => ipcRenderer.invoke('telegram:state'),
+  telegramSave: (patch) => ipcRenderer.invoke('telegram:save', patch),
+  telegramCreatePairCode: () => ipcRenderer.invoke('telegram:create-pair-code'),
+  telegramRemoveUser: (userId) => ipcRenderer.invoke('telegram:remove-user', userId),
   onEvent: (callback) => { const listener = (_, event) => callback(event); ipcRenderer.on('arsenal:event', listener); return () => ipcRenderer.removeListener('arsenal:event', listener); }
 });
