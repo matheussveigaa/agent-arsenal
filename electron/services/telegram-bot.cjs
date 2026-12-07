@@ -40,23 +40,55 @@ const BOT_COMMANDS = [
   { command: 'start', description: 'Iniciar conversa com o bot' },
 ];
 
+function normalizeThreadId(threadId) {
+  return Number.isInteger(threadId) && threadId > 1 ? threadId : undefined;
+}
+
 function bindingKey(chatId, threadId) {
-  return threadId ? `${chatId}:${threadId}` : `${chatId}`;
+  const normalized = normalizeThreadId(threadId);
+  return normalized ? `${chatId}:${normalized}` : `${chatId}`;
 }
 
 function parseBindingKey(key) {
   const [chatPart, threadPart] = String(key).split(':');
   const chatId = Number(chatPart);
-  const threadId = threadPart !== undefined ? Number(threadPart) : undefined;
-  return { chatId, threadId };
+  const parsedThread = threadPart !== undefined ? Number(threadPart) : undefined;
+  return { chatId, threadId: normalizeThreadId(parsedThread) };
 }
 
 function threadOptions(threadId, extra = {}) {
-  return threadId ? { ...extra, message_thread_id: threadId } : extra;
+  const normalized = normalizeThreadId(threadId);
+  return normalized ? { ...extra, message_thread_id: normalized } : extra;
 }
 
 function cleanTopicSegment(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function formatTopicCreationError(error) {
+  const raw = cleanTopicSegment(error?.description || error?.message || '');
+  if (/not enough rights|chat_admin_required|right_forbidden|can_manage_topics|have no rights|administrator/i.test(raw)) {
+    return 'o bot precisa ser administrador do grupo com a permissão "Gerenciar tópicos" (can_manage_topics).';
+  }
+  if (/not a forum|forum_not_found|topics?.*disabled/i.test(raw)) {
+    return 'o grupo precisa ter o modo Tópicos ativado e vinculado via /setforum.';
+  }
+  return raw || 'erro ao chamar a API de Tópicos do Telegram.';
+}
+
+async function checkForumTopicPermissions(api, chatId, botId) {
+  if (!botId || typeof api?.getChatMember !== 'function') return { checked: false, allowed: true };
+  try {
+    const member = await api.getChatMember(chatId, botId);
+    if (!member || typeof member !== 'object' || typeof member.status !== 'string') {
+      return { checked: false, allowed: true };
+    }
+    const allowed = member.status === 'creator'
+      || (member.status === 'administrator' && member.can_manage_topics === true);
+    return { checked: true, allowed, status: member.status };
+  } catch {
+    return { checked: false, allowed: true };
+  }
 }
 
 function formatTopicName({ driverName = '', title = '', contextName = '', project = '', sessionId = '' } = {}) {
@@ -130,6 +162,7 @@ function createTelegramBotService({
   const postedQuestions = new Map(); // `${key}|${sessionId}|${requestId}` -> { chatId, threadId, messageId, selected: Set<string>, multi: boolean, question }
   const syncingSessions = new Set(); // sessionId currently being auto-synced to forum
   let telegramLaunchDepth = 0;
+  let lastForumSyncError = '';
 
   async function withTelegramLaunch(fn) {
     telegramLaunchDepth += 1;
@@ -248,6 +281,7 @@ function createTelegramBotService({
         sessionId: session.id,
         topicName,
       });
+      lastForumSyncError = '';
       deliveredCounts.set(session.id, info?.history?.length ?? 0);
       const projectLabel = project ? path.basename(project) : '—';
       await safeSendHtml(
@@ -262,8 +296,18 @@ function createTelegramBotService({
           `Sessão: <code>${escapeHtml(session.id.slice(0, 8))}</code>`,
         ].join('\n'),
       );
-    } catch {
-      // Ignore forum API errors (e.g. missing manage_topics permission)
+    } catch (error) {
+      const reason = formatTopicCreationError(error);
+      console.warn('Telegram desktop topic sync:', error?.description || error?.message || error);
+      if (lastForumSyncError !== reason) {
+        lastForumSyncError = reason;
+        await safeSendHtml(
+          api,
+          cfg.forumChatId,
+          undefined,
+          `⚠️ Não foi possível criar tópico automaticamente para a sessão do desktop: ${escapeHtml(reason)}`,
+        ).catch(() => {});
+      }
     } finally {
       syncingSessions.delete(session.id);
     }
@@ -742,28 +786,33 @@ function createTelegramBotService({
     });
 
     instance.command('setforum', async ctx => {
-      const threadId = ctx.message?.message_thread_id;
+      const threadId = normalizeThreadId(ctx.message?.message_thread_id);
       if (ctx.chat?.type !== 'supergroup' || !ctx.chat?.is_forum) {
         await safeSendHtml(
           ctx.api,
           ctx.chat.id,
           threadId,
-          '⚠️ Execute <code>/setforum</code> dentro de um grupo do Telegram com <b>Tópicos</b> ativados (e o bot como administrador).',
+          '⚠️ Execute <code>/setforum</code> dentro de um grupo do Telegram com <b>Tópicos</b> ativados (e o bot como administrador com permissão "Gerenciar tópicos").',
         );
         return;
       }
       const title = ctx.chat.title || 'Grupo de Tópicos';
+      const perm = await checkForumTopicPermissions(ctx.api, ctx.chat.id, ctx.me?.id);
       await configStore.updateConfig({
         forumChatId: ctx.chat.id,
         forumChatTitle: title,
         autoTopics: true,
       });
+      lastForumSyncError = '';
       controller.emit({ type: 'telegram-config-changed' });
+      const permWarning = perm.checked && !perm.allowed
+        ? '\n\n⚠️ <b>Atenção:</b> o bot ainda não tem permissão de administrador <b>Gerenciar tópicos</b> neste grupo. Promova o bot a administrador e ative "Gerenciar tópicos" para que <code>/new</code> e sessões do desktop criem tópicos automaticamente.'
+        : '';
       await safeSendHtml(
         ctx.api,
         ctx.chat.id,
         threadId,
-        `✅ Grupo <b>${escapeHtml(title)}</b> configurado para tópicos automáticos!\nNovas sessões (via <code>/new</code> ou abertas no desktop) criarão tópicos aqui automaticamente.`,
+        `✅ Grupo <b>${escapeHtml(title)}</b> configurado para tópicos automáticos!\nNovas sessões (via <code>/new</code> ou abertas no desktop) criarão tópicos aqui automaticamente.${permWarning}`,
       );
     });
 
@@ -832,7 +881,7 @@ function createTelegramBotService({
     });
 
     instance.command('newcontext', async ctx => {
-      const threadId = ctx.message?.message_thread_id;
+      const threadId = normalizeThreadId(ctx.message?.message_thread_id);
       const key = bindingKey(ctx.chat.id, threadId);
       const name = (ctx.match || '').trim();
       if (!name) {
@@ -846,16 +895,24 @@ function createTelegramBotService({
       }
       const created = await controller.createContext(resolved.project, name);
       const forumChatId = await resolveForumChatId(ctx.chat);
+      let topicError = '';
       if (forumChatId) {
+        const projectName = path.basename(resolved.project);
+        const topicName = cleanTopicSegment(`🗂️ ${created.name} · ${projectName}`).slice(0, 128);
+        let topic = null;
         try {
-          const projectName = path.basename(resolved.project);
-          const topicName = cleanTopicSegment(`🗂️ ${created.name} · ${projectName}`).slice(0, 128);
-          const topic = await createTopicBinding(ctx.api, forumChatId, {
+          topic = await createTopicBinding(ctx.api, forumChatId, {
             project: resolved.project,
             contextId: created.id,
             sessionId: null,
             topicName,
           });
+          lastForumSyncError = '';
+        } catch (err) {
+          topicError = formatTopicCreationError(err);
+          console.warn('Telegram /newcontext createForumTopic:', err?.description || err?.message || err);
+        }
+        if (topic) {
           await safeSendHtml(
             ctx.api,
             topic.chatId,
@@ -869,12 +926,11 @@ function createTelegramBotService({
             `✅ Contexto <b>${escapeHtml(created.name)}</b> criado com o tópico <b>${escapeHtml(topic.topicName)}</b>.`,
           );
           return;
-        } catch {
-          // Fallback to current chat binding if forum topic creation fails
         }
       }
       await configStore.setBinding(key, { project: resolved.project, contextId: created.id, sessionId: null });
-      await safeSendHtml(ctx.api, ctx.chat.id, threadId, `✅ Contexto <b>${escapeHtml(created.name)}</b> criado e selecionado.`);
+      const warning = topicError ? `\n\n⚠️ Não foi possível criar o tópico automaticamente: ${escapeHtml(topicError)}` : '';
+      await safeSendHtml(ctx.api, ctx.chat.id, threadId, `✅ Contexto <b>${escapeHtml(created.name)}</b> criado e selecionado.${warning}`);
     });
 
     instance.command('sessions', async ctx => {
@@ -911,7 +967,7 @@ function createTelegramBotService({
     });
 
     instance.command('new', async ctx => {
-      const threadId = ctx.message?.message_thread_id;
+      const threadId = normalizeThreadId(ctx.message?.message_thread_id);
       const key = bindingKey(ctx.chat.id, threadId);
       const raw = (ctx.match || '').trim();
       const [firstToken, ...rest] = raw ? raw.split(/\s+/) : [];
@@ -928,30 +984,38 @@ function createTelegramBotService({
           throw new Error('Nenhum projeto selecionado no Agent Arsenal. Use /projects para escolher um.');
         }
         const forumChatId = await resolveForumChatId(ctx.chat);
+        let topicError = '';
         if (forumChatId) {
+          const cfg = await configStore.getPublicConfig();
+          const snap = await controller.snapshot();
+          const preferred = driverOverride || cfg.defaultDriver || 'claude';
+          const availableDriver = snap.harnesses.find(h => h.id === preferred && h.path)?.id
+            || snap.harnesses.find(h => h.path)?.id;
+          if (!availableDriver) {
+            throw new Error('Nenhum provedor (Claude, Codex ou Antigravity) está disponível nesta máquina.');
+          }
+          const contextName = await resolveContextName(resolved.project, resolved.contextId);
+          const driverName = controller.drivers?.[availableDriver]?.displayName || availableDriver;
+          const topicName = formatTopicName({
+            driverName,
+            title: initialPrompt,
+            contextName,
+            project: resolved.project,
+          });
+          let topic = null;
           try {
-            const cfg = await configStore.getPublicConfig();
-            const snap = await controller.snapshot();
-            const preferred = driverOverride || cfg.defaultDriver || 'claude';
-            const availableDriver = snap.harnesses.find(h => h.id === preferred && h.path)?.id
-              || snap.harnesses.find(h => h.path)?.id;
-            if (!availableDriver) {
-              throw new Error('Nenhum provedor (Claude, Codex ou Antigravity) está disponível nesta máquina.');
-            }
-            const contextName = await resolveContextName(resolved.project, resolved.contextId);
-            const driverName = controller.drivers?.[availableDriver]?.displayName || availableDriver;
-            const topicName = formatTopicName({
-              driverName,
-              title: initialPrompt,
-              contextName,
-              project: resolved.project,
-            });
-            const topic = await createTopicBinding(ctx.api, forumChatId, {
+            topic = await createTopicBinding(ctx.api, forumChatId, {
               project: resolved.project,
               contextId: resolved.contextId,
               sessionId: null,
               topicName,
             });
+            lastForumSyncError = '';
+          } catch (topicErr) {
+            topicError = formatTopicCreationError(topicErr);
+            console.warn('Telegram /new createForumTopic:', topicErr?.description || topicErr?.message || topicErr);
+          }
+          if (topic) {
             const created = await ensureActiveSession(topic.key, { autoCreate: true, driverOverride: availableDriver, initialPrompt });
             await safeSendHtml(
               ctx.api,
@@ -968,19 +1032,19 @@ function createTelegramBotService({
               );
             }
             return;
-          } catch (topicErr) {
-            if (topicErr?.message?.includes('Nenhum provedor')) throw topicErr;
-            // Fallback to current chat/topic if createForumTopic fails
           }
         }
         // Clear current session binding so ensureActiveSession creates a fresh one
         await configStore.setBinding(key, { project: resolved.project, contextId: resolved.contextId, sessionId: null });
         const created = await ensureActiveSession(key, { autoCreate: true, driverOverride, initialPrompt });
+        const fallbackWarning = topicError
+          ? `\n\n⚠️ Não foi possível criar o tópico automaticamente: ${escapeHtml(topicError)}`
+          : '';
         await safeSendHtml(
           ctx.api,
           ctx.chat.id,
           threadId,
-          `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.`,
+          `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.${fallbackWarning}`,
         );
       } catch (error) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
@@ -1320,23 +1384,31 @@ function createTelegramBotService({
 
           case 'new-session': {
             const forumChatId = await resolveForumChatId(ctx.callbackQuery?.message?.chat);
+            let topicError = '';
             if (forumChatId) {
-              try {
-                const cfg = await configStore.getPublicConfig();
-                const snap = await controller.snapshot();
-                const preferred = cfg.defaultDriver || 'claude';
-                const availableDriver = snap.harnesses.find(h => h.id === preferred && h.path)?.id
-                  || snap.harnesses.find(h => h.path)?.id;
-                if (availableDriver) {
-                  const contextName = await resolveContextName(payload.project, payload.contextId);
-                  const driverName = controller.drivers?.[availableDriver]?.displayName || availableDriver;
-                  const topicName = formatTopicName({ driverName, contextName, project: payload.project });
-                  const topic = await createTopicBinding(ctx.api, forumChatId, {
+              const cfg = await configStore.getPublicConfig();
+              const snap = await controller.snapshot();
+              const preferred = cfg.defaultDriver || 'claude';
+              const availableDriver = snap.harnesses.find(h => h.id === preferred && h.path)?.id
+                || snap.harnesses.find(h => h.path)?.id;
+              if (availableDriver) {
+                const contextName = await resolveContextName(payload.project, payload.contextId);
+                const driverName = controller.drivers?.[availableDriver]?.displayName || availableDriver;
+                const topicName = formatTopicName({ driverName, contextName, project: payload.project });
+                let topic = null;
+                try {
+                  topic = await createTopicBinding(ctx.api, forumChatId, {
                     project: payload.project,
                     contextId: payload.contextId,
                     sessionId: null,
                     topicName,
                   });
+                  lastForumSyncError = '';
+                } catch (err) {
+                  topicError = formatTopicCreationError(err);
+                  console.warn('Telegram new-session createForumTopic:', err?.description || err?.message || err);
+                }
+                if (topic) {
                   const created = await ensureActiveSession(topic.key, { autoCreate: true, driverOverride: availableDriver });
                   await safeSendHtml(
                     ctx.api,
@@ -1348,14 +1420,13 @@ function createTelegramBotService({
                   await ctx.editMessageText(`✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.`, { parse_mode: 'HTML' }).catch(() => {});
                   break;
                 }
-              } catch {
-                // Fallback to current chat binding
               }
             }
             await configStore.setBinding(payload.key, { project: payload.project, contextId: payload.contextId, sessionId: null });
             const created = await ensureActiveSession(payload.key, { autoCreate: true });
+            const warning = topicError ? `\n\n⚠️ Não foi possível criar o tópico automaticamente: ${escapeHtml(topicError)}` : '';
             await ctx.answerCallbackQuery({ text: 'Sessão criada!' });
-            await ctx.editMessageText(`✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> (${escapeHtml(created.session.name)}) iniciada.`, { parse_mode: 'HTML' }).catch(() => {});
+            await ctx.editMessageText(`✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> (${escapeHtml(created.session.name)}) iniciada.${warning}`, { parse_mode: 'HTML' }).catch(() => {});
             break;
           }
 
@@ -1499,7 +1570,7 @@ function createTelegramBotService({
 
     // Handle photo / image document messages
     instance.on(['message:photo', 'message:document'], async ctx => {
-      const threadId = ctx.message?.message_thread_id;
+      const threadId = normalizeThreadId(ctx.message?.message_thread_id);
       const key = bindingKey(ctx.chat.id, threadId);
       let fileId;
       let fallbackMime = 'image/jpeg';
@@ -1536,7 +1607,7 @@ function createTelegramBotService({
     instance.on('message:text', async ctx => {
       const text = ctx.message.text;
       if (!text || text.startsWith('/')) return;
-      const threadId = ctx.message?.message_thread_id;
+      const threadId = normalizeThreadId(ctx.message?.message_thread_id);
       const key = bindingKey(ctx.chat.id, threadId);
 
       // Check if replying to an open custom-text question
@@ -1643,4 +1714,12 @@ function createTelegramBotService({
   };
 }
 
-module.exports = { createTelegramBotService, bindingKey, parseBindingKey, formatTopicName, BOT_COMMANDS };
+module.exports = {
+  createTelegramBotService,
+  bindingKey,
+  parseBindingKey,
+  normalizeThreadId,
+  formatTopicName,
+  formatTopicCreationError,
+  BOT_COMMANDS,
+};

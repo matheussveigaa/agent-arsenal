@@ -6,9 +6,16 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { Bot } = require('grammy');
 const { createTelegramConfigStore } = require('../../electron/services/telegram-config.cjs');
-const { createTelegramBotService, formatTopicName, BOT_COMMANDS } = require('../../electron/services/telegram-bot.cjs');
+const {
+  createTelegramBotService,
+  bindingKey,
+  normalizeThreadId,
+  formatTopicName,
+  formatTopicCreationError,
+  BOT_COMMANDS,
+} = require('../../electron/services/telegram-bot.cjs');
 
-function createMockBotFactory(calls) {
+function createMockBotFactory(calls, options = {}) {
   let msgId = 100;
   let topicId = 500;
   return token => {
@@ -30,7 +37,19 @@ function createMockBotFactory(calls) {
       if (method === 'getMe') {
         return { ok: true, result: bot.botInfo };
       }
+      if (method === 'getChatMember' && options.chatMember) {
+        const member = typeof options.chatMember === 'function' ? options.chatMember(payload) : options.chatMember;
+        return { ok: true, result: member };
+      }
       if (method === 'createForumTopic') {
+        if (options.failCreateForumTopic) {
+          const err = typeof options.failCreateForumTopic === 'function'
+            ? options.failCreateForumTopic(payload)
+            : options.failCreateForumTopic;
+          if (err) {
+            return { ok: false, error_code: 400, description: String(err) };
+          }
+        }
         topicId += 1;
         return { ok: true, result: { message_thread_id: topicId, name: payload.name, icon_color: 7322096 } };
       }
@@ -443,4 +462,112 @@ test('telegram-bot cria, renomeia e sincroniza tópicos automaticamente (/setfor
 
   await bot.handleUpdate(makeMessageUpdate(5, { chatId: 500, userId: 42, text: '/unsetforum' }));
   assert.equal((await configStore.getPublicConfig()).forumChatId, null);
+});
+
+test('telegram-bot normaliza tópico General (threadId 1), valida permissão can_manage_topics e avisa em falha de createForumTopic', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arsenal-tg-topic-diag-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.equal(normalizeThreadId(undefined), undefined);
+  assert.equal(normalizeThreadId(1), undefined);
+  assert.equal(normalizeThreadId(77), 77);
+  assert.equal(bindingKey(-100777, 1), '-100777');
+  assert.equal(bindingKey(-100777, 501), '-100777:501');
+  assert.ok(formatTopicCreationError({ description: 'Bad Request: not enough rights to create a topic' }).includes('Gerenciar tópicos'));
+  assert.ok(formatTopicCreationError({ description: 'Bad Request: chat is not a forum' }).includes('Tópicos ativado'));
+
+  const configStore = createTelegramConfigStore(dir);
+  await configStore.updateConfig({ token: '123456:DIAG_TOKEN', enabled: true, defaultDriver: 'antigravity' });
+  await configStore.addUser({ id: 42, username: 'tester', name: 'Tester' });
+
+  const { controller, sessions } = createFakeController();
+  const apiCalls = [];
+  let failTopicReason = null;
+  let botMember = { status: 'administrator', can_manage_topics: false };
+
+  const service = createTelegramBotService({
+    configStore,
+    controller,
+    createBot: createMockBotFactory(apiCalls, {
+      chatMember: () => botMember,
+      failCreateForumTopic: () => failTopicReason,
+    }),
+    streamThrottleMs: 0,
+  });
+  const bot = await service.start({ polling: false });
+  t.after(() => service.stop());
+
+  // 1. /setforum avisa quando o bot não tem can_manage_topics
+  await bot.handleUpdate(makeMessageUpdate(1, {
+    chatId: -100888,
+    threadId: 1,
+    userId: 42,
+    text: '/setforum',
+    isForum: true,
+    chatTitle: 'Arsenal_local',
+  }));
+  const setForumWarn = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  assert.ok(setForumWarn.payload.text.includes('Gerenciar tópicos'));
+  assert.equal(setForumWarn.payload.message_thread_id, undefined, 'não deve enviar message_thread_id=1 no tópico General');
+
+  // 2. /new quando createForumTopic falha por permissão informa o motivo claramente (não falha silenciosamente)
+  failTopicReason = 'Bad Request: not enough rights to create a topic';
+  await bot.handleUpdate(makeMessageUpdate(2, {
+    chatId: -100888,
+    threadId: 1,
+    userId: 42,
+    text: '/new ola',
+    isForum: true,
+    chatTitle: 'Arsenal_local',
+  }));
+  const fallbackMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  assert.ok(fallbackMsg.payload.text.includes('Não foi possível criar o tópico automaticamente'));
+  assert.ok(fallbackMsg.payload.text.includes('Gerenciar tópicos'));
+  assert.equal(fallbackMsg.payload.message_thread_id, undefined);
+
+  // 3. Sessão do desktop com falha de createForumTopic avisa no grupo em vez de falhar silenciosamente
+  const desktopSessFail = await controller.launch({
+    driver: 'claude',
+    mode: 'interactive',
+    integrated: true,
+    project: '/workspace/app',
+    contextId: 'geral',
+    prompt: 'Desktop sem permissão',
+  });
+  await service.handleControllerEvent({ type: 'session-opened', session: desktopSessFail, resumed: false });
+  const desktopWarn = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  assert.ok(desktopWarn.payload.text.includes('Não foi possível criar tópico automaticamente'));
+  assert.ok(desktopWarn.payload.text.includes('Gerenciar tópicos'));
+
+  // 4. Após conceder permissão, /setforum não exibe aviso e /new no General (threadId 1) cria novo tópico automaticamente
+  botMember = { status: 'administrator', can_manage_topics: true };
+  failTopicReason = null;
+  await bot.handleUpdate(makeMessageUpdate(3, {
+    chatId: -100888,
+    userId: 42,
+    text: '/setforum',
+    isForum: true,
+    chatTitle: 'Arsenal_local',
+  }));
+  const setForumOk = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  assert.ok(!setForumOk.payload.text.includes('Atenção'));
+
+  const sessionsBefore = sessions.size;
+  await bot.handleUpdate(makeMessageUpdate(4, {
+    chatId: -100888,
+    threadId: 1,
+    userId: 42,
+    text: '/new ola mundo',
+    isForum: true,
+    chatTitle: 'Arsenal_local',
+  }));
+  assert.equal(sessions.size, sessionsBefore + 1);
+  const createdTopic = apiCalls.filter(c => c.method === 'createForumTopic').at(-1);
+  assert.equal(createdTopic.payload.chat_id, -100888);
+  assert.equal(createdTopic.payload.name, 'Antigravity · ola mundo');
+  const topicBinding = await configStore.getBinding('-100888:501');
+  assert.ok(topicBinding?.sessionId);
+  assert.ok(apiCalls.some(c => c.method === 'sendMessage' && c.payload.message_thread_id === 501 && c.payload.text.includes('Nova sessão')));
+  const generalConfirm = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.message_thread_id === undefined).at(-1);
+  assert.ok(generalConfirm.payload.text.includes('Tópico'));
 });

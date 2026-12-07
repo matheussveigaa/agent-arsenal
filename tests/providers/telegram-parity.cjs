@@ -19,7 +19,7 @@ const { claudeLimits, codexLimits, antigravityLimits, mergeLimits } = require('.
 const providerFixture = path.join(__dirname, '..', 'fixtures', 'provider-cli.cjs');
 const antigravityFixture = path.join(__dirname, '..', 'fixtures', 'antigravity-cli.cjs');
 
-function createMockBotFactory(apiCalls) {
+function createMockBotFactory(apiCalls, options = {}) {
   let msgId = 100;
   let topicId = 800;
   return token => {
@@ -40,6 +40,14 @@ function createMockBotFactory(apiCalls) {
       apiCalls.push({ method, payload });
       if (method === 'getMe') return { ok: true, result: bot.botInfo };
       if (method === 'createForumTopic') {
+        if (options.failCreateForumTopic) {
+          const err = typeof options.failCreateForumTopic === 'function'
+            ? options.failCreateForumTopic(payload)
+            : options.failCreateForumTopic;
+          if (err) {
+            return { ok: false, error_code: 400, description: String(err) };
+          }
+        }
         topicId += 1;
         return { ok: true, result: { message_thread_id: topicId, name: payload.name, icon_color: 7322096 } };
       }
@@ -205,10 +213,11 @@ for (const providerId of listProviderIds()) {
     await configStore.addUser({ id: 10, username: 'dev', name: 'Dev' });
 
     const apiCalls = [];
+    let failTopicReason = null;
     const service = createTelegramBotService({
       configStore,
       controller,
-      createBot: createMockBotFactory(apiCalls),
+      createBot: createMockBotFactory(apiCalls, { failCreateForumTopic: () => failTopicReason }),
       streamThrottleMs: 0,
     });
     const bot = await service.start({ polling: false });
@@ -311,6 +320,21 @@ for (const providerId of listProviderIds()) {
       return sent.find(c => !c.payload.text.startsWith('⏳'));
     });
     assert.ok(topicReply.payload.text.length > 0, `resposta no tópico vazia para ${providerId}`);
+
+    // 6d. /new executado no tópico General (threadId 1) cria novo tópico automaticamente e não envia message_thread_id=1
+    const topicsBeforeGeneralNew = apiCalls.filter(c => c.method === 'createForumTopic').length;
+    await bot.handleUpdate(makeMsg(10, `/new ${providerId} General ${providerId}`, { chatId: -100555, threadId: 1, isForum: true, chatTitle: 'Fórum Paridade' }));
+    assert.equal(apiCalls.filter(c => c.method === 'createForumTopic').length, topicsBeforeGeneralNew + 1);
+    const generalTopic = apiCalls.filter(c => c.method === 'createForumTopic').at(-1);
+    assert.equal(generalTopic.payload.name, `${drivers[providerId].displayName} · General ${providerId}`);
+    assert.ok(!apiCalls.some(c => c.method === 'sendMessage' && c.payload.message_thread_id === 1), `message_thread_id=1 não deve ser enviado (${providerId})`);
+
+    // 6e. Falha de permissão em createForumTopic exibe aviso claro em /new para todos os provedores
+    failTopicReason = 'Bad Request: not enough rights to create a topic';
+    await bot.handleUpdate(makeMsg(11, `/new ${providerId} SemPermissao`, { chatId: -100555, isForum: true, chatTitle: 'Fórum Paridade' }));
+    const permWarnMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+    assert.ok(permWarnMsg.payload.text.includes('Gerenciar tópicos'), `aviso de permissão ausente para ${providerId}: ${permWarnMsg.payload.text}`);
+    failTopicReason = null;
 
     // Encerrar todas as sessões abertas antes do cleanup de arquivos no Windows
     for (const [id, rec] of sessions.entries()) {

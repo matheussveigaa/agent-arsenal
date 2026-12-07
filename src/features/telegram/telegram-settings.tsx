@@ -254,7 +254,7 @@ export function TelegramSettings({ harnesses }: TelegramSettingsProps) {
           </div>
         ) : (
           <p className="hint">
-            Crie um grupo privado com <em>Tópicos</em> ativados, adicione o bot como administrador e envie <code>/setforum</code> no grupo.
+            Crie um grupo privado com <em>Tópicos</em> ativados, adicione o bot como administrador com permissão <em>Gerenciar tópicos</em> e envie <code>/setforum</code> no grupo.
           </p>
         )}
 
@@ -277,7 +277,7 @@ export function TelegramSettings({ harnesses }: TelegramSettingsProps) {
           <li>Crie um bot no <code>@BotFather</code>, copie o token e salve ao lado.</li>
           <li>Clique em <strong>Gerar código de pareamento</strong> e envie <code>/pair &lt;código&gt;</code> no Telegram.</li>
           <li><strong>Chat privado:</strong> envie mensagens direto ou use <code>/sessions</code>, <code>/new</code>, <code>/provider</code>, <code>/model</code>, <code>/status</code>.</li>
-          <li><strong>Modo Tópicos automáticos:</strong> crie um grupo privado com <em>Tópicos</em> ativados, adicione o bot como administrador e envie <code>/setforum</code> — <code>/new</code>, <code>/newcontext</code> e sessões abertas no desktop criam e renomeiam tópicos automaticamente.</li>
+          <li><strong>Modo Tópicos automáticos:</strong> crie um grupo privado com <em>Tópicos</em> ativados, adicione o bot como administrador (com permissão <em>Gerenciar tópicos</em>) e envie <code>/setforum</code> — <code>/new</code>, <code>/newcontext</code> e sessões abertas no desktop criam e renomeiam tópicos automaticamente.</li>
         </ol>
       </div>
     </section>
