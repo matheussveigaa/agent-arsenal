@@ -217,6 +217,9 @@ test('telemetryService agrega memória da máquina, provedores (Claude/Codex/Ant
     getProcessMemoryByPids: async pids => new Map(pids.map(pid => [pid, 50 * 1024 * 1024])),
     probeProviderLimits: async driverId => {
       probeCalls.push(driverId);
+      if (driverId === 'claude') {
+        return [{ id: 'five_hour', remaining: 63, resetsAt: 2000000000, updatedAt: 1700000005000 }];
+      }
       if (driverId === 'antigravity') {
         return [{ id: 'agy:0:gemini-5h', name: 'Gemini Models', remaining: 91, minutes: 300, updatedAt: 1700000005000 }];
       }
@@ -242,6 +245,9 @@ test('telemetryService agrega memória da máquina, provedores (Claude/Codex/Ant
   assert.equal(byId.claude.cli, 'claude');
   assert.equal(byId.codex.cli, 'codex');
   assert.equal(byId.antigravity.cli, 'agy');
+  assert.equal(byId.claude.canProbeLimits, true);
+  assert.equal(byId.codex.canProbeLimits, true);
+  assert.equal(byId.antigravity.canProbeLimits, true);
 
   assert.equal(byId.claude.totalTokens, 1500); // 1200 (projectA) + 300 (orphan)
   assert.equal(byId.claude.totalSessions, 2);
@@ -270,7 +276,11 @@ test('telemetryService agrega memória da máquina, provedores (Claude/Codex/Ant
 
   // Limit refresh updates persisted history and returns fresh snapshot
   const refreshed = await service.refreshLimits();
+  assert.ok(probeCalls.includes('claude'));
+  assert.ok(probeCalls.includes('codex'));
   assert.ok(probeCalls.includes('antigravity'));
+  const claudeRefreshed = refreshed.providers.find(p => p.id === 'claude');
+  assert.equal(claudeRefreshed.limits[0].remaining, 63);
   const agyRefreshed = refreshed.providers.find(p => p.id === 'antigravity');
   assert.equal(agyRefreshed.limits[0].remaining, 91);
 });

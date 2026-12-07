@@ -48,6 +48,67 @@ function timestamp(value) {
   return Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000 ? value : undefined;
 }
 
+function parseResetTimestamp(value) {
+  if (Number.isSafeInteger(value)) return timestamp(value);
+  if (typeof value === 'string' && value.trim()) return timestamp(Math.floor(Date.parse(value) / 1000));
+  return undefined;
+}
+
+function claudeUsagePercent(window) {
+  if (!window || typeof window !== 'object') return undefined;
+  const raw = Number.isFinite(window.utilization) ? window.utilization
+    : Number.isFinite(window.used_percentage) ? window.used_percentage : undefined;
+  const precise = Number.isFinite(window.utilization_precise) ? window.utilization_precise : undefined;
+  if (raw !== undefined && raw >= 100) return 0;
+  const used = precise ?? raw;
+  if (used === undefined) return undefined;
+  return percentage(100 - used);
+}
+
+const claudeUsageWindowKeys = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet', 'seven_day_oauth_apps'];
+
+function claudeUsageLimits(payload) {
+  const rateLimits = payload && typeof payload === 'object' && 'rate_limits' in payload ? payload.rate_limits : payload;
+  if (!rateLimits || typeof rateLimits !== 'object' || Array.isArray(rateLimits)) return [];
+  const limits = new Map();
+  for (const key of claudeUsageWindowKeys) {
+    const window = rateLimits[key];
+    const remaining = claudeUsagePercent(window);
+    if (remaining === undefined) continue;
+    limits.set(key, { id: key, remaining, resetsAt: parseResetTimestamp(window.resets_at ?? window.resetsAt) });
+  }
+  if (Array.isArray(rateLimits.model_scoped)) {
+    for (const item of rateLimits.model_scoped.slice(0, 20)) {
+      if (!item || typeof item !== 'object') continue;
+      const remaining = claudeUsagePercent(item);
+      if (remaining === undefined) continue;
+      const displayName = typeof item.display_name === 'string' && item.display_name.trim()
+        ? item.display_name.trim().slice(0, 80) : undefined;
+      if (!displayName) continue;
+      const slug = displayName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 30);
+      if (!slug) continue;
+      const knownId = `seven_day_${slug}`;
+      if (limits.has(knownId)) continue;
+      const isKnown = knownId === 'seven_day_fable' || knownId === 'seven_day_opus' || knownId === 'seven_day_sonnet';
+      const id = isKnown ? knownId : `claude:model:${slug}`;
+      limits.set(id, {
+        id,
+        ...(isKnown ? {} : { name: displayName, minutes: 10080 }),
+        remaining,
+        resetsAt: parseResetTimestamp(item.resets_at ?? item.resetsAt),
+      });
+    }
+  }
+  const extra = rateLimits.extra_usage;
+  if (extra && typeof extra === 'object' && extra.is_enabled === true) {
+    const remaining = claudeUsagePercent(extra);
+    if (remaining !== undefined) {
+      limits.set('overage', { id: 'overage', remaining, resetsAt: parseResetTimestamp(extra.resets_at ?? extra.resetsAt) });
+    }
+  }
+  return [...limits.values()];
+}
+
 function codexLimits(snapshot) {
   const groups = Object.values(snapshot?.rateLimitsByLimitId ?? {}).filter(group => group && typeof group === 'object');
   if (!groups.length && snapshot?.rateLimits) groups.push(snapshot.rateLimits);
@@ -192,11 +253,11 @@ function createLimitRefresher({ getDriver, getInvocation, getLimits, isBlocked, 
   }
   function refresh(force = false) {
     const driver = getDriver();
-    if (driver !== 'codex' && driver !== 'antigravity') return false;
-    const agy = driver === 'antigravity';
+    if (driver !== 'claude' && driver !== 'codex' && driver !== 'antigravity') return false;
+    const concurrent = driver === 'antigravity' || driver === 'claude';
     const invocation = getInvocation();
     const running = isRunning();
-    if (isBlocked() || (!agy && running)) return false;
+    if (isBlocked() || (!concurrent && running)) return false;
     if (force) cancel();
     else {
       if (activeProbe) return false;
@@ -214,7 +275,7 @@ function createLimitRefresher({ getDriver, getInvocation, getLimits, isBlocked, 
     activeProbe = probe;
     const timeout = setTimeout(() => probe.kill(), timeoutMs);
     probe.onLimits((windows, replace) => {
-      if (getInvocation() === invocation && getLimits() === previous && (agy || !isRunning())) {
+      if (getInvocation() === invocation && getLimits() === previous && (concurrent || !isRunning())) {
         received = true;
         onLimits(windows, replace);
       }
@@ -229,4 +290,4 @@ function createLimitRefresher({ getDriver, getInvocation, getLimits, isBlocked, 
   return { refresh, cancel };
 }
 
-module.exports = { tokenCount, tokenSnapshot, sanitizeByProvider, accumulateProviderUsage, claudeLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher };
+module.exports = { tokenCount, tokenSnapshot, sanitizeByProvider, accumulateProviderUsage, claudeLimits, claudeUsageLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher };

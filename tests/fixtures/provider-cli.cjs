@@ -29,6 +29,22 @@ async function checkChatMcp(prompt) {
   await tryChatMcp(url, prompt);
   append({ mcpUrl: url });
 }
+async function launchWorkflowSubagents(tasks) {
+  const url = codex ? JSON.parse(args.find(arg => /^mcp_servers\.agent_arsenal_\w+\.url=/.test(arg)).split('=').slice(1).join('='))
+    : Object.values(JSON.parse(flag('--mcp-config')).mcpServers)[0].url;
+  let id = 0;
+  async function rpc(method, params, notification = false) {
+    const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', method, params,
+      ...(notification ? {} : { id: ++id }) }) });
+    if (!notification) return (await response.json()).result;
+  }
+  await rpc('initialize', { protocolVersion: '2025-06-18' });
+  await rpc('notifications/initialized', undefined, true);
+  for (const task of tasks) {
+    await rpc('tools/call', { name: 'launch_subagent', arguments: { task } });
+  }
+}
 if (args[0] === '--version') {
   console.log(name + ' fixture 1.0');
   process.exit(0);
@@ -89,6 +105,15 @@ function run(prompt, resumed, images = []) {
     if (workflowAction === 'failure') {
       if (rpc) send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed' } } });
       else send({ type: 'result', is_error: true, result: 'Workflow failed' });
+      return;
+    }
+    if (workflowAction === 'launch-quality-mcp') {
+      void launchWorkflowSubagents(['Qualidade: Segurança', 'Qualidade: Testes'])
+        .then(() => issue('Subagentes de qualidade lançados por ' + name), error => { console.error(error); process.exit(8); });
+      return;
+    }
+    if (workflowAction === 'empty-report') {
+      issue('');
       return;
     }
     if (workflowAction === 'approve') issue('Revisão aprovada.\n' + 'x'.repeat(8500) + '\n{"workflowEvent":"approved"}');
@@ -399,6 +424,25 @@ if (rpc || stream) {
               ],
             },
           ],
+        },
+      });
+    }
+    if (event.type === 'control_request' && event.request?.subtype === 'get_usage') {
+      send({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: event.request_id,
+          response: {
+            session: { total_cost_usd: 0, total_api_duration_ms: 0, total_duration_ms: 10, total_lines_added: 0, total_lines_removed: 0, model_usage: {} },
+            subscription_type: 'pro',
+            rate_limits_available: true,
+            rate_limits: {
+              five_hour: { utilization: 37, utilization_precise: 37.0, resets_at: '2033-05-18T03:33:20.000Z' },
+              seven_day: { utilization: 20, utilization_precise: 20.0, resets_at: '2033-05-25T03:33:20.000Z' },
+            },
+            behaviors: null,
+          },
         },
       });
     }

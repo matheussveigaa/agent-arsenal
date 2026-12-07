@@ -235,7 +235,9 @@ function createSessionController(deps) {
     const instructions = await readProjectInstructions(session.directory);
     const selectedSkills = resolveSkills(Array.isArray(selections) && selections.length ? await registry.load(session.directory) : [], selections);
     const request = buildSkillRequest(text.trim() || 'Considere as imagens anexadas.', selectedSkills);
-    const buildPrompt = task => memory.buildContextPrompt(context, id, task, { instructions, limit: 16000 });
+    const buildPrompt = (task, step) => memory.buildContextPrompt(context, id, task, {
+      instructions, limit: 16000, chatTools: step?.execution !== 'subagent',
+    });
     const message = memory.archiveOutput(text.trim());
     let workflow;
     if (workflowId !== undefined) {

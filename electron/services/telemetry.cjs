@@ -551,7 +551,7 @@ function createTelemetryService(deps) {
           modelsMap: new Map(),
           projectsMap: new Map(),
           limits: history.providerLimits?.[id] ? [...history.providerLimits[id]] : [],
-          canProbeLimits: id === 'codex' || id === 'antigravity',
+          canProbeLimits: id === 'claude' || id === 'codex' || id === 'antigravity',
         });
       }
       return providerMap.get(id);

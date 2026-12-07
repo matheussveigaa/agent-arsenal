@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const pty = require('node-pty');
 const chokidar = require('chokidar');
-const { createDrivers, antigravityQuotaArgs } = require('./providers/registry.cjs');
+const { createDrivers, antigravityQuotaArgs, claudeQuotaArgs } = require('./providers/registry.cjs');
 const { trackAntigravityTerminal } = require('./providers/antigravity/terminal.cjs');
 const { SkillRegistry } = require('./services/registry.cjs');
 const { resolveSkills, buildSkillRequest } = require('./services/session-skills.cjs');
@@ -19,7 +19,7 @@ const { findCodexConversation } = require('./providers/codex/history.cjs');
 const { readProjectInstructions } = require('./services/project-instructions.cjs');
 const { validateMessageImages } = require('./services/message-images.cjs');
 const { conversationLog } = require('./services/conversation-log.cjs');
-const { tokenSnapshot, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
+const { tokenSnapshot, claudeUsageLimits, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./services/workflows.cjs');
 const { createSessionController } = require('./services/session-controller.cjs');
 const { createTelegramConfigStore } = require('./services/telegram-config.cjs');
@@ -303,8 +303,54 @@ const telegramBotService = createTelegramBotService({
 });
 registerTelegramIpc(ipcMain, { configStore: telegramConfigStore, botService: telegramBotService, drivers });
 
+function createLimitsProbe(driver, command, prefix, cwd) {
+  if (driver.id === 'antigravity') {
+    const adapter = {
+      start() {},
+      receive(reply, io) {
+        if (reply.status === 'SUCCESS') {
+          io.limits(antigravityLimits(reply), true);
+          io.finish(0);
+        } else io.finish(1);
+        return true;
+      },
+    };
+    return startWorker(command, [...prefix, ...antigravityQuotaArgs], cwd, driver, adapter);
+  }
+  if (driver.id === 'claude') {
+    const adapter = {
+      start: io => io.send({ type: 'control_request', request_id: 'usage', request: { subtype: 'get_usage', skip_behaviors: true } }),
+      receive(reply, io) {
+        if (reply.type === 'control_response' && reply.response?.request_id === 'usage') {
+          if (reply.response.subtype === 'success') {
+            const windows = claudeUsageLimits(reply.response.response);
+            if (windows.length) io.limits(windows, true);
+            io.finish(0);
+          } else io.finish(1);
+        }
+        return true;
+      },
+    };
+    return startWorker(command, [...prefix, ...claudeQuotaArgs], cwd, driver, adapter);
+  }
+  const adapter = {
+    start: io => io.send(codexInitializeRequest()),
+    receive(reply, io) {
+      if (reply.id === 1 && reply.result) {
+        io.send({ method: 'initialized' });
+        io.send({ id: 2, method: 'account/rateLimits/read' });
+      } else if (reply.id === 2) {
+        if (reply.result) io.limits(codexLimits(reply.result), true);
+        io.finish(0);
+      } else if (reply.id === 1) io.finish(1);
+      return true;
+    },
+  };
+  return startWorker(command, [...prefix, 'app-server'], cwd, driver, adapter);
+}
+
 async function probeProviderLimits(driverId) {
-  if (shuttingDown || (driverId !== 'codex' && driverId !== 'antigravity')) return [];
+  if (shuttingDown || (driverId !== 'claude' && driverId !== 'codex' && driverId !== 'antigravity')) return [];
   const driver = Object.hasOwn(drivers, driverId) ? drivers[driverId] : null;
   if (!driver) return [];
   const binary = await driver.detectBinaryPath().catch(() => null);
@@ -319,29 +365,6 @@ async function probeProviderLimits(driverId) {
     } catch { return []; }
   }
   const cwd = project && fs.existsSync(project) ? project : app.getPath('userData');
-  const agy = driver.id === 'antigravity';
-  const adapter = agy ? {
-    start() {},
-    receive(reply, io) {
-      if (reply.status === 'SUCCESS') {
-        io.limits(antigravityLimits(reply), true);
-        io.finish(0);
-      } else io.finish(1);
-      return true;
-    },
-  } : {
-    start: io => io.send(codexInitializeRequest()),
-    receive(reply, io) {
-      if (reply.id === 1 && reply.result) {
-        io.send({ method: 'initialized' });
-        io.send({ id: 2, method: 'account/rateLimits/read' });
-      } else if (reply.id === 2) {
-        if (reply.result) io.limits(codexLimits(reply.result), true);
-        io.finish(0);
-      } else if (reply.id === 1) io.finish(1);
-      return true;
-    },
-  };
   return new Promise(resolve => {
     let latest = [];
     let settled = false;
@@ -351,7 +374,7 @@ async function probeProviderLimits(driverId) {
       clearTimeout(timeout);
       resolve(latest);
     };
-    const probe = startWorker(command, [...prefix, ...(agy ? antigravityQuotaArgs : ['app-server'])], cwd, driver, adapter);
+    const probe = createLimitsProbe(driver, command, prefix, cwd);
     const timeout = setTimeout(() => { probe.kill(); done(); }, 15000);
     probe.onLimits((windows, replace) => {
       latest = mergeLimits(latest, windows, replace);
@@ -514,7 +537,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   const complete = async (code, report) => {
     try {
       await run.finish(code, report, Boolean(record?.interrupted) && (!background || code !== 0));
-      if (background && !workflowChild && code === 0 && report?.trim() && parent?.handoffQueue) {
+      if (background && !workflowChild && !options.workflowManaged && code === 0 && report?.trim() && parent?.handoffQueue) {
         void queueHandoffs(parentRecord.id, parent).catch(error => console.warn('Handoff queue:', error.message));
       }
     } catch (error) {
@@ -555,9 +578,25 @@ async function launchSession(options, directory, contextStorage, restore, workfl
           loadSkills: () => registry.load(directory),
           launchChatChild: child => withMemory(contextStorage, async () => {
             const session = await launchSession({ ...child.configuration, driver: child.driver, mode: 'background-subagent',
-              contextId, parentId: id, prompt: child.task }, directory, contextStorage, undefined, undefined, child.signal);
+              contextId, parentId: id, prompt: child.task, workflowManaged: Boolean(child.workflowManaged) },
+              directory, contextStorage, undefined, undefined, child.signal);
             emit({ type: 'session-launched', session });
-            return session;
+            const live = sessions.get(session.id);
+            return {
+              ...session,
+              wait: async () => {
+                await live?.finished;
+                const exitCode = live?.exitCode ?? 1;
+                const report = live?.report ?? '';
+                if (child.workflowManaged && exitCode === 0 && report.trim()) {
+                  await withMemory(contextStorage, () => memory.saveDelivery(contextStorage, contextId, session.id, 'answered'))
+                    .catch(error => console.warn('Workflow subagent delivery:', error.message));
+                  contextChanged();
+                }
+                return { id: session.id, task: child.task, exitCode, report };
+              },
+              stop: () => stopSession(sessions.get(session.id)),
+            };
           }),
           launchWorkflowChild: child => launchSession({ ...child.options, driver: child.driver, mode: 'background-subagent',
             contextId, parentId: id, prompt: child.name }, directory, contextStorage, undefined, child) })
@@ -655,32 +694,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
       isRunning: () => Boolean(integrated && terminal.state().running),
       onLimits: updateLimits,
       startProbe(driverId, invocation) {
-        const quotaDriver = drivers[driverId];
-        const agy = quotaDriver.id === 'antigravity';
-        const adapter = agy ? {
-          start() {},
-          receive(reply, io) {
-            if (reply.status === 'SUCCESS') {
-              io.limits(antigravityLimits(reply), true);
-              io.finish(0);
-            } else io.finish(1);
-            return true;
-          },
-        } : {
-          start: io => io.send(codexInitializeRequest()),
-          receive(reply, io) {
-            if (reply.id === 1 && reply.result) {
-              io.send({ method: 'initialized' });
-              io.send({ id: 2, method: 'account/rateLimits/read' });
-            } else if (reply.id === 2) {
-              if (reply.result) io.limits(codexLimits(reply.result), true);
-              io.finish(0);
-            } else if (reply.id === 1) io.finish(1);
-            return true;
-          },
-        };
-        return startWorker(invocation.command, [...invocation.prefix, ...(agy ? antigravityQuotaArgs : ['app-server'])],
-          directory, quotaDriver, adapter);
+        return createLimitsProbe(drivers[driverId], invocation.command, invocation.prefix, directory);
       },
     });
     record.refreshLimits = refresher.refresh;
@@ -727,6 +741,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
     record.exited = true;
     record.cancelLimitsProbe?.();
     record.exitCode = exitCode ?? (signal ? 128 + signal : 1);
+    record.report = report ?? '';
     if (background) updated();
     const save = identityTracker ? identityTracker.close().then(() => record.saveOutput()) : record.saveOutput();
     void save.then(() => complete(record.exitCode, report)).finally(resolveFinished);
@@ -745,8 +760,9 @@ async function launchSession(options, directory, contextStorage, restore, workfl
       const { running, queued, approvals, questions } = terminal.state();
       emit({ type: 'session-activity', id, activity: { running, queued, approvals: approvals.length, questions: questions.length } });
       updated();
-      if (wasRunning && !running && record.driver === 'antigravity') record.refreshLimits?.(true);
-      else if (!wasRunning && running && record.driver === 'antigravity' && !record.limits?.length) record.refreshLimits?.();
+      const probeOnTurn = record.driver === 'antigravity' || record.driver === 'claude';
+      if (wasRunning && !running && probeOnTurn) record.refreshLimits?.(true);
+      else if (!wasRunning && running && probeOnTurn && !record.limits?.length) record.refreshLimits?.();
       wasRunning = running;
     });
     if (recoveryNote) append({ kind: 'notice', text: recoveryNote.trim().slice(1, -1) });

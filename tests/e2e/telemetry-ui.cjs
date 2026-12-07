@@ -154,10 +154,17 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     assert.ok(ui.activeSessionRows >= 3, `tabela de sessões ativas deve listar as 3 sessões (atual: ${ui.activeSessionRows})`);
     assert.equal(ui.hasProjectRow, true, 'tabela de memórias por projeto deve listar ProjetoTelemetria');
 
-    // Testar botão "Atualizar limites"
+    // Testar botão "Atualizar limites" e validar limites exibidos para todos os provedores
     await app.run('Array.from(document.querySelectorAll(".telemetry-toolbar-actions button")).find(b => b.textContent.includes("Atualizar limites")).click()');
     await waitFor(() => app.run('!Array.from(document.querySelectorAll(".telemetry-toolbar-actions button")).find(b => b.textContent.includes("limites"))?.disabled'));
     assert.equal(await app.run('Boolean(document.querySelector(".telemetry-view [role=\'alert\']"))'), false, 'atualizar limites não deve exibir erro');
+    const limitsAfterRefresh = await app.run(`Array.from(document.querySelectorAll('[data-telemetry-provider]')).map(el => ({
+      id: el.getAttribute('data-telemetry-provider'),
+      text: el.textContent ?? '',
+    }))`);
+    for (const provider of limitsAfterRefresh) {
+      assert.ok(provider.text.includes('restante'), `${provider.id} deve exibir limites da conta após atualizar (texto: ${provider.text})`);
+    }
 
     console.log('Claude, Codex e Antigravity: tela de Telemetria (memória, provedores, pastas e disco) verificada ponta a ponta.');
   } finally {

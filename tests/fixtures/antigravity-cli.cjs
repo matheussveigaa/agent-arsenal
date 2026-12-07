@@ -121,7 +121,39 @@ if (args.includes('-p')) {
       const text = params.prompt[0].text;
       const command = /^approval (.+)$/.exec(text)?.[1];
       const approvalTest = /^approval-test (.+)$/m.exec(text);
-      if (/^chat-mcp-test$/m.test(text)) {
+      const workflowAction = text.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
+      if (workflowAction) {
+        const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
+        record({ workflowAction, resumed, prompt: text, model, effort });
+        if (workflowAction === 'parallel-child' && !fs.existsSync(path.join(__dirname, 'allow-parallel'))) {
+          const timer = setInterval(() => {
+            if (!fs.existsSync(path.join(__dirname, 'allow-parallel'))) return;
+            clearInterval(timer);
+            complete(rpcId, 'Workflow stage: parallel-child');
+          }, 25);
+        } else if (workflowAction === 'launch-quality-mcp') {
+          let callId = 0;
+          const rpc = async (method, params, notification = false) => {
+            const response = await fetch(bridge.url, { method: 'POST', headers: { 'Content-Type': 'application/json',
+              Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', method, params,
+              ...(notification ? {} : { id: ++callId }) }) });
+            if (!notification) return (await response.json()).result;
+          };
+          void (async () => {
+            await rpc('initialize', { protocolVersion: '2025-06-18' });
+            await rpc('notifications/initialized', undefined, true);
+            for (const task of ['Qualidade: Segurança', 'Qualidade: Testes']) {
+              await rpc('tools/call', { name: 'launch_subagent', arguments: { task } });
+            }
+          })().then(() => complete(rpcId, 'Subagentes de qualidade lançados por antigravity'), error => { console.error(error); process.exit(8); });
+        } else if (workflowAction === 'empty-report') {
+          complete(rpcId, '');
+        } else if (workflowAction === 'failure') {
+          send({ jsonrpc: '2.0', id: rpcId, error: { code: -32000, message: 'Workflow failed' } });
+        } else {
+          complete(rpcId, 'Workflow stage: ' + workflowAction);
+        }
+      } else if (/^chat-mcp-test$/m.test(text)) {
         const { tryChatMcp } = require('./chat-mcp-client.cjs');
         const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
         record({ mcpSession: true, resumed });

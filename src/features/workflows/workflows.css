@@ -37,6 +37,8 @@
 .workflow-parallel-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-parallel-chip svg { flex-shrink: 0; }
 .workflow-parallel > label { flex: 1 1 150px; }
+.workflow-wait-toggle { flex-basis: 100%; display: flex; align-items: center; gap: 8px; padding-top: 2px; cursor: pointer; color: #c9d8ca; }
+.workflow-wait-toggle input[type="checkbox"] { width: 14px; height: 14px; margin: 0; padding: 0; flex-shrink: 0; accent-color: #a9d67d; }
 .workflow-transition-arrow { align-self: end; margin-bottom: 10px; transform: rotate(-90deg); color: #a9d67d; flex-shrink: 0; }
 .workflow-chat-picker { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; }
 .workflow-chat-picker select { width: auto; max-width: 75%; margin: 0; padding: 4px 6px; }

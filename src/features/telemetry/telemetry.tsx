@@ -45,6 +45,7 @@ const claudeWindows: Record<string, string> = {
   seven_day_opus: '7 dias · Opus',
   seven_day_sonnet: '7 dias · Sonnet',
   seven_day_fable: '7 dias · Fable',
+  seven_day_oauth_apps: '7 dias · Apps OAuth',
   overage: 'Uso adicional',
 };
 
@@ -215,11 +216,9 @@ export function TelemetryView() {
     if (!activeLimits.length) {
       return (
         <p className="telemetry-muted">
-          {provider.id === 'claude'
-            ? 'Os limites do Claude Code aparecem automaticamente durante a execução de sessões.'
-            : provider.available
-              ? 'Clique em "Atualizar limites" para consultar as cotas atuais da conta.'
-              : 'CLI não encontrado neste ambiente.'}
+          {provider.available
+            ? 'Clique em "Atualizar limites" para consultar as cotas atuais da conta.'
+            : 'CLI não encontrado neste ambiente.'}
         </p>
       );
     }

@@ -5,7 +5,7 @@ const { accumulateProviderUsage } = require('../providers/usage.cjs');
 const { startWorker } = require('./worker-transport.cjs');
 const { approvalAdapter } = require('../providers/registry.cjs');
 const { openChatMcp, toolText } = require('./chat-mcp.cjs');
-const { workflowSummary, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch } = require('./workflows.cjs');
+const { workflowSummary, stepOutcome, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch } = require('./workflows.cjs');
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild }) {
@@ -13,8 +13,13 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   const queue = [];
   let worker;
   const children = new Set();
+  const stepSubagents = new Set();
+  let waitingSubagents = [];
   const workers = () => [worker, ...children].filter(Boolean);
-  const stopWorkers = () => workers().forEach(active => { active.resume(); active.kill(); });
+  const stopWorkers = () => {
+    workers().forEach(active => { active.resume(); active.kill(); });
+    for (const child of stepSubagents) child.stop?.();
+  };
   let running = false;
   let closing = false;
   let paused = false;
@@ -29,7 +34,8 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   function state() {
     return {
       running, queued: queue.length, approvals: workers().flatMap(active => active.approvals()), questions: workers().flatMap(active => active.questions()),
-      configuration, effective, changingModel, changingProvider: Boolean(providerChange), autonomous, workflow: workflowSummary(workflow),
+      configuration, effective, changingModel, changingProvider: Boolean(providerChange), autonomous,
+      workflow: workflowSummary(workflow, { waitingSubagents }),
       pendingMessages: queue.filter(turn => !turn.handoff && !turn.change && !turn.workflow && !turn.workflowControl).map(({ id, message, images }) =>
         ({ id, message, ...(images?.length ? { imageCount: images.length } : {}) })),
     };
@@ -97,6 +103,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       const mainStep = batch && batch.find(step => step.execution !== 'subagent');
       let childResults = [];
       let mainInterrupted = false;
+      const launchedSubagents = [];
       let chatMcp;
       try {
         if (workflowControl === 'cancel') {
@@ -142,9 +149,11 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             : turnDriver.getPromptArgs(prompt, freshId);
           const baseArgs = handoff || (change && turnDriver.id === 'claude') ? turnDriver.reportOnlyArgs(args) : args;
           const configured = configuredArgs(baseArgs, turnDriver.id, settings);
-          if (!handoff && !change && !activeWorkflow && loadSkills && launchChatChild) {
+          if (!handoff && !change && loadSkills && launchChatChild) {
             let launching = false;
             const launched = new Map();
+            const activeStep = activeWorkflow && (mainStep ?? activeWorkflow.steps.find(item => item.id === activeWorkflow.stepId));
+            const workflowManaged = Boolean(activeStep?.transitions.some(item => item.waitForSubagents));
             chatMcp = await openChatMcp(mcpName, {
               skills: loadSkills,
               async launch(task, signal) {
@@ -155,7 +164,8 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
                 try {
                   const allowed = await worker.requestApproval({ title: 'Lançar subagente no Agent Arsenal', detail: task, cwd }, signal);
                   if (!allowed || closing || interrupted || signal.aborted) return toolText('Lançamento não autorizado.', true);
-                  const child = await launchChatChild({ driver: turnDriver.id, task, configuration: settings, signal });
+                  const child = await launchChatChild({ driver: turnDriver.id, task, configuration: settings, signal, workflowManaged });
+                  if (activeWorkflow && child?.wait) launchedSubagents.push({ id: child.id, task, wait: child.wait, stop: child.stop });
                   const reply = toolText(`Subagente iniciado na árvore da sessão (ID: ${child.id}). O repasse será entregue ao chat quando houver resultado.`);
                   launched.set(task, reply);
                   activity('notice', 'Subagente iniciado · ' + task.slice(0, 300));
@@ -284,7 +294,41 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       if (activeWorkflow) {
         try {
           const results = await Promise.all(childResults);
-          if (mainStep) results.unshift({ step: mainStep, result, interrupted: mainInterrupted || (!dispatched && (interrupted || closing)) });
+          let subagentReports = [];
+          let subagentHold;
+          if (mainStep && launchedSubagents.length && !mainInterrupted && !closing && !interrupted) {
+            const preOutcome = stepOutcome(mainStep, result);
+            if (preOutcome.status === 'completed' && preOutcome.transition?.waitForSubagents) {
+              for (const child of launchedSubagents) stepSubagents.add(child);
+              waitingSubagents = launchedSubagents.map(child => child.task.slice(0, 60));
+              events.emit('state');
+              activity('notice', `${activeWorkflow.name} · ${mainStep.name} · Aguardando ${launchedSubagents.length} ${launchedSubagents.length === 1 ? 'subagente finalizar' : 'subagentes finalizarem'}`);
+              let outcomes = [];
+              try {
+                outcomes = await Promise.all(launchedSubagents.map(child => child.wait()
+                  .catch(error => ({ id: child.id, task: child.task, exitCode: 125, report: '', error: error.message }))));
+              } finally {
+                for (const child of launchedSubagents) stepSubagents.delete(child);
+                waitingSubagents = [];
+                events.emit('state');
+              }
+              for (const item of outcomes) {
+                if (item.report?.trim()) {
+                  activity('notice', `${activeWorkflow.name} · Subagente concluído · ${item.task.slice(0, 120)}`);
+                  activity('assistant', item.report);
+                }
+              }
+              if (closing || interrupted) mainInterrupted = true;
+              else if (outcomes.some(item => item.exitCode !== 0)) {
+                subagentHold = { status: 'failed', event: 'Subagente falhou ao concluir', uncertain: true };
+              } else if (outcomes.some(item => !item.report?.trim())) {
+                subagentHold = { status: 'paused', event: 'Subagente finalizou sem deixar feedback', uncertain: true };
+              } else {
+                subagentReports = outcomes.map(item => ({ name: item.task.slice(0, 120), event: 'Subagente concluído', report: item.report.trim() }));
+              }
+            }
+          }
+          if (mainStep) results.unshift({ step: mainStep, result, interrupted: mainInterrupted || (!dispatched && (interrupted || closing)), subagentReports, subagentHold });
           const next = batch ? nextWorkflowBatch(activeWorkflow, results) : nextWorkflowStep(activeWorkflow, result, interrupted || closing, nativeId);
           await checkpoint(next);
           workflowNotice(activeWorkflow, next.status === 'interrupted' ? 'Etapa interrompida' : next.event);

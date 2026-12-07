@@ -3,10 +3,10 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { AntigravityDriver, ClaudeCodeDriver, CodexDriver, antigravityQuotaArgs } = require('../../electron/providers/registry.cjs');
+const { AntigravityDriver, ClaudeCodeDriver, CodexDriver, antigravityQuotaArgs, claudeQuotaArgs } = require('../../electron/providers/registry.cjs');
 const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
 const { startWorker } = require('../../electron/services/worker-transport.cjs');
-const { antigravityLimits, claudeLimits, codexLimits, createLimitRefresher, mergeLimits, trackWorkerUsage } = require('../../electron/providers/usage.cjs');
+const { antigravityLimits, claudeLimits, claudeUsageLimits, codexLimits, createLimitRefresher, mergeLimits, trackWorkerUsage } = require('../../electron/providers/usage.cjs');
 
 test('limites por janela, atualizações parciais e retirada de limites antigos', () => {
   const claude = claudeLimits({ rateLimitType: 'five_hour', status: 'rejected', resetsAt: 2000000000 });
@@ -30,6 +30,47 @@ test('replay do Codex estabelece a base sem publicar uso de outro turno', () => 
   usage.codex(360, false, 20);
   usage.codex(360, false, 20);
   assert.deepEqual(values, [{ current: 60, nativeTotal: 360 }]);
+});
+
+test('claudeUsageLimits interpreta resposta de get_usage (janelas, precisão, model_scoped e extra_usage)', () => {
+  assert.deepEqual(claudeUsageLimits(null), []);
+  assert.deepEqual(claudeUsageLimits({ rate_limits_available: false, rate_limits: null }), []);
+
+  const limits = claudeUsageLimits({
+    rate_limits_available: true,
+    rate_limits: {
+      five_hour: { utilization: 15, utilization_precise: 15.4, resets_at: '2033-05-18T03:33:20.000Z' },
+      seven_day: { utilization: 100, utilization_precise: 99.8, resets_at: '2033-05-25T03:33:20.000Z' },
+      seven_day_opus: null,
+      seven_day_sonnet: { utilization: 5, resets_at: '2033-05-25T03:33:20.000Z' },
+      seven_day_oauth_apps: { utilization: 2, resets_at: null },
+      model_scoped: [
+        { display_name: 'Fable', utilization: 12, utilization_precise: 12.5, resets_at: '2033-05-25T03:33:20.000Z' },
+        { display_name: 'Sonnet', utilization: 99, resets_at: '2033-05-25T03:33:20.000Z' },
+        { display_name: 'Haiku', utilization: 10, resets_at: '2033-05-25T03:33:20.000Z' },
+      ],
+      extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 1250, utilization: 25 },
+    },
+  });
+
+  assert.deepEqual(limits, [
+    { id: 'five_hour', remaining: 84.6, resetsAt: 2000000000 },
+    { id: 'seven_day', remaining: 0, resetsAt: 2000604800 },
+    { id: 'seven_day_sonnet', remaining: 95, resetsAt: 2000604800 },
+    { id: 'seven_day_oauth_apps', remaining: 98, resetsAt: undefined },
+    { id: 'seven_day_fable', remaining: 87.5, resetsAt: 2000604800 },
+    { id: 'claude:model:haiku', name: 'Haiku', minutes: 10080, remaining: 90, resetsAt: 2000604800 },
+    { id: 'overage', remaining: 75, resetsAt: undefined },
+  ]);
+
+  // extra_usage desabilitado não deve aparecer
+  const withoutExtra = claudeUsageLimits({
+    rate_limits: {
+      five_hour: { utilization: 20, resets_at: '2033-05-18T03:33:20.000Z' },
+      extra_usage: { is_enabled: false, utilization: 50 },
+    },
+  });
+  assert.deepEqual(withoutExtra, [{ id: 'five_hour', remaining: 80, resetsAt: 2000000000 }]);
 });
 
 test('antigravityLimits usa nome do grupo quando disponível e ignora reset epoch 0', () => {
@@ -134,6 +175,23 @@ test('atualizador de limites atualiza Antigravity durante e logo após o turno s
   assert.equal(refresher.refresh(), true);
   probes[3].finish();
 
+  // Claude Code também permite consultar limites durante e logo após um turno ativo (probe get_usage isolado).
+  driver = 'claude';
+  running = true;
+  clock += 60_000;
+  assert.equal(refresher.refresh(), true);
+  assert.equal(probes.length, 5);
+  probes[4].emitLimits([{ id: 'five_hour', remaining: 63 }], true);
+  probes[4].finish();
+  assert.equal(limits[0].remaining, 63);
+  running = false;
+  clock += 5_000;
+  assert.equal(refresher.refresh(true), true);
+  assert.equal(probes.length, 6);
+  probes[5].emitLimits([{ id: 'five_hour', remaining: 60 }, { id: 'seven_day', remaining: 80 }], true);
+  probes[5].finish();
+  assert.equal(limits.length, 2);
+
   // Codex não dispara probe paralelo enquanto um turno está ativo (usa o app-server do próprio turno).
   driver = 'codex';
   running = true;
@@ -141,7 +199,7 @@ test('atualizador de limites atualiza Antigravity durante e logo após o turno s
   assert.equal(refresher.refresh(), false);
   running = false;
   assert.equal(refresher.refresh(), true);
-  probes[4].finish();
+  probes[6].finish();
 });
 
 for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new AntigravityDriver()]) {
@@ -186,9 +244,29 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
       await new Promise(resolve => probe.onExit(resolve));
       assert.equal(Math.round(limits.find(limit => limit.id === 'agy:0:gemini-5h').remaining), 63);
       assert.equal(limits.find(limit => limit.id === 'agy:0:gemini-weekly').remaining, 80);
+    } else if (driver.id === 'claude') {
+      assert.equal(Math.round(limits.find(limit => limit.id === 'five_hour').remaining), 63);
+      const adapter = {
+        start: io => io.send({ type: 'control_request', request_id: 'usage', request: { subtype: 'get_usage', skip_behaviors: true } }),
+        receive(reply, io) {
+          if (reply.type === 'control_response' && reply.response?.request_id === 'usage') {
+            if (reply.response.subtype === 'success') {
+              const windows = claudeUsageLimits(reply.response.response);
+              if (windows.length) io.limits(windows, true);
+              io.finish(0);
+            } else io.finish(1);
+          }
+          return true;
+        },
+      };
+      const probe = startWorker(process.execPath, [provider, ...claudeQuotaArgs], cwd, driver, adapter);
+      probe.onLimits((windows, replace) => { limits = mergeLimits(limits, windows, replace); });
+      await new Promise(resolve => probe.onExit(resolve));
+      assert.equal(Math.round(limits.find(limit => limit.id === 'five_hour').remaining), 63);
+      assert.equal(limits.find(limit => limit.id === 'seven_day').remaining, 80);
     } else {
-      assert.equal(Math.round(limits.find(limit => limit.id === (driver.id === 'codex' ? 'codex:primary' : 'five_hour')).remaining), 63);
-      if (driver.id === 'codex') assert.equal(limits.find(limit => limit.id === 'codex:secondary').remaining, 80);
+      assert.equal(Math.round(limits.find(limit => limit.id === 'codex:primary').remaining), 63);
+      assert.equal(limits.find(limit => limit.id === 'codex:secondary').remaining, 80);
     }
   });
 }

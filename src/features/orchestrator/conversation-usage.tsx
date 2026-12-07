@@ -13,7 +13,8 @@ const dateTime = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyl
 const time = new Intl.DateTimeFormat('pt-BR', { timeStyle: 'short' });
 const claudeWindows: Record<string, string> = {
   five_hour: '5 horas', seven_day: '7 dias', seven_day_opus: '7 dias · Opus',
-  seven_day_sonnet: '7 dias · Sonnet', seven_day_fable: '7 dias · Fable', overage: 'Uso adicional',
+  seven_day_sonnet: '7 dias · Sonnet', seven_day_fable: '7 dias · Fable',
+  seven_day_oauth_apps: '7 dias · Apps OAuth', overage: 'Uso adicional',
 };
 
 function windowName({ id, name, minutes, monthly }: ProviderLimit) {
@@ -38,7 +39,7 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
     return () => clearInterval(timer);
   }, []);
   useEffect(() => {
-    if ((driver !== 'codex' && driver !== 'antigravity') || archived || (driver === 'codex' && running && session.mode === 'interactive')) return;
+    if ((driver !== 'claude' && driver !== 'codex' && driver !== 'antigravity') || archived || (driver === 'codex' && running && session.mode === 'interactive')) return;
     const refresh = () => void window.arsenal.refreshSessionLimits(project, contextId, id).catch(() => {});
     refresh();
     const timer = setInterval(refresh, 60_000);
@@ -63,8 +64,7 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
           <small>{limit.resetsAt && `Renova em ${dateTime.format(limit.resetsAt * 1000)} · `}
             Consulta às {time.format(limit.updatedAt)}</small>
         </li>)}</ul> : <p>{limits.length ? 'A janela anterior venceu. Aguardando uma nova leitura.'
-          : driver === 'claude' ? 'Aguardando os limites informados pelo Claude Code durante a execução.'
-            : 'Aguardando os limites da conta conectada ao provedor.'}</p>}
+          : 'Aguardando os limites da conta conectada ao provedor.'}</p>}
         <a href={accountUrl} onClick={event => {
           event.preventDefault();
           setLinkFailed(false);

@@ -33,15 +33,21 @@ function validateWorkflow(input) {
     const events = new Set();
     const transitions = step.transitions.map(transition => {
       const { event, target } = transition ?? {};
-      valid(typeof event === 'string' && eventPattern.test(event) && !events.has(event),
-        `Use um identificador único para cada evento em ${name}, com letras minúsculas, números, hífen ou sublinhado.`);
+      valid(typeof event === 'string' && eventPattern.test(event),
+        `Use um identificador válido para cada evento em ${name}, com letras minúsculas, números, hífen ou sublinhado.`);
+      valid(!events.has(event), event === 'completed'
+        ? `A etapa ${name} já possui uma conexão para "Turno concluído". Para executar subagentes em paralelo no mesmo gatilho, adicione-os em "Subagentes em paralelo" na mesma conexão.`
+        : `A etapa ${name} já possui uma conexão para "${eventLabels.get(event) ?? event}". Use apenas uma conexão por gatilho.`);
       valid(target === null || target === ':finish' || (typeof target === 'string' && idPattern.test(target)), `Selecione o destino de ${event} em ${name}.`);
       events.add(event);
       const parallel = transition.parallel ?? [];
       valid(Array.isArray(parallel) && parallel.length <= 23 && new Set(parallel).size === parallel.length
         && parallel.every(id => typeof id === 'string' && idPattern.test(id) && id !== target)
         && (!parallel.length || target !== null), `Destinos paralelos inválidos em ${name}.`);
-      return { event, target, ...(parallel.length ? { parallel } : {}) };
+      const waitForSubagents = transition.waitForSubagents ?? false;
+      valid(typeof waitForSubagents === 'boolean', `Configuração de espera por subagentes inválida em ${name}.`);
+      valid(!waitForSubagents || target !== null, `Selecione um destino para aguardar os subagentes em ${name}.`);
+      return { event, target, ...(parallel.length ? { parallel } : {}), ...(waitForSubagents ? { waitForSubagents: true } : {}) };
     });
     if ([...events].some(event => !providerEvents.has(event))) {
       valid(!events.has('completed'), `Use apenas resultados do agente ou Turno concluído nas saídas de sucesso de ${name}.`);
@@ -128,23 +134,27 @@ function prepareWorkflow(workflow, catalog, { request, message, images, buildPro
       : `Tarefa do usuário:\n${request}\n\nInstruções da etapa:\n${step.text}`;
     const outcomes = step.transitions.filter(({ event }) => !providerEvents.has(event)).map(({ event }) => event);
     const contract = outcomes.length ? `\n\nDepois de explicar o resultado, termine a resposta com uma única linha JSON no formato ${JSON.stringify({ workflowEvent: outcomes[0] })}. Use apenas um destes valores para workflowEvent: ${outcomes.join(', ')}. Classifique de acordo com o trabalho que você observou nesta etapa.` : '';
-    const prompt = buildPrompt(`Workflow ${workflow.name} · etapa ${step.name}\n\n${action}${contract}`);
+    const prompt = buildPrompt(`Workflow ${workflow.name} · etapa ${step.name}\n\n${action}${contract}`, step);
     valid(prompt.length <= 16000 && !prompt.includes('\0'), `Reduza o tamanho da tarefa, da ação ou do AGENTS.md para executar ${step.name}.`);
     return { id: step.id, name: step.name, transitions: step.transitions, prompt, execution: step.execution, models: step.models };
   });
-  const concurrent = steps.some(step => step.execution === 'subagent' || step.transitions.some(transition => transition.parallel?.length));
+  const concurrent = steps.some(step => step.execution === 'subagent'
+    || step.transitions.some(transition => transition.parallel?.length || transition.waitForSubagents));
   return { id: randomUUID(), name: workflow.name, stepId: workflow.start, steps, message, images,
     status: 'ready', position: 1, uncertain: false,
-    ...(concurrent ? { pending: [workflow.start], completed: [] } : {}) };
+    ...(concurrent ? { pending: [workflow.start], completed: [], barriers: [] } : {}) };
 }
 
-function workflowSummary(run) {
+function workflowSummary(run, extra) {
   if (!run) return undefined;
   const step = run.steps.find(item => item.id === run.stepId);
+  const waitingSteps = extra?.waitingSubagents?.length
+    ? extra.waitingSubagents.map(label => `Aguardando subagente: ${label}`) : undefined;
+  const activeSteps = waitingSteps ?? (run.pending && ['ready', 'running'].includes(run.status)
+    ? workflowBatch(run).map(item => item.name) : undefined);
   return { id: run.id, name: run.name, step: step.name, position: run.position, status: run.status === 'ready' ? 'running' : run.status,
     event: run.event, uncertain: run.uncertain,
-    ...(run.pending && ['ready', 'running'].includes(run.status)
-      ? { activeSteps: workflowBatch(run).map(item => item.name) } : {}) };
+    ...(activeSteps?.length ? { activeSteps } : {}) };
 }
 
 function restoreWorkflow(run) {
@@ -192,11 +202,14 @@ function workflowBatch(run) {
   const byId = new Map(run.steps.map(step => [step.id, step]));
   const blocked = new Set();
   function visit(id) {
-    if (blocked.has(id)) return;
+    if (blocked.has(id) || !byId.has(id)) return;
     blocked.add(id);
     for (const target of byId.get(id).transitions.flatMap(destinations)) visit(target);
   }
   for (const id of run.pending) for (const target of byId.get(id).transitions.flatMap(destinations)) visit(target);
+  for (const barrier of run.barriers ?? []) {
+    if (barrier.pending.length && barrier.target && barrier.target !== ':finish') visit(barrier.target);
+  }
   const ready = run.pending.filter(id => !blocked.has(id)).map(id => byId.get(id));
   const main = ready.find(step => step.execution !== 'subagent');
   return ready.filter(step => step === main || step.execution === 'subagent');
@@ -212,31 +225,87 @@ function workflowInput(run, step) {
 function nextWorkflowBatch(run, results) {
   const pending = new Set(run.pending);
   const completed = [...run.completed];
+  const barriers = (run.barriers ?? []).map(item => ({
+    ...item, pending: [...item.pending], sources: [...item.sources],
+  }));
   const blocked = [];
   let event;
-  for (const { step, result, interrupted } of results) {
-    const outcome = interrupted ? { status: 'interrupted', event: 'Etapa interrompida', uncertain: true } : stepOutcome(step, result);
+  for (const { step, result, interrupted, subagentReports = [], subagentHold } of results) {
+    const inBarrier = barriers.some(item => item.pending.includes(step.id));
+    let outcome = interrupted ? { status: 'interrupted', event: 'Etapa interrompida', uncertain: true }
+      : subagentHold ?? stepOutcome(step, result);
+    if (outcome.status === 'completed' && inBarrier && !result.report?.trim()) {
+      outcome = { status: 'paused', event: 'Subagente finalizou sem deixar feedback', uncertain: true };
+    }
     if (outcome.status !== 'completed') {
       blocked.push({ id: step.id, ...outcome });
       continue;
     }
     pending.delete(step.id);
-    const targets = destinations(outcome.transition);
-    completed.push({ id: step.id, name: step.name, event: outcome.event, targets, report: result.report?.slice(0, 1500) });
-    for (const target of targets) if (!completed.some(item => item.id === target)) pending.add(target);
+    const transition = outcome.transition;
+    const parallel = transition?.parallel ?? [];
+    const target = transition?.target;
+    const deferTarget = Boolean(transition?.waitForSubagents && parallel.length && target && target !== ':finish');
+    const immediateTargets = deferTarget ? [...parallel] : destinations(transition);
+    const reportTargets = deferTarget ? [...parallel, target] : [...immediateTargets];
+    if (deferTarget) {
+      const barrierPending = parallel.filter(id => !completed.some(item => item.id === id));
+      if (barrierPending.length) {
+        barriers.push({ from: step.id, target, pending: barrierPending, sources: [...parallel] });
+      } else if (!completed.some(item => item.id === target)) {
+        immediateTargets.push(target);
+      }
+    }
+    for (const barrier of barriers) {
+      const index = barrier.pending.indexOf(step.id);
+      if (index === -1) continue;
+      barrier.pending.splice(index, 1);
+      if (barrier.target && barrier.target !== ':finish' && !reportTargets.includes(barrier.target)) {
+        reportTargets.push(barrier.target);
+      }
+      for (const nextTarget of immediateTargets) {
+        if (nextTarget === barrier.target || completed.some(item => item.id === nextTarget)) continue;
+        if (!barrier.pending.includes(nextTarget)) barrier.pending.push(nextTarget);
+        if (!barrier.sources.includes(nextTarget)) barrier.sources.push(nextTarget);
+      }
+    }
+    completed.push({ id: step.id, name: step.name, event: outcome.event, targets: reportTargets, report: result.report?.slice(0, 1500) });
+    for (const sub of subagentReports) {
+      completed.push({
+        id: `${step.id}:subagent:${randomUUID()}`,
+        synthetic: true,
+        name: sub.name,
+        event: sub.event ?? 'Subagente concluído',
+        targets: reportTargets,
+        report: sub.report?.slice(0, 1500),
+      });
+    }
+    for (const nextTarget of immediateTargets) if (!completed.some(item => item.id === nextTarget)) pending.add(nextTarget);
     event = outcome.event;
   }
-  const next = { ...run, pending: [...pending], completed, event, position: completed.length + 1, uncertain: false };
+  const activeBarriers = [];
+  for (const barrier of barriers) {
+    if (barrier.pending.length) {
+      activeBarriers.push(barrier);
+      continue;
+    }
+    if (barrier.target && barrier.target !== ':finish' && !completed.some(item => item.id === barrier.target)) {
+      pending.add(barrier.target);
+    }
+  }
+  const completedSteps = completed.filter(item => !item.synthetic);
+  const next = { ...run, pending: [...pending], completed, barriers: activeBarriers, event, position: completedSteps.length + 1, uncertain: false };
   const hold = ['interrupted', 'failed', 'paused'].map(status => blocked.find(item => item.status === status)).find(Boolean);
   if (hold) return { ...next, stepId: hold.id, status: hold.status, event: hold.event, uncertain: blocked.some(item => item.uncertain) };
   if (pending.size) return { ...next, stepId: workflowBatch(next)[0].id, status: 'ready' };
-  return finishWorkflow({ ...next, stepId: completed.at(-1).id, position: completed.length }, 'completed');
+  const lastStep = completedSteps.at(-1) ?? { id: run.stepId };
+  return finishWorkflow({ ...next, stepId: lastStep.id, position: completedSteps.length }, 'completed');
 }
 
 function finishWorkflow(run, status) {
-  const { pending, completed, ...rest } = run;
+  const { pending, completed, barriers, ...rest } = run;
   return { ...rest, status, uncertain: false, steps: run.steps.map(({ id, name }) => ({ id, name })), images: [], message: '' };
 }
 
-module.exports = { createWorkflowStore, prepareWorkflow, workflowSummary, restoreWorkflow, nextWorkflowStep, finishWorkflow,
+module.exports = { createWorkflowStore, prepareWorkflow, workflowSummary, restoreWorkflow, stepOutcome, nextWorkflowStep, finishWorkflow,
   workflowBatch, workflowInput, nextWorkflowBatch };

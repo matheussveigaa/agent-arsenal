@@ -44,7 +44,23 @@ test('persiste o catálogo, serializa edições e rejeita grafos inválidos', as
   assert.throws(() => store.save(definition(stage('a', 'a'), stage('b', 'b'))), /Conecte/);
   assert.throws(() => store.save(definition(stage('a', 'a', [link('completed', 'x')]))), /inexistente/);
   assert.throws(() => store.save(definition(stage('a', 'a', [link('completed', null), link('custom', null)]))), /saídas de sucesso/);
+  assert.throws(() => store.save(definition(stage('a', 'a', [link('completed', 'b'), link('completed', 'c')]), stage('b', 'b'), stage('c', 'c'))), /Subagentes em paralelo/);
+  assert.throws(() => store.save(definition(stage('a', 'a', [link('failed', null), link('failed', ':finish')]))), /Falha no turno.*uma conexão por gatilho/);
+  assert.throws(() => store.save(definition(stage('a', 'a', [link('aprovado', null), link('aprovado', ':finish')]))), /"aprovado".*uma conexão por gatilho/);
+  assert.throws(() => store.save(definition(stage('a', 'a', [link('Evento Invalido', null)]))), /identificador válido/);
   assert.throws(() => store.save(definition(stage('a', 'a', [{ ...link('completed', ':finish'), parallel: ['b'] }]), stage('b', 'b'))), /destino paralelo/);
+  assert.throws(() => store.save(definition(stage('a', 'a', [{ ...link('completed', null), waitForSubagents: true }]))), /aguardar os subagentes/);
+  assert.throws(() => store.save(definition(stage('a', 'a', [{ ...link('completed', ':finish'), waitForSubagents: 'yes' }]))), /espera por subagentes/);
+  const withWait = (await store.save({
+    ...definition(
+      stage('a', 'a', [{ ...link('completed', 'review'), parallel: ['q1'], waitForSubagents: true }]),
+      { ...stage('q1', 'q1'), execution: 'subagent' },
+      stage('review', 'review'),
+    ),
+    id: 'with-wait',
+  })).find(item => item.id === 'with-wait');
+  assert.equal(withWait.steps[0].transitions[0].waitForSubagents, true);
+  await store.remove('with-wait');
   assert.throws(() => store.save(definition({ ...stage('a', 'a'), execution: 'subagent', models: { claude: { effort: 'minimal' } } })), /esforço inválido/);
   assert.throws(() => prepareWorkflow(saved, [], { request: 'task', buildPrompt: String }), /skill selecionada/);
   await reopened.remove(flow.id);

@@ -1,5 +1,11 @@
 const { CLIDriver } = require('../base.cjs');
 
+const claudeQuotaArgs = [
+  '-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
+  '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+  '--settings', '{"disableAllHooks":true}',
+];
+
 class ClaudeCodeDriver extends CLIDriver {
   constructor() {
     super('claude', 'Claude Code');
@@ -53,4 +59,4 @@ class ClaudeCodeDriver extends CLIDriver {
   }
 }
 
-module.exports = { ClaudeCodeDriver };
+module.exports = { ClaudeCodeDriver, claudeQuotaArgs };

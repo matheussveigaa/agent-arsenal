@@ -9,6 +9,7 @@ const CLAUDE_LIMIT_WINDOWS = {
   seven_day_opus: '7 dias · Opus',
   seven_day_sonnet: '7 dias · Sonnet',
   seven_day_fable: '7 dias · Fable',
+  seven_day_oauth_apps: '7 dias · Apps OAuth',
   overage: 'Uso adicional',
 };
 const EFFORT_LABELS = {

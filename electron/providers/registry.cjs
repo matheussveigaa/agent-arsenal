@@ -1,7 +1,7 @@
 const providerMetadata = require('../../shared/providers.json');
 const { CLIDriver } = require('./base.cjs');
 const { showFileChange, editPreview } = require('./helpers.cjs');
-const { ClaudeCodeDriver } = require('./claude/driver.cjs');
+const { ClaudeCodeDriver, claudeQuotaArgs } = require('./claude/driver.cjs');
 const { claudeApprovalAdapter } = require('./claude/approval-adapter.cjs');
 const { CodexDriver } = require('./codex/driver.cjs');
 const { codexApprovalAdapter } = require('./codex/approval-adapter.cjs');
@@ -37,6 +37,7 @@ function approvalAdapter(id, options) {
 module.exports = {
   CLIDriver,
   ClaudeCodeDriver,
+  claudeQuotaArgs,
   CodexDriver,
   AntigravityDriver,
   antigravityQuotaArgs,

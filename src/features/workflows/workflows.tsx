@@ -8,7 +8,7 @@ type SkillRef = { id: string; scope: string };
 type Skill = SkillRef & { name: string; usable: boolean };
 type Provider = 'claude' | 'codex' | 'antigravity';
 type WorkflowHarness = { id: string; name: string; path: string | null };
-type Transition = { event: string; target: string | null; parallel?: string[] };
+type Transition = { event: string; target: string | null; parallel?: string[]; waitForSubagents?: boolean };
 type Step = { id: string; name: string; kind: 'skill' | 'text'; skill?: SkillRef; text?: string; transitions: Transition[];
   execution?: 'orchestrator' | 'subagent'; models?: Partial<Record<Provider, SessionModel>> };
 export type Workflow = { id: string; name: string; start: string; steps: Step[] };
@@ -20,12 +20,25 @@ const statusLabels: Record<WorkflowRun['status'], string> = {
 };
 const eventLabels = new Map([['completed', 'Turno concluído'], ['failed', 'Falha no turno']]);
 const skillValue = (skill?: SkillRef) => skill ? JSON.stringify([skill.id, skill.scope]) : '';
-const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
+  .replace(/^Error invoking remote method '[^']+': Error: /, '');
+const nextTransitionEvent = (transitions: Transition[]) => {
+  const hasCompleted = transitions.some(item => item.event === 'completed');
+  const hasFailed = transitions.some(item => item.event === 'failed');
+  const hasCustom = transitions.some(item => !eventLabels.has(item.event));
+  if (!hasCompleted && !hasCustom) return 'completed';
+  if (hasCompleted && !hasFailed) return 'failed';
+  return '';
+};
 const newStep = (name = ''): Step => ({ id: crypto.randomUUID(), name, kind: 'text', text: '', transitions: [] });
-const outlets = (step: Step) => step.transitions.flatMap(({ event, target, parallel }) => [
-  { label: eventLabels.get(event) ?? (event || 'Resultado do agente'), target },
-  ...(parallel ?? []).map(target => ({ label: 'Em paralelo', target })),
-]);
+const outlets = (step: Step) => step.transitions.flatMap(({ event, target, parallel, waitForSubagents }) => {
+  const baseLabel = eventLabels.get(event) ?? (event || 'Resultado do agente');
+  const label = waitForSubagents ? `${baseLabel} · após subagentes` : baseLabel;
+  return [
+    { label, target, afterParallel: Boolean(waitForSubagents && parallel?.length) },
+    ...(parallel ?? []).map(target => ({ label: 'Em paralelo', target, afterParallel: false })),
+  ];
+});
 
 type GraphEdge = { key: string; d: string; arrow: string; active: boolean; back: boolean };
 
@@ -39,7 +52,7 @@ function WorkflowGraph({ workflow, selected, select }: { workflow: Workflow; sel
     if (path.has(id) || !byId.has(id) || depth <= (levels.get(id) ?? -1)) return;
     levels.set(id, depth);
     const visited = new Set(path).add(id);
-    for (const { target } of outlets(byId.get(id)!)) if (target) assign(target, depth + 1, visited);
+    for (const { target, afterParallel } of outlets(byId.get(id)!)) if (target) assign(target, depth + (afterParallel ? 2 : 1), visited);
   }
   assign(workflow.start, 0);
   const columns = Array.from({ length: Math.max(...levels.values(), 0) + 1 }, () => [] as Step[]);
@@ -219,7 +232,8 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
     const steps = draft.steps.filter(item => item.id !== selected).map(item => ({ ...item,
       transitions: item.transitions.map(transition => {
         const parallel = transition.parallel?.filter(id => id !== selected);
-        return { ...transition, target: transition.target === selected ? parallel?.length ? ':finish' : null : transition.target, parallel };
+        const nextTarget = transition.target === selected ? parallel?.length ? ':finish' : null : transition.target;
+        return { ...transition, target: nextTarget, parallel, waitForSubagents: nextTarget ? transition.waitForSubagents : undefined };
       }) }));
     const start = draft.start === selected ? steps[0].id : draft.start;
     setDraft({ ...draft, start, steps });
@@ -297,18 +311,31 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
           </select></label>}
         <div className="workflow-toolbar workflow-step-actions">
           <h2><GitBranch size={16}/> Conexões</h2>
-          <button type="button" className="context-action" disabled={step.transitions.length >= 10} onClick={() => updateStep({ transitions: [...step.transitions, {
-            event: step.transitions.length ? '' : 'completed', target: null,
-          }] })}><Plus size={14}/> Adicionar conexão</button>
+          <button type="button" className="context-action"
+            disabled={step.transitions.length >= 10 || (step.transitions.some(item => item.event === 'completed') && step.transitions.some(item => item.event === 'failed'))}
+            title={step.transitions.some(item => item.event === 'completed') && step.transitions.some(item => item.event === 'failed')
+              ? 'Esta etapa já possui conexões para Turno concluído e Falha no turno. Para vários destinos no mesmo gatilho, use Subagentes em paralelo.' : undefined}
+            onClick={() => updateStep({ transitions: [...step.transitions, {
+              event: nextTransitionEvent(step.transitions), target: null,
+            }] })}><Plus size={14}/> Adicionar conexão</button>
         </div>
-        {step.transitions.map((transition, index) => <div className="workflow-transition" key={index}>
+        {step.transitions.map((transition, index) => {
+          const others = step.transitions.filter((_, position) => position !== index);
+          const hasOtherCompleted = others.some(item => item.event === 'completed');
+          const hasOtherFailed = others.some(item => item.event === 'failed');
+          const hasOtherCustom = others.some(item => !eventLabels.has(item.event));
+          return <div className="workflow-transition" key={index}>
           <label>Gatilho<select value={eventLabels.has(transition.event) ? transition.event : 'custom'} onChange={event => updateTransition(index, { event: event.target.value === 'custom' ? '' : event.target.value })}>
-            <option value="completed">Turno concluído</option><option value="failed">Falha no turno</option><option value="custom">Resultado do agente</option>
+            <option value="completed" disabled={hasOtherCompleted || hasOtherCustom}>Turno concluído</option>
+            <option value="failed" disabled={hasOtherFailed}>Falha no turno</option>
+            <option value="custom" disabled={hasOtherCompleted}>Resultado do agente</option>
           </select></label>
           {!eventLabels.has(transition.event) && <label>Resultado<input maxLength={40} placeholder="revisao-aprovada" value={transition.event} onChange={event => updateTransition(index, { event: event.target.value })}/></label>}
           <ArrowDown className="workflow-transition-arrow" size={14}/>
           <label>Destino<select value={transition.target ?? ''} onChange={event => updateTransition(index, {
-            target: event.target.value || null, parallel: event.target.value ? transition.parallel?.filter(id => id !== event.target.value) : undefined,
+            target: event.target.value || null,
+            parallel: event.target.value ? transition.parallel?.filter(id => id !== event.target.value) : undefined,
+            waitForSubagents: event.target.value ? transition.waitForSubagents : undefined,
           })}>
             <option value="">Pausar workflow</option>
             <option value=":finish">Concluir workflow</option>
@@ -326,7 +353,12 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                 .map(item => <option key={item.id} value={item.id}>{item.name || 'Etapa sem nome'}</option>)}
             </select></label>
           </div>}
-        </div>)}
+          {transition.target && <label className="workflow-wait-toggle">
+            <input type="checkbox" checked={Boolean(transition.waitForSubagents)}
+              onChange={event => updateTransition(index, { waitForSubagents: event.target.checked || undefined })}/>
+            <span>Aguardar todos os subagentes da etapa finalizarem e deixarem feedback antes de iniciar o destino</span>
+          </label>}
+        </div>; })}
       </div>
       <div className="workflow-toolbar workflow-save">
         <button type="button" className="primary ui-compact" disabled={saving || Boolean(loadError)} onClick={() => void persist(false)}>
