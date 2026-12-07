@@ -570,6 +570,7 @@ function resetPromptSyncState(state) {
 
 function buildContextPromptWithMeta(context, id, task, {
   includeSummary = true,
+  includeParentTask = true,
   parent = undefined,
   previousId = id,
   instructions = '',
@@ -590,7 +591,7 @@ function buildContextPromptWithMeta(context, id, task, {
   const summary = includeSummary ? [
     own?.handoff && 'Memória desta sessão:\n' + own.handoff.slice(0, 1500),
     context.projectNotes && 'Resumo do projeto:\n' + context.projectNotes.slice(0, parent ? 500 : 1000),
-    (orchestrator?.task || parent?.task) && 'Tarefa do orquestrador:\n' + (orchestrator?.task || parent.task).slice(0, 300),
+    includeParentTask && (orchestrator?.task || parent?.task) && 'Tarefa do orquestrador:\n' + (orchestrator?.task || parent.task).slice(0, 300),
     orchestrator?.handoff && 'Repasse do orquestrador:\n' + orchestrator.handoff.slice(0, 300),
     activity && 'Atividade recente:\n' + activity,
   ].filter(Boolean) : [];

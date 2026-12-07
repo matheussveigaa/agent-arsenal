@@ -52,6 +52,17 @@ export function subagentModelLabel(session: AgentSession) {
 
 export const isSessionRunning = (session: AgentSession) => (!session.archived || session.live) && session.exitCode === undefined;
 
+export type SessionStatusTone = 'running' | 'handoff' | 'done' | 'error' | 'history';
+
+export function sessionStatusTone(session: AgentSession): SessionStatusTone {
+  if (session.delivery === 'failed' || session.interrupted) return 'error';
+  if (session.delivery === 'pending' || session.delivery === 'sending') return 'handoff';
+  if (session.delivery === 'answered') return 'done';
+  if (isSessionRunning(session)) return 'running';
+  if (session.archived && session.exitCode === undefined) return 'history';
+  return session.exitCode === 0 ? 'done' : 'error';
+}
+
 export function sessionStatus(session: AgentSession) {
   if (session.delivery === 'answered') return 'Repasse respondido';
   if (session.delivery === 'sending') return 'Enviando repasse';
@@ -89,6 +100,8 @@ export function DeleteSessionButton({ session, disabled, onDelete }: {
     onClick={event => onDelete(session, event.currentTarget.ownerDocument)}><Trash2 size={15} aria-hidden="true"/></button>;
 }
 
+type AgentTreeFilter = 'all' | 'running' | 'handoff';
+
 export function AgentTree({ groups, currentId, select, delegate, onDelete, closing }: {
   groups: SessionGroup[];
   currentId?: string;
@@ -97,7 +110,21 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
   onDelete(session: AgentSession, host: Document): void;
   closing: string[];
 }) {
+  const [filter, setFilter] = useState<AgentTreeFilter>('all');
+  const allSessions = groups.flatMap(group => [...(group.root ? [group.root] : []), ...group.children]);
+  const runningCount = allSessions.filter(isSessionRunning).length;
+  const handoffCount = allSessions.filter(session => Boolean(session.delivery)).length;
+
+  const filteredGroups = filter === 'all' ? groups : groups.map(group => {
+    const matches = (session: AgentSession) => filter === 'running' ? isSessionRunning(session) : Boolean(session.delivery);
+    const rootMatches = group.root ? matches(group.root) : false;
+    const matchingChildren = group.children.filter(matches);
+    if (!rootMatches && !matchingChildren.length) return null;
+    return { ...group, children: matchingChildren };
+  }).filter((group): group is SessionGroup => Boolean(group));
+
   function openSession(session: AgentSession) {
+    const tone = sessionStatusTone(session);
     return <div className="agent-session-row"><button className="agent-open" type="button" aria-pressed={currentId === session.id}
       disabled={closing.includes(session.id)} onClick={() => select(session.id)}>
       {session.driver ? <SessionProviderIcon session={session}/> : <TerminalSquare size={15} aria-hidden="true"/>}
@@ -109,24 +136,41 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
           const subtitle = [session.model ?? 'Modelo padrão', session.effort].filter(Boolean).join(' · ');
           return <small title={subtitle}>{subtitle}</small>;
         })()}</span>
-      <span className={isSessionRunning(session) ? 'agent-status running' : 'agent-status'}>{sessionStatus(session)}</span>
+      <span className={`agent-status tone-${tone}` + (isSessionRunning(session) ? ' running' : '')}>
+        {tone === 'running' && <i className="agent-status-dot" aria-hidden="true"/>}
+        {sessionStatus(session)}
+      </span>
     </button><DeleteSessionButton session={session} disabled={closing.includes(session.id)} onDelete={onDelete}/></div>;
   }
 
   return <section className="panel agent-tree" aria-label="Orquestração do contexto">
     <div className="agent-tree-heading">
-      <h2><Network size={18}/> Orquestração do contexto</h2>
-      <span>{groups.filter(group => group.root && isSessionRunning(group.root)).length} orquestradores e {groups.flatMap(group => group.children).filter(isSessionRunning).length} subagentes em execução</span>
+      <div className="agent-tree-title">
+        <h2><Network size={18}/> Orquestração do contexto</h2>
+        <span>{groups.filter(group => group.root && isSessionRunning(group.root)).length} orquestradores e {groups.flatMap(group => group.children).filter(isSessionRunning).length} subagentes em execução</span>
+      </div>
+      {groups.length > 0 && <div className="agent-tree-filters ui-selector" role="group" aria-label="Filtrar sessões">
+        <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>Todas ({allSessions.length})</button>
+        <button type="button" aria-pressed={filter === 'running'} onClick={() => setFilter('running')}>Em execução ({runningCount})</button>
+        <button type="button" aria-pressed={filter === 'handoff'} onClick={() => setFilter('handoff')}>Com repasse ({handoffCount})</button>
+      </div>}
     </div>
-    {!groups.length && <p>Abra um orquestrador neste contexto para lançar subagentes vinculados.</p>}
-    {groups.map(group => <div className="agent-branch" key={group.id}>
+    {!groups.length && <div className="agent-tree-empty">
+      <div className="agent-tree-empty-icon"><Network size={18} aria-hidden="true"/></div>
+      <div>
+        <strong>Nenhuma sessão neste contexto</strong>
+        <p>Abra um orquestrador acima para iniciar o trabalho e lançar subagentes vinculados.</p>
+      </div>
+    </div>}
+    {groups.length > 0 && !filteredGroups.length && <p className="agent-tree-filter-empty">Nenhuma sessão corresponde ao filtro selecionado.</p>}
+    {filteredGroups.map(group => <div className="agent-branch" key={group.id}>
       <div className="agent-root">
         <div className="agent-root-label">
           <span>{group.id ? 'Orquestrador' : 'Sessões anteriores'}</span>
           {group.root && !group.root.archived && group.root.exitCode === undefined &&
             <button type="button" className="context-action" disabled={closing.includes(group.root.id)} onClick={() => delegate(group.root!.id)}><Plus size={15}/> Novo subagente</button>}
         </div>
-        {group.root ? openSession(group.root) : <p>{group.id ? group.name + ' · terminal fechado' : group.name}</p>}
+        {group.root ? openSession(group.root) : <p className="agent-root-closed">{group.id ? group.name + ' · terminal fechado' : group.name}</p>}
       </div>
       {group.children.length > 0 && <ul className="agent-children">
         {group.children.map(child => <li key={child.id}>

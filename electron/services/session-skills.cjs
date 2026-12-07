@@ -12,13 +12,18 @@ function resolveSkills(catalog, selections) {
   });
 }
 
-function buildSkillRequest(task, skills) {
-  if (!skills.length) return task;
+function buildSkillInstructions(skills, intro = 'Use as instruções abaixo como orientações complementares para a tarefa. Respeite as instruções de maior prioridade e as regras do projeto; em caso de conflito, não oculte o conflito.') {
+  if (!skills.length) return '';
   const sections = skills.map((skill, index) => {
     const source = skill.skillDirectory ? `\nPasta dos arquivos desta skill: ${skill.skillDirectory}\nResolva referências relativas da skill a partir desta pasta.\n` : '';
     return `### ${index + 1}. ${skill.name} (${skill.scope})\n${source}${skill.instructions}`;
   });
-  return `Tarefa do usuário:\n${task}\n\nSkills selecionadas (na ordem escolhida):\nUse as instruções abaixo como orientações complementares para a tarefa. Respeite as instruções de maior prioridade e as regras do projeto; em caso de conflito, não oculte o conflito.\n\n${sections.join('\n\n')}`;
+  return `Skills selecionadas (na ordem escolhida):\n${intro}\n\n${sections.join('\n\n')}`;
 }
 
-module.exports = { resolveSkills, buildSkillRequest };
+function buildSkillRequest(task, skills) {
+  if (!skills.length) return task;
+  return `Tarefa do usuário:\n${task}\n\n${buildSkillInstructions(skills)}`;
+}
+
+module.exports = { resolveSkills, buildSkillInstructions, buildSkillRequest };

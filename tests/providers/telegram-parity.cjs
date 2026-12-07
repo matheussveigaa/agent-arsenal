@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { test } = require('node:test');
 const { Bot } = require('grammy');
 const { createDrivers, listProviderIds } = require('../../electron/providers/registry.cjs');
+const { launchOptions } = require('../../electron/providers/models.cjs');
 const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
 const { createCommandApprovals } = require('../../electron/services/command-approvals.cjs');
 const { conversationLog } = require('../../electron/services/conversation-log.cjs');
@@ -86,6 +87,58 @@ function makeMsg(updateId, text, { chatId = 700, threadId, userId = 10, isForum 
   };
 }
 
+function makeCb(updateId, data, { chatId = 700, threadId, userId = 10, messageId = 990, isForum = false } = {}) {
+  const isGroup = Boolean(threadId || isForum);
+  return {
+    update_id: updateId,
+    callback_query: {
+      id: `cb-parity-${updateId}`,
+      from: { id: userId, is_bot: false, first_name: 'Dev', username: 'dev' },
+      chat_instance: 'ci-parity',
+      data,
+      message: {
+        message_id: messageId,
+        date: Math.floor(Date.now() / 1000),
+        chat: {
+          id: chatId,
+          type: isGroup ? 'supergroup' : 'private',
+          ...(isForum ? { is_forum: true } : {}),
+        },
+        ...(threadId ? { message_thread_id: threadId, is_topic_message: true } : {}),
+        text: 'msg',
+      },
+    },
+  };
+}
+
+async function completeParityNewWizard(bot, apiCalls, {
+  startUpdateId,
+  chatId = 700,
+  threadId = undefined,
+  isForum = false,
+  providerLabel = undefined,
+  modelLabel = undefined,
+  effortLabel = 'Padrão',
+} = {}) {
+  let uid = startUpdateId;
+  const lastMarkupMsg = () => apiCalls
+    .filter(c => (c.method === 'sendMessage' || c.method === 'editMessageText') && c.payload.reply_markup)
+    .at(-1);
+  const click = async matcher => {
+    const msg = lastMarkupMsg();
+    const btn = msg.payload.reply_markup.inline_keyboard.flat().find(matcher);
+    assert.ok(btn, `botão não encontrado no wizard: ${msg?.payload?.text}`);
+    uid += 1;
+    await bot.handleUpdate(makeCb(uid, btn.callback_data, { chatId, threadId, isForum }));
+  };
+  if (providerLabel) await click(b => b.text.includes(providerLabel));
+  await click(modelLabel ? (b => b.text.includes(modelLabel)) : (b => !b.text.startsWith('⬅️') && b.text !== 'Cancelar'));
+  const maybeEffort = lastMarkupMsg();
+  if (maybeEffort?.payload?.text?.includes('3/3 Esforço')) {
+    await click(b => b.text === effortLabel || (effortLabel === 'Padrão' && b.text.startsWith('Padrão')));
+  }
+}
+
 async function waitFor(predicate, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -138,7 +191,7 @@ for (const providerId of listProviderIds()) {
         prefix: [binaries[driver.id]],
         cwd: directory,
         driver,
-        configuration: {},
+        configuration: launchOptions(options, driver.id),
         commandApprovals,
         usage: {},
       });
@@ -190,15 +243,21 @@ for (const providerId of listProviderIds()) {
       };
     }
 
+    const hiddenTerminals = new Set();
+    const emittedEvents = [];
     controller = createSessionController({
       sessions,
       drivers,
       registry: { load: async () => [] },
       workflowStore: { list: async () => [] },
       projectStore: () => ({
-        load: async () => ({ selected: projectDir, projects: [{ directory: projectDir }] }),
+        load: async () => ({ selected: projectDir, projects: [{ directory: projectDir, hiddenTerminals: [...hiddenTerminals] }] }),
         select: async () => {},
-        forgetSession: async () => {},
+        setTerminalHidden: async (_dir, id, hidden) => {
+          if (hidden) hiddenTerminals.add(id);
+          else hiddenTerminals.delete(id);
+        },
+        forgetSession: async (_dir, id) => { hiddenTerminals.delete(id); },
       }),
       activeMemoryRuns,
       deletingSessions,
@@ -210,12 +269,20 @@ for (const providerId of listProviderIds()) {
         projects: [{ directory: projectDir, available: fs.existsSync(projectDir) }],
         harnesses: listProviderIds().map(id => ({ id, name: drivers[id].displayName, path: binaries[id] })),
         skills: [],
+        hiddenTerminals: [...hiddenTerminals],
         selection: { contextId: 'geral' },
       }),
       withMemory: (_storage, action) => action(),
       launchSession,
-      stopSession: async session => { if (session && !session.exited) session.pty.kill(); },
+      stopSession: async session => {
+        if (!session || session.exited) return;
+        await new Promise(resolve => {
+          const off = session.pty.onExit(() => { off.dispose(); resolve(); });
+          session.pty.kill();
+        });
+      },
       prepareSessionTransfer: async () => ({ prompt: 'Assimile o contexto da sessão anterior', images: [] }),
+      onEmit: event => emittedEvents.push(event),
     });
 
     const configStore = createTelegramConfigStore(root);
@@ -237,11 +304,45 @@ for (const providerId of listProviderIds()) {
     const setCmds = apiCalls.find(c => c.method === 'setMyCommands');
     assert.ok(setCmds && Array.isArray(setCmds.payload.commands) && setCmds.payload.commands.length >= 20, `setMyCommands ausente para ${providerId}`);
 
-    // 1. Abrir sessão com o provedor específico via /new <provider>
-    await bot.handleUpdate(makeMsg(1, `/new ${providerId}`));
+    // 1. Abrir sessão via /new escolhendo provedor, modelo e esforço antes de iniciar (paridade entre provedores)
+    const initialModelId = providerId === 'claude'
+      ? 'claude-haiku-test'
+      : providerId === 'codex'
+        ? 'gpt-6-luna'
+        : 'gemini-flash';
+    const initialModelLabel = providerId === 'claude'
+      ? 'Claude Haiku'
+      : providerId === 'codex'
+        ? 'GPT-6 Luna'
+        : 'Gemini Flash';
+
+    await bot.handleUpdate(makeMsg(1, '/new'));
+    assert.equal(sessions.size, 0, `/new não deve iniciar sessão antes da seleção (${providerId})`);
+    const provStep = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+    assert.ok(provStep.payload.text.includes('1/3 Provedor'), `etapa 1/3 ausente para ${providerId}`);
+    const provBtn = provStep.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes(drivers[providerId].displayName));
+    assert.ok(provBtn, `botão do provedor ${providerId} ausente em /new`);
+
+    await bot.handleUpdate(makeCb(101, provBtn.callback_data));
+    assert.equal(sessions.size, 0, `sessão não deve iniciar após apenas escolher provedor (${providerId})`);
+    const modelStep = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+    assert.ok(modelStep.payload.text.includes('2/3 Modelo'), `etapa 2/3 ausente para ${providerId}`);
+    const initModelBtn = modelStep.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes(initialModelLabel));
+    assert.ok(initModelBtn, `botão do modelo ${initialModelLabel} ausente em /new (${providerId})`);
+
+    await bot.handleUpdate(makeCb(102, initModelBtn.callback_data));
+    assert.equal(sessions.size, 0, `sessão não deve iniciar antes de escolher esforço (${providerId})`);
+    const effStep = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+    assert.ok(effStep.payload.text.includes('3/3 Esforço'), `etapa 3/3 ausente para ${providerId}`);
+    const initEffortBtn = effStep.payload.reply_markup.inline_keyboard.flat().find(b => b.text === 'Alto');
+    assert.ok(initEffortBtn, `botão de esforço Alto ausente em /new (${providerId})`);
+
+    await bot.handleUpdate(makeCb(103, initEffortBtn.callback_data));
     assert.equal(sessions.size, 1);
     const [sessionId, session] = [...sessions.entries()][0];
     assert.equal(session.driver, providerId);
+    assert.equal(session.pty.state().configuration.model, initialModelId, `modelo inicial incorreto para ${providerId}`);
+    assert.equal(session.pty.state().configuration.effort, 'high', `esforço inicial incorreto para ${providerId}`);
 
     // 2. Verificar /status reportando provedor, modelo e esforço
     await bot.handleUpdate(makeMsg(2, '/status'));
@@ -293,12 +394,12 @@ for (const providerId of listProviderIds()) {
     );
 
     // 4.1. Enviar prompt livre e receber resposta do assistente entregue no Telegram
-    const beforeCount = apiCalls.filter(c => c.method === 'sendMessage').length;
-    await bot.handleUpdate(makeMsg(4, 'Diga olá pelo Telegram'));
+    const beforeCount = apiCalls.length;
+    await bot.handleUpdate(makeMsg(4, 'conversation-link-check'));
 
     const reply = await waitFor(() => {
       const sent = apiCalls.slice(beforeCount).filter(c => c.method === 'sendMessage');
-      return sent.find(c => !c.payload.text.startsWith('⏳'));
+      return sent.find(c => !c.payload.text.startsWith('⏳') && !c.payload.text.startsWith('ℹ️'));
     });
     assert.ok(reply.payload.text.length > 0, `resposta vazia para ${providerId}`);
     assert.ok(reply.payload.text.includes(drivers[providerId].displayName), `indicador de provedor ausente na resposta para ${providerId}: ${reply.payload.text}`);
@@ -418,17 +519,28 @@ for (const providerId of listProviderIds()) {
       assert.ok(/renova em \d{2}\/\d{2}\/\d{4}/.test(usageMsg.payload.text), `data formatada ausente para ${providerId}: ${usageMsg.payload.text}`);
       assert.ok(!usageMsg.payload.text.includes(String(resetSec)), `timestamp bruto exposto para ${providerId}: ${usageMsg.payload.text}`);
 
-      // 5. Encerrar sessão via /stop
+      // 5. Encerrar sessão via /stop fecha no desktop (detach + hidden + session-closed) sem duplicar aviso no Telegram
+      const beforeStopMsgs = apiCalls.filter(c => c.method === 'sendMessage').length;
       await bot.handleUpdate(makeMsg(6, '/stop'));
-    await waitFor(() => sessions.get(sessionId)?.exited === true);
-    assert.equal(sessions.get(sessionId).exited, true);
+      assert.equal(session.exited, true);
+      assert.equal(sessions.has(sessionId), false, `sessão ${sessionId} deveria ser removida do mapa ativo para ${providerId}`);
+      assert.equal(hiddenTerminals.has(sessionId), true, `sessão ${sessionId} deveria ser ocultada no desktop para ${providerId}`);
+      const closedEvent = emittedEvents.find(ev => ev.type === 'session-closed' && ev.id === sessionId);
+      assert.ok(closedEvent, `evento session-closed não emitido para ${providerId}`);
+      assert.equal(closedEvent.project, projectDir);
+      assert.equal(closedEvent.contextId, 'geral');
+      assert.equal(closedEvent.source, 'telegram');
+      const stopMsgs = apiCalls.filter(c => c.method === 'sendMessage').slice(beforeStopMsgs);
+      const stopNotices = stopMsgs.filter(c => /Sessão encerrada/i.test(c.payload.text));
+      assert.equal(stopNotices.length, 1, `mensagem de encerramento duplicada para ${providerId}: ${stopNotices.map(m => m.payload.text).join(' | ')}`);
 
     // 6. Paridade de Tópicos Automáticos: /setforum + /new + sync de sessão aberta no desktop
     await bot.handleUpdate(makeMsg(7, '/setforum', { chatId: -100555, isForum: true, chatTitle: 'Fórum Paridade' }));
     assert.equal((await configStore.getPublicConfig()).forumChatId, -100555);
 
-    // 6a. /new <providerId> cria tópico automaticamente com o nome do provedor
+    // 6a. /new <providerId> conclui wizard e cria tópico automaticamente com o nome do provedor
     await bot.handleUpdate(makeMsg(8, `/new ${providerId} Tarefa ${providerId}`));
+    await completeParityNewWizard(bot, apiCalls, { startUpdateId: 800, modelLabel: targetModelLabel, effortLabel: 'Padrão' });
     const createdTopic = apiCalls.find(c => c.method === 'createForumTopic' && c.payload.chat_id === -100555);
     assert.ok(createdTopic, `createForumTopic não chamado para ${providerId}`);
     assert.equal(createdTopic.payload.name, `${drivers[providerId].displayName} · Tarefa ${providerId}`);
@@ -456,17 +568,25 @@ for (const providerId of listProviderIds()) {
     assert.ok(Number.isInteger(syncedThreadId));
 
     // 6c. Enviar mensagem dentro do tópico sincronizado responde no mesmo tópico para todos os provedores
-    const beforeTopicReply = apiCalls.filter(c => c.method === 'sendMessage').length;
+    const beforeTopicReply = apiCalls.length;
     await bot.handleUpdate(makeMsg(9, 'Responder no tópico sincronizado', { chatId: -100555, threadId: syncedThreadId }));
     const topicReply = await waitFor(() => {
       const sent = apiCalls.slice(beforeTopicReply).filter(c => c.method === 'sendMessage' && c.payload.message_thread_id === syncedThreadId);
-      return sent.find(c => !c.payload.text.startsWith('⏳'));
+      return sent.find(c => !c.payload.text.startsWith('⏳') && !c.payload.text.startsWith('ℹ️'));
     });
     assert.ok(topicReply.payload.text.length > 0, `resposta no tópico vazia para ${providerId}`);
 
     // 6d. /new executado no tópico General (threadId 1) cria novo tópico automaticamente e não envia message_thread_id=1
     const topicsBeforeGeneralNew = apiCalls.filter(c => c.method === 'createForumTopic').length;
     await bot.handleUpdate(makeMsg(10, `/new ${providerId} General ${providerId}`, { chatId: -100555, threadId: 1, isForum: true, chatTitle: 'Fórum Paridade' }));
+    await completeParityNewWizard(bot, apiCalls, {
+      startUpdateId: 820,
+      chatId: -100555,
+      threadId: 1,
+      isForum: true,
+      modelLabel: targetModelLabel,
+      effortLabel: 'Padrão',
+    });
     assert.equal(apiCalls.filter(c => c.method === 'createForumTopic').length, topicsBeforeGeneralNew + 1);
     const generalTopic = apiCalls.filter(c => c.method === 'createForumTopic').at(-1);
     assert.equal(generalTopic.payload.name, `${drivers[providerId].displayName} · General ${providerId}`);
@@ -475,7 +595,14 @@ for (const providerId of listProviderIds()) {
     // 6e. Falha de permissão em createForumTopic exibe aviso claro em /new para todos os provedores
     failTopicReason = 'Bad Request: not enough rights to create a topic';
     await bot.handleUpdate(makeMsg(11, `/new ${providerId} SemPermissao`, { chatId: -100555, isForum: true, chatTitle: 'Fórum Paridade' }));
-    const permWarnMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+    await completeParityNewWizard(bot, apiCalls, {
+      startUpdateId: 840,
+      chatId: -100555,
+      isForum: true,
+      modelLabel: targetModelLabel,
+      effortLabel: 'Padrão',
+    });
+    const permWarnMsg = apiCalls.filter(c => c.method === 'editMessageText').at(-1);
     assert.ok(permWarnMsg.payload.text.includes('Gerenciar tópicos'), `aviso de permissão ausente para ${providerId}: ${permWarnMsg.payload.text}`);
     failTopicReason = null;
 

@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 const { ClaudeCodeDriver, CodexDriver } = require('../../electron/providers/registry.cjs');
 const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
-const { createWorkflowStore, prepareWorkflow, restoreWorkflow } = require('../../electron/services/workflows.cjs');
+const { createWorkflowStore, extractOrchestratorContext, prepareWorkflow, restoreWorkflow, workflowInput } = require('../../electron/services/workflows.cjs');
 const memory = require('../../electron/services/contexts.cjs');
 
 const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zb1sAAAAASUVORK5CYII=';
@@ -236,3 +236,122 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver()]) {
     assert.equal(await memory.readWorkflow(storage, 'geral', id), undefined);
   });
 }
+
+test('prepara subagentes sem o prompt inicial do usuário e injeta o contexto acumulado do orquestrador', () => {
+  const history = [
+    { kind: 'user', text: 'Pedido cru que não deve ir para o subagente' },
+    { kind: 'assistant', text: 'Primeiro resumo do orquestrador' },
+    { kind: 'notice', text: 'Aviso visual' },
+    { kind: 'handoff', source: 'Agente A', text: 'Repasse consolidado' },
+  ];
+  assert.deepEqual(extractOrchestratorContext(history), [
+    { origem: 'orquestrador', resumo: 'Primeiro resumo do orquestrador' },
+    { origem: 'Agente A', resumo: 'Repasse consolidado' },
+  ]);
+
+  const flow = definition(
+    stage('planejar', 'plan', [link('completed', 'executar')]),
+    stage('executar', 'exec', [{ ...link('completed', 'fechar'), parallel: ['revisar-texto', 'revisar-skill'], waitForSubagents: true }]),
+    { ...stage('revisar-texto', 'review-text'), execution: 'subagent' },
+    { id: 'revisar-skill', name: 'revisar-skill', kind: 'skill', skill: catalog[0], execution: 'subagent', transitions: [] },
+    stage('fechar', 'close'),
+  );
+  const run = prepareWorkflow(flow, catalog, {
+    request: 'PROMPT_INICIAL_SECRETO',
+    message: 'PROMPT_INICIAL_SECRETO',
+    images: [],
+    buildPrompt: text => text,
+    orchestratorHistory: history,
+  });
+  run.completed.push(
+    { id: 'planejar', name: 'planejar', execution: 'orchestrator', event: 'Turno concluído', targets: ['executar'], report: 'Plano definido em src/a.ts' },
+    { id: 'executar', name: 'executar', execution: 'orchestrator', event: 'Turno concluído', targets: ['revisar-texto', 'revisar-skill', 'fechar'], report: 'Implementação concluída em src/a.ts' },
+  );
+
+  for (const id of ['revisar-texto', 'revisar-skill']) {
+    const step = run.steps.find(item => item.id === id);
+    const { prompt } = workflowInput(run, step);
+    assert.ok(!prompt.includes('PROMPT_INICIAL_SECRETO'));
+    assert.ok(!prompt.includes('Pedido cru que não deve ir para o subagente'));
+    assert.ok(!prompt.includes('Tarefa do usuário:'));
+    assert.match(prompt, /Primeiro resumo do orquestrador/);
+    assert.match(prompt, /Repasse consolidado/);
+    assert.match(prompt, /Plano definido em src\/a\.ts/);
+    assert.match(prompt, /Implementação concluída em src\/a\.ts/);
+  }
+
+  const contextPrompt = memory.buildContextPrompt(
+    { name: 'Geral', location: '/tmp/ctx', projectNotes: 'Notas', runs: [{ id: 'orch-1', task: 'PROMPT_INICIAL_SECRETO', handoff: 'Resumo salvo' }] },
+    'orch-1',
+    'Instrução da etapa',
+    { parent: { id: 'orch-1', name: 'Claude Code' }, includeParentTask: false },
+  );
+  assert.match(contextPrompt, /Papel: subagente/);
+  assert.ok(!contextPrompt.includes('PROMPT_INICIAL_SECRETO'));
+  assert.match(contextPrompt, /Resumo salvo/);
+});
+
+test('valida e persiste workflows com loop limitado, rejeitando ciclos sem limite e parâmetros inválidos', async t => {
+  const directory = await temp(t);
+  const store = createWorkflowStore(directory);
+
+  // Ciclo sem loop continua rejeitado
+  assert.throws(() => store.save(definition(
+    stage('obter', 'fetch', [link('completed', 'avaliar')]),
+    stage('avaliar', 'eval', [link('continuar', 'obter')]),
+  )), /ciclo/);
+
+  // Loop com onLimit criando ciclo sem limite é rejeitado
+  assert.throws(() => store.save(definition(
+    stage('obter', 'fetch', [link('completed', 'avaliar')]),
+    stage('avaliar', 'eval', [{ event: 'continuar', target: 'obter', loop: { maxIterations: 3, onLimit: 'obter' } }]),
+  )), /ciclo/);
+
+  // Parâmetros inválidos de loop
+  assert.throws(() => store.save(definition(
+    stage('a', 'a', [{ event: 'completed', target: 'a', loop: { maxIterations: 0, onLimit: ':finish' } }]),
+  )), /máximo de rodadas/);
+  assert.throws(() => store.save(definition(
+    stage('a', 'a', [{ event: 'completed', target: 'a', loop: { maxIterations: 51, onLimit: ':finish' } }]),
+  )), /máximo de rodadas/);
+  assert.throws(() => store.save(definition(
+    stage('a', 'a', [{ event: 'completed', target: ':finish', loop: { maxIterations: 3, onLimit: ':finish' } }]),
+  )), /etapa de destino para o loop/);
+  assert.throws(() => store.save(definition(
+    stage('a', 'a', [{ event: 'completed', target: 'a', loop: { maxIterations: 3, onLimit: ':finish', delaySeconds: -1 } }]),
+  )), /intervalo entre rodadas/);
+  assert.throws(() => store.save(definition(
+    stage('a', 'a', [{ event: 'completed', target: 'a', loop: { maxIterations: 3, onLimit: ':finish', delaySeconds: 3601 } }]),
+  )), /intervalo entre rodadas/);
+
+  // Workflow de monitoramento de PR com 5 rodadas, saída antecipada e etapa pós-loop via onLimit
+  const prFlow = {
+    ...definition(
+      { ...stage('obter-pr', 'loop-fetch-pr', [link('completed', 'avaliar-pr')]), execution: 'subagent' },
+      stage('avaliar-pr', 'loop-stop-on-round', [
+        link('encerrar', 'resumo'),
+        { event: 'continuar', target: 'obter-pr', loop: { maxIterations: 5, onLimit: 'resumo', delaySeconds: 30 } },
+      ]),
+      stage('resumo', 'summary'),
+    ),
+    id: 'pr-monitor',
+  };
+  const saved = (await store.save(prFlow)).find(item => item.id === 'pr-monitor');
+  assert.deepEqual(saved.steps[1].transitions[1].loop, { maxIterations: 5, onLimit: 'resumo', delaySeconds: 30 });
+
+  // Verifica injeção de rodada no workflowInput
+  const run = prepareWorkflow(saved, [], { request: 'PR #42', message: 'PR #42', images: [], buildPrompt: text => text });
+  const firstInput = workflowInput(run, run.steps[0]);
+  assert.match(firstInput.prompt, /Contexto do loop: rodada 1 de 5\./);
+});
+
+test('editor de workflow usa input livre numérico (type="text") para intervalo do loop', async () => {
+  const source = await fs.readFile(path.join(__dirname, '../../src/features/workflows/workflows.tsx'), 'utf8');
+  assert.match(source, /<label>Intervalo \(s\)<LoopDelayInput\b/, 'Intervalo (s) deve usar LoopDelayInput');
+  const componentMatch = source.match(/function LoopDelayInput[\s\S]*?\n\}/);
+  assert.ok(componentMatch, 'componente LoopDelayInput deve existir');
+  assert.match(componentMatch[0], /type="text"/, 'LoopDelayInput deve usar type="text"');
+  assert.match(componentMatch[0], /inputMode="numeric"/, 'LoopDelayInput deve usar inputMode="numeric"');
+  assert.doesNotMatch(componentMatch[0], /type="number"/, 'LoopDelayInput não deve usar type="number"');
+  assert.match(source, /raw\.replace\(\/\\D\+\/g,\s*''\)/, 'parseLoopDelayInput deve remover caracteres não numéricos');
+});

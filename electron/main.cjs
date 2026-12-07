@@ -138,6 +138,12 @@ function queueHandoffs(id, session) {
   });
 }
 
+function emitExit(id, session) {
+  if (!session || session.exitEmitted) return;
+  session.exitEmitted = true;
+  emit({ type: 'exit', id, exitCode: session.exitCode });
+}
+
 function flushTerminal(id, session) {
   if (!session.attached || sessions.get(id) !== session) return;
   clearTimeout(session.flushTimer);
@@ -155,7 +161,7 @@ function flushTerminal(id, session) {
   }
   if (session.exited && !session.awaitingWrite) {
     sessions.delete(id);
-    emit({ type: 'exit', id, exitCode: session.exitCode });
+    emitExit(id, session);
   }
 }
 async function snapshot() {
@@ -273,7 +279,7 @@ registerContextsIpc(ipcMain, {
   telemetryHistory,
 });
 
-registerWorkflowsIpc(ipcMain, { workflowStore });
+registerWorkflowsIpc(ipcMain, { workflowStore, dialog, getWindow: () => window });
 
 controller = createSessionController({
   sessions,
@@ -405,7 +411,9 @@ ipcMain.handle('session:refresh-limits', (event, expected, contextId, id) => {
 });
 ipcMain.handle('agent:delete', (_, expected, contextId, id) => controller.deleteAgent(expected, contextId, id));
 ipcMain.handle('agent:resume', (_, options) => controller.resumeAgent(options));
-ipcMain.handle('session:prompt', (_, id, text, attachments, workflowId, selections = []) => controller.sendPrompt(id, text, attachments, workflowId, selections));
+ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId, selections = [], options) => {
+  await controller.sendPrompt(id, text, attachments, workflowId, selections, options);
+});
 ipcMain.handle('session:workflow', (_, id, runId, action, confirmed) => controller.controlWorkflow(id, runId, action, confirmed));
 ipcMain.handle('session:interrupt', (_, id) => controller.interrupt(id));
 async function prepareSessionTransfer(session, id) {
@@ -439,6 +447,7 @@ async function prepareSessionTransfer(session, id) {
 ipcMain.handle('session:model', (_, expected, contextId, id, options) => controller.changeSessionModel(expected, contextId, id, options));
 ipcMain.handle('session:provider', (_, expected, contextId, id, providerId) => controller.changeSessionProvider(expected, contextId, id, providerId));
 ipcMain.handle('session:remove-message', (_, id, messageId, recover) => controller.removeMessage(id, messageId, recover));
+ipcMain.handle('session:force-message', (_, id, messageId) => controller.forceMessage(id, messageId));
 ipcMain.handle('terminal:copy', (_, text) => {
   if (typeof text === 'string') clipboard.writeText(text);
 });
@@ -757,6 +766,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
     const save = identityTracker ? identityTracker.close().then(() => record.saveOutput()) : record.saveOutput();
     void save.then(() => complete(record.exitCode, report)).finally(resolveFinished);
     flushTerminal(id, record);
+    if (!record.attached) emitExit(id, record);
   });
   if (integrated) {
     let previewTimer;

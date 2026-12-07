@@ -92,8 +92,13 @@ export function ContextSwitcher({
 }) {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
+  const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const normalizedQuery = query.trim().toLocaleLowerCase('pt-BR');
+  const visibleGroups = normalizedQuery
+    ? groups.filter(group => group.name.toLocaleLowerCase('pt-BR').includes(normalizedQuery))
+    : groups;
 
   function cancel() {
     setCreating(false);
@@ -117,10 +122,16 @@ export function ContextSwitcher({
 
   return <section className="panel context-switcher" aria-label="Contextos do projeto">
     <div className="context-switcher-head">
-      <h2><Layers3 size={17}/> Contextos do projeto</h2>
-      <button type="button" className="context-action" onClick={() => creating ? cancel() : setCreating(true)} aria-expanded={creating} disabled={busy}>
-        <Plus size={15}/> Novo contexto
-      </button>
+      <h2><Layers3 size={17}/> Contextos do projeto <span className="context-count-badge">{groups.length}</span></h2>
+      <div className="context-switcher-tools">
+        {groups.length > 5 && <label className="context-filter">
+          <Search size={13} aria-hidden="true"/>
+          <input type="search" aria-label="Filtrar contextos" placeholder="Filtrar contextos…" value={query} onChange={event => setQuery(event.target.value)}/>
+        </label>}
+        <button type="button" className="context-action" onClick={() => creating ? cancel() : setCreating(true)} aria-expanded={creating} disabled={busy}>
+          <Plus size={15}/> Novo contexto
+        </button>
+      </div>
     </div>
     {creating && <form className="context-create" onSubmit={event => { event.preventDefault(); void submit(); }}>
       <label htmlFor="new-context">Nome do contexto</label>
@@ -130,14 +141,18 @@ export function ContextSwitcher({
       {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
     </form>}
     <div className="context-groups">
-      {groups.map(group => {
+      {visibleGroups.map(group => {
         const sessions = members.filter(member => member.contextId === group.id);
         const active = sessions.filter(member => member.exitCode === undefined).length;
         return <button key={group.id} type="button" aria-pressed={selected === group.id} onClick={() => select(group.id)}>
-          <span>{group.name}</span>
-          <small>{active ? active + ' em execução' : sessions.length ? sessions.length + ' encerradas' : 'Sem sessões abertas'}</small>
+          <span className="context-group-title">
+            {active > 0 && <i className="context-status-dot active" aria-hidden="true"/>}
+            <span>{group.name}</span>
+          </span>
+          <small className={active ? 'context-meta-active' : undefined}>{active ? active + ' em execução' : sessions.length ? sessions.length + ' encerradas' : 'Sem sessões abertas'}</small>
         </button>;
       })}
+      {normalizedQuery && visibleGroups.length === 0 && <p className="hint">Nenhum contexto corresponde à busca.</p>}
     </div>
   </section>;
 }
@@ -367,15 +382,19 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
       <button className="context-action" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={busy}>Editar contexto</button>
       <button className="context-action" onClick={() => setEditor({ kind: 'project', text: memory.projectNotes })} disabled={busy}>Editar projeto</button>
     </div> : <div className="memory-notes">
-      <div>
-        <h3>Este contexto</h3>
-        <p>{memory.notes || 'Registre o objetivo, decisões e próximos passos.'}</p>
-        <button className="context-action" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={busy}>Editar contexto</button>
+      <div className="memory-note-card">
+        <div className="memory-note-head">
+          <h3>Este contexto</h3>
+          <button className="context-action memory-edit-btn" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={busy}>Editar contexto</button>
+        </div>
+        <p className={memory.notes ? undefined : 'memory-note-empty'}>{memory.notes || 'Registre o objetivo, decisões e próximos passos.'}</p>
       </div>
-      <div>
-        <h3>Sobre o projeto</h3>
-        <p>{memory.projectNotes || 'Registre informações úteis para todos os contextos.'}</p>
-        <button className="context-action" onClick={() => setEditor({ kind: 'project', text: memory.projectNotes })} disabled={busy}>Editar projeto</button>
+      <div className="memory-note-card">
+        <div className="memory-note-head">
+          <h3>Sobre o projeto</h3>
+          <button className="context-action memory-edit-btn" onClick={() => setEditor({ kind: 'project', text: memory.projectNotes })} disabled={busy}>Editar projeto</button>
+        </div>
+        <p className={memory.projectNotes ? undefined : 'memory-note-empty'}>{memory.projectNotes || 'Registre informações úteis para todos os contextos.'}</p>
       </div>
     </div>}
     {editor?.kind === 'handoff' && <HandoffEditor key={editor.sessionId} project={project} contextId={memory.id} id={editor.sessionId}
@@ -383,6 +402,7 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
     {editor && editor.kind !== 'handoff' && <form className="memory-editor" onSubmit={event => { event.preventDefault(); void save(); }}>
       <label htmlFor={editorId}>{editor.kind === 'context' ? 'Memória do contexto' : 'Memória geral do projeto — revise e resuma antes de salvar'}</label>
       <textarea id={editorId} autoFocus maxLength={8000} value={editor.text} disabled={busy} onChange={event => setEditor({ ...editor, text: event.target.value })}/>
+      <p className="memory-char-count">{editor.text.length} / 8.000 caracteres</p>
       <div className="ui-actions">
         <button type="submit" className="primary ui-compact" disabled={busy}>{saving ? 'Salvando…' : 'Salvar memória'}</button>
         <button type="button" className="context-action" disabled={busy} onClick={() => { setEditor(null); setError(''); }}>Cancelar</button>
@@ -390,27 +410,33 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
       {error && <ErrorAlert>{error}</ErrorAlert>}
     </form>}
     <div className="context-runs">
-      <h3>Atividade recente</h3>
-      {memory.runs.length === 0 && <p>As tarefas e os repasses aparecem aqui quando uma sessão é iniciada.</p>}
-      {memory.runs.map(run => <details key={run.id} className="context-run">
-        <summary>
-          <strong>{run.mode === 'background-subagent' ? 'Subagente' : 'Orquestrador'} · {run.agent} · {run.task ? run.task.slice(0, 90) : 'Sessão interativa'}</strong>
-          <span className={run.live ? 'run-live' : ''}>{run.live ? 'Em execução' : run.interrupted ? 'Interrompido' : run.exitCode === undefined ? 'Sem encerramento registrado' : 'Saída ' + run.exitCode}</span>
-        </summary>
-        {run.task && <p>{run.task}</p>}
-        {run.parentId && <p>Orquestrador: {memory.agents.find(item => item.id === run.parentId)?.agent ?? run.parentId}</p>}
-        <p className="run-handoff">{run.handoff || run.result || 'Nenhum repasse registrado por este agente.'}</p>
-        <div className="ui-actions context-run-actions">
-          <button className="context-action" disabled={busy} onClick={() => {
-            setSummaryMessage(undefined);
-            setEditor({ kind: 'handoff', sessionId: run.id, text: run.handoff || run.result });
-          }}>Editar repasse</button>
-          <button className="context-action" disabled={busy} onClick={() => void prepareProjectSummary(run)}>
-            {preparing === run.id ? 'Preparando resumo…' : 'Preparar resumo para o projeto'}
-          </button>
-        </div>
-        {summaryMessage?.id === run.id && <p role="status">{summaryMessage.text}</p>}
-      </details>)}
+      <div className="context-runs-head">
+        <h3>Atividade recente</h3>
+        {memory.runs.length > 0 && <span className="context-count-badge">{memory.runs.length}</span>}
+      </div>
+      {memory.runs.length === 0 && <p className="memory-note-empty">As tarefas e os repasses aparecem aqui quando uma sessão é iniciada.</p>}
+      {memory.runs.map(run => {
+        const tone = run.live ? 'running' : run.interrupted ? 'warn' : run.exitCode === 0 ? 'done' : run.exitCode !== undefined ? 'error' : 'muted';
+        return <details key={run.id} className="context-run">
+          <summary>
+            <strong>{run.mode === 'background-subagent' ? 'Subagente' : 'Orquestrador'} · {run.agent} · {run.task ? run.task.slice(0, 90) : 'Sessão interativa'}</strong>
+            <span className={`run-status-pill ${tone}` + (run.live ? ' run-live' : '')}>{run.live ? 'Em execução' : run.interrupted ? 'Interrompido' : run.exitCode === undefined ? 'Sem encerramento registrado' : run.exitCode === 0 ? 'Concluído' : 'Saída ' + run.exitCode}</span>
+          </summary>
+          {run.task && <p>{run.task}</p>}
+          {run.parentId && <p>Orquestrador: {memory.agents.find(item => item.id === run.parentId)?.agent ?? run.parentId}</p>}
+          <p className="run-handoff">{run.handoff || run.result || 'Nenhum repasse registrado por este agente.'}</p>
+          <div className="ui-actions context-run-actions">
+            <button className="context-action" disabled={busy} onClick={() => {
+              setSummaryMessage(undefined);
+              setEditor({ kind: 'handoff', sessionId: run.id, text: run.handoff || run.result });
+            }}>Editar repasse</button>
+            <button className="context-action" disabled={busy} onClick={() => void prepareProjectSummary(run)}>
+              {preparing === run.id ? 'Preparando resumo…' : 'Preparar resumo para o projeto'}
+            </button>
+          </div>
+          {summaryMessage?.id === run.id && <p role="status">{summaryMessage.text}</p>}
+        </details>;
+      })}
     </div>
     <MemoryManager project={project} memory={memory}/>
   </section>;

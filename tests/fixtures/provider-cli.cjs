@@ -74,6 +74,23 @@ function run(prompt, resumed, images = []) {
     else send({ type: 'result', result: text });
   }
   if (!rpc) send(codex ? { type: 'thread.started', thread_id: threadId } : { type: 'system', subtype: 'init', session_id: threadId, model: resolvedModel() });
+  if (/^force-slow-turn$/m.test(prompt)) {
+    if (rpc) {
+      send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'slow-1', delta: 'slow-turn-started' } });
+    } else if (codex) {
+      send({ type: 'item.started', item: { id: 'slow-1', type: 'agent_message', text: 'slow-turn-started' } });
+    } else {
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'slow-turn-started' } } });
+    }
+    setTimeout(() => issue('slow-turn-finished-too-late'), 10000);
+    return;
+  }
+  if (/^force-urgent-turn(?:\s+(.*))?$/m.test(prompt)) {
+    const tag = prompt.match(/^force-urgent-turn(?:\s+(.*))?$/m)?.[1]?.trim();
+    issue(tag ? `Resposta urgente (${tag}) por ${name}` : `Resposta urgente por ${name}`);
+    return;
+  }
   if (/^chat-mcp-test$/m.test(prompt)) {
     void checkChatMcp(prompt).then(() => issue('Integração MCP verificada por ' + name), error => {
       console.error(error);
@@ -119,7 +136,14 @@ function run(prompt, resumed, images = []) {
     if (workflowAction === 'approve') issue('Revisão aprovada.\n' + 'x'.repeat(8500) + '\n{"workflowEvent":"approved"}');
     else if (workflowAction === 'changes') issue('Ajustes encontrados.\n{"workflowEvent":"changes"}');
     else if (workflowAction === 'invalid') issue('Resultado incorreto.\n{"workflowEvent":"unknown"}');
-    else issue('Workflow stage: ' + workflowAction);
+    else if (workflowAction === 'loop-continue') issue('Continuar loop.\n{"workflowEvent":"continuar"}');
+    else if (workflowAction === 'loop-stop-on-round') {
+      const round = Number(prompt.match(/rodada (\d+) de \d+/i)?.[1] ?? 1);
+      issue(round >= 2 ? 'Revisão concluída.\n{"workflowEvent":"encerrar"}' : 'Nova revisão pendente.\n{"workflowEvent":"continuar"}');
+    } else if (workflowAction === 'loop-fetch-pr') {
+      const round = prompt.match(/rodada (\d+) de \d+/i)?.[1] ?? '1';
+      issue(`Revisões do PR coletadas na rodada ${round}.`);
+    } else issue('Workflow stage: ' + workflowAction);
     return;
   }
   const usagePrompt = prompt.match(/(?:^|\n)usage-(first|second)$/);
@@ -323,7 +347,7 @@ function run(prompt, resumed, images = []) {
     return;
   }
   if (images.length) append({ images, prompt });
-  if (!prompt.includes('relato externo')) append(prompt.includes('PROJECT_RULE_MARKER') ? 'instructions-present' : 'instructions-missing');
+  if (!prompt.includes('relato externo')) append(prompt.includes('PROJECT_RULE_MARKER') || prompt.includes('instruções e AGENTS.md já enviados nesta conversa') ? 'instructions-present' : 'instructions-missing');
   if (prompt.includes('Skill multi teste A') && prompt.includes('Skill multi teste B')) append(prompt.includes('Papel: subagente') ? 'multi-skills-worker' : 'multi-skills-orchestrator');
   if (prompt.includes('Papel: subagente')) {
     append('worker');

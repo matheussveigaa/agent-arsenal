@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ShieldCheck } from 'lucide-react';
 import { ErrorAlert } from '../../shared/ui/ui';
 
 export type CliDiagnostic = { path: string | null; version: string | null; auth: 'authenticated' | 'unauthenticated' | 'unknown' };
@@ -25,15 +26,26 @@ export function CliDiagnostics({ driver }: { driver: string }) {
   }
 
   return <div className="cli-diagnostics">
-    <button type="button" className="context-action" disabled={loading} onClick={() => void check()}>{loading ? 'Verificando…' : 'Verificar CLI'}</button>
+    <div className="cli-diagnostics-bar">
+      <button type="button" className="context-action cli-diagnostics-btn" disabled={loading} onClick={() => void check()}>
+        <ShieldCheck size={13} aria-hidden="true"/> {loading ? 'Verificando…' : 'Verificar CLI'}
+      </button>
+      {result && result.path && (
+        <span className={'cli-auth-badge ' + (result.auth === 'authenticated' ? 'ok' : result.auth === 'unauthenticated' ? 'warn' : 'muted')}>
+          {result.auth === 'authenticated' ? 'Autenticado' : result.auth === 'unauthenticated' ? 'Login necessário' : 'Status indeterminado'}
+        </span>
+      )}
+    </div>
     <div role="status">
       {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
-      {result && (result.path ? <>
-        <p><code>{result.path}</code></p>
-        <p>{result.version ?? 'Versão indisponível'} · {result.auth === 'authenticated' ? 'Autenticado'
-          : result.auth === 'unauthenticated' ? <>Entre com <code>{login}</code> e verifique novamente.</>
-          : 'Autenticação indeterminada. Verifique se o CLI executa no terminal.'}</p>
-      </> : <p>Instale o {name}, confirme que ele está no PATH e reabra o Agent Arsenal.</p>)}
+      {result && <div className="cli-diagnostics-card">
+        {result.path ? <>
+          <p><code>{result.path}</code></p>
+          <p className="cli-diagnostics-meta">{result.version ?? 'Versão indisponível'} · {result.auth === 'authenticated' ? 'Autenticado'
+            : result.auth === 'unauthenticated' ? <>Entre com <code>{login}</code> e verifique novamente.</>
+            : 'Autenticação indeterminada. Verifique se o CLI executa no terminal.'}</p>
+        </> : <p>Instale o {name}, confirme que ele está no PATH e reabra o Agent Arsenal.</p>}
+      </div>}
     </div>
   </div>;
 }

@@ -78,7 +78,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await app.run('document.querySelector(".projects-menu > button").click()');
     await waitFor(() => app.run('document.querySelector(".projects summary")?.textContent.includes("ProjetoUI")'));
 
-    // 2. Orchestrator checkbox typography & label scoping
+    // 2. Central de agentes: KPIs, disclosures colapsáveis, dica de bloqueio, memória e checkbox .orchestrator-mode
     const checkboxStyle = await app.run(`(() => {
       const label = document.querySelector('.orchestrator-mode');
       const style = getComputedStyle(label);
@@ -86,7 +86,38 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     })()`);
     assert(checkboxStyle.fontSize >= 12, `fonte do checkbox .orchestrator-mode deve ser >= 12px (atual: ${checkboxStyle.fontSize}px)`);
 
-    // 3. Paridade entre Claude, Codex e Antigravity: toolbar flex, scroll-wrap, esforco PT-BR e cor neutra no MCP
+    await waitFor(() => app.run('document.querySelectorAll(".memory-note-card .memory-note-head").length === 2'));
+    const centerOverview = await app.run(`(() => ({
+      kpis: document.querySelectorAll('.workspace-summary .workspace-kpi').length,
+      providersText: document.querySelectorAll('.workspace-summary .workspace-kpi')[2]?.textContent ?? '',
+      harnesses: document.querySelectorAll('.harnesses .harness').length,
+      hasSkillsDisclosure: Boolean(document.querySelector('details.session-skills-disclosure')),
+      hasModelDisclosure: Boolean(document.querySelector('details.model-disclosure')),
+      hasMemoryCards: document.querySelectorAll('.memory-note-card .memory-note-head').length,
+      hasEmptyTree: Boolean(document.querySelector('.agent-tree-empty')),
+    }))()`);
+    assert.equal(centerOverview.kpis, 3, 'Central de agentes deve exibir 3 KPIs de resumo');
+    assert.match(centerOverview.providersText, /3\/3/, 'KPI de provedores deve contabilizar Claude, Codex e Antigravity');
+    assert.equal(centerOverview.harnesses, 3, 'Seletor de provedores deve listar os 3 provedores');
+    assert.equal(centerOverview.hasSkillsDisclosure, true, 'Skills devem estar em disclosure colapsável');
+    assert.equal(centerOverview.hasModelDisclosure, true, 'Modelo e esforço devem estar em disclosure colapsável');
+    assert.equal(centerOverview.hasMemoryCards, 2, 'MemoryPanel deve exibir 2 cards com cabeçalho de edição');
+    assert.equal(centerOverview.hasEmptyTree, true, 'AgentTree vazia deve exibir empty state estilizado');
+
+    // Verify blocked CTA hint in subagent mode without parent orchestrator
+    await app.run('document.querySelectorAll(".switch button")[1].click()');
+    await waitFor(() => app.run('Boolean(document.querySelector(".launch-blocked-hint"))'));
+    assert.match(await app.run('document.querySelector(".launch-blocked-hint").textContent'), /orquestrador/i,
+      'Dica contextual deve explicar motivo do botão bloqueado');
+    await app.run('document.querySelectorAll(".switch button")[0].click()');
+
+    // Verify memory editor char counter
+    await app.run('Array.from(document.querySelectorAll(".memory-edit-btn")).find(b => b.textContent.includes("Editar contexto")).click()');
+    await waitFor(() => app.run('Boolean(document.querySelector(".memory-char-count"))'));
+    assert.match(await app.run('document.querySelector(".memory-char-count").textContent'), /8\.000 caracteres/);
+    await app.run('Array.from(document.querySelectorAll(".memory-editor button")).find(b => b.textContent.includes("Cancelar")).click()');
+
+    // 3. Paridade entre Claude, Codex e Antigravity: toolbar flex, scroll-wrap, esforco PT-BR, cor neutra no MCP e AgentTree
     for (const [provider, label] of [
       ['claude', 'claude'],
       ['codex', 'codex'],
@@ -105,6 +136,11 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         const select = document.querySelector('.orchestrator-provider-picker select');
         return Boolean(select && select.value === ${JSON.stringify(provider)} && document.querySelector('.conversation-scroll-wrap'));
       })()`));
+
+      // Verify AgentTree shows provider icon, semantic running badge and filter controls
+      await waitFor(() => app.run(`Boolean(document.querySelector('.agent-tree .session-provider-icon.${provider}') && document.querySelector('.agent-tree .agent-status.tone-running'))`));
+      assert.equal(await app.run('document.querySelectorAll(".agent-tree-filters button").length'), 3,
+        `${provider}: AgentTree deve exibir filtros Todas / Em execução / Com repasse`);
 
       // Verify toolbar centers views in wide viewport
       const toolbarCentered = await app.run(`(() => {
@@ -139,19 +175,56 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await waitFor(() => app.run('Boolean(document.querySelector(".workflow-graph svg.workflow-edges"))'));
     assert.equal(await app.run('Boolean(document.querySelector(".workflow-graph canvas"))'), false, 'WorkflowGraph deve usar SVG em vez de canvas');
 
-    // Edit workflow name to make it dirty, then click "Novo workflow" and expect ConfirmDialog
+    // Edit workflow name to make it dirty, then click "Novo" and expect ConfirmDialog
     await app.run(`(() => {
-      const input = document.querySelector('.workflow-editor input');
+      const input = document.querySelector('.workflow-title-input');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
       setter.call(input, 'Fluxo alterado');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
-    await app.run('Array.from(document.querySelectorAll(".workflow-editor button")).find(b => b.textContent.includes("Novo workflow")).click()');
+    await app.run('document.querySelector(".workflow-new-btn").click()');
     await waitFor(() => app.run('Boolean(document.querySelector("dialog.ui-confirm"))'));
     const confirmTitle = await app.run('document.querySelector("dialog.ui-confirm h2")?.textContent.trim()');
     assert.equal(confirmTitle, 'Descartar alterações não salvas?', 'WorkflowEditor deve confirmar descarte de alterações');
     await app.run('Array.from(document.querySelectorAll("dialog.ui-confirm button")).find(b => b.textContent.includes("Cancelar")).click()');
     await waitFor(() => app.run('!document.querySelector("dialog.ui-confirm")'));
+
+    // 5. Workflows: loop interval input must be free text (not type="number") and always numeric
+    await app.run('Array.from(document.querySelectorAll(".workflow-inspector button")).find(b => b.textContent.includes("Adicionar conexão")).click()');
+    await waitFor(() => app.run('Boolean(document.querySelector(".workflow-transition-card"))'));
+    await app.run(`(() => {
+      const targetLabel = Array.from(document.querySelectorAll('.workflow-transition-card label')).find(l => l.textContent.includes('Ir para'));
+      const select = targetLabel.querySelector('select');
+      const selfOption = Array.from(select.options).find(o => o.textContent.includes('(esta etapa)'));
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(select, selfOption.value);
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitFor(() => app.run('Boolean(document.querySelector(".workflow-loop-fields"))'));
+    const delayMeta = await app.run(`(() => {
+      const label = Array.from(document.querySelectorAll('.workflow-loop-fields label')).find(l => l.textContent.includes('Intervalo (s)'));
+      const input = label?.querySelector('input');
+      return input ? { type: input.type, inputMode: input.inputMode, value: input.value } : null;
+    })()`);
+    assert.deepEqual(delayMeta, { type: 'text', inputMode: 'numeric', value: '' }, 'Intervalo (s) deve ser input de texto livre com inputMode numérico');
+
+    const typeDelay = raw => app.run(`(() => {
+      const label = Array.from(document.querySelectorAll('.workflow-loop-fields label')).find(l => l.textContent.includes('Intervalo (s)'));
+      const input = label.querySelector('input');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, ${JSON.stringify(raw)});
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return input.value;
+    })()`);
+
+    assert.equal(await typeDelay('abc45def'), '45', 'deve remover caracteres não numéricos');
+    assert.match(await app.run('document.querySelector(".workflow-outlet")?.textContent ?? ""'), /\(45s\)/, 'grafo deve refletir 45s');
+    assert.equal(await typeDelay(''), '', 'deve permitir apagar totalmente o campo');
+    assert.doesNotMatch(await app.run('document.querySelector(".workflow-outlet")?.textContent ?? ""'), /\(\d+s\)/, 'campo vazio remove intervalo do grafo');
+    assert.equal(await typeDelay('0'), '0', 'deve permitir digitar 0');
+    assert.equal(await typeDelay('05'), '5', 'deve normalizar zeros à esquerda ao continuar digitando');
+    assert.equal(await typeDelay('9999'), '3600', 'deve limitar intervalo máximo em 3600s');
+    assert.equal(await typeDelay('-12.3'), '123', 'deve manter apenas dígitos numéricos');
 
     console.log('Claude, Codex e Antigravity: melhorias de UI (shell, orquestrador, workflows) verificadas na interface.');
   } finally {

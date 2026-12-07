@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { ChevronRight } from 'lucide-react';
 import './session-models.css';
 
 export type HarnessModel = {
@@ -130,37 +131,59 @@ export function useSessionModels({ workspace, driver, binary, visible, subagent,
 
   function fields(disabled: boolean) {
     if (!workspace || !binary) return null;
-    return <fieldset className="model-fields" disabled={disabled}>
-      <legend>Modelo e esforço</legend>
-      {subagent && <div className="model-toolbar">
-        <label><input type="checkbox" checked={automatic}
-          onChange={event => savePreference(event.target.checked ? { ...preference, automatic: true } : value)}/> Selecionar pela tarefa</label>
-      </div>}
-      {loading ? <p role="status">Consultando modelos do harness…</p> : <>
-        <div className="model-inputs">
-          <label htmlFor="session-model">Modelo
-            {models.length ? <select id="session-model" className="session-skill" value={value.model ?? ''}
-              onChange={event => selectModel(event.target.value)}>
-              <option value="">Padrão do harness</option>
-              {models.filter(item => item.id !== 'default').map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
-            </select> : <input id="session-model" type="text" value={value.model ?? ''} maxLength={160}
-              placeholder="Padrão do harness" onChange={event => selectModel(event.target.value.trim())}/>}
-          </label>
-          {!!model?.efforts.length && <label htmlFor="session-effort">Esforço
-            <select id="session-effort" className="session-skill" value={value.effort ?? ''}
-              onChange={event => savePreference({ ...value, effort: event.target.value || undefined })}>
-              <option value="">{value.model && model.defaultEffort ? `Padrão (${levelLabels[model.defaultEffort]})` : 'Padrão'}</option>
-              {model.efforts.map(level => <option key={level} value={level}>{levelLabels[level] ?? level}</option>)}
-            </select>
-          </label>}
-        </div>
-        {suggestion && <p role="status">{suggestion.reason}</p>}
-        {!models.length && <div className="model-toolbar">
-          <p>Catálogo indisponível. Você pode usar o padrão ou informar um modelo pelo ID.</p>
-          <button type="button" className="context-action" onClick={refresh}>Tentar novamente</button>
-        </div>}
-      </>}
-    </fieldset>;
+    const activeModelLabel = value.model
+      ? (models.find(item => item.id === value.model)?.label ?? value.model)
+      : 'Padrão do harness';
+    const activeEffortLabel = value.effort ? (levelLabels[value.effort] ?? value.effort) : undefined;
+    const summaryText = loading
+      ? 'Consultando catálogo…'
+      : automatic
+        ? 'Automático pela tarefa'
+        : [activeModelLabel, activeEffortLabel].filter(Boolean).join(' · ');
+    const hasCustom = Boolean(!loading && (value.model || value.effort || automatic));
+
+    return <details className="launch-disclosure model-disclosure" open={Boolean(value.model || value.effort) || undefined}>
+      <summary>
+        <span className="launch-disclosure-title">
+          <ChevronRight size={14} className="launch-disclosure-chevron" aria-hidden="true"/>
+          Modelo e esforço
+        </span>
+        <span className={'launch-disclosure-summary' + (hasCustom ? ' has-value' : '')} title={summaryText}>{summaryText}</span>
+      </summary>
+      <div className="launch-disclosure-body">
+        <fieldset className="model-fields" disabled={disabled}>
+          <legend>Modelo e esforço</legend>
+          {subagent && <div className="model-toolbar">
+            <label><input type="checkbox" checked={automatic}
+              onChange={event => savePreference(event.target.checked ? { ...preference, automatic: true } : value)}/> Selecionar pela tarefa</label>
+          </div>}
+          {loading ? <p role="status">Consultando modelos do harness…</p> : <>
+            <div className="model-inputs">
+              <label htmlFor="session-model">Modelo
+                {models.length ? <select id="session-model" className="session-skill" value={value.model ?? ''}
+                  onChange={event => selectModel(event.target.value)}>
+                  <option value="">Padrão do harness</option>
+                  {models.filter(item => item.id !== 'default').map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+                </select> : <input id="session-model" type="text" value={value.model ?? ''} maxLength={160}
+                  placeholder="Padrão do harness" onChange={event => selectModel(event.target.value.trim())}/>}
+              </label>
+              {!!model?.efforts.length && <label htmlFor="session-effort">Esforço
+                <select id="session-effort" className="session-skill" value={value.effort ?? ''}
+                  onChange={event => savePreference({ ...value, effort: event.target.value || undefined })}>
+                  <option value="">{value.model && model.defaultEffort ? `Padrão (${levelLabels[model.defaultEffort]})` : 'Padrão'}</option>
+                  {model.efforts.map(level => <option key={level} value={level}>{levelLabels[level] ?? level}</option>)}
+                </select>
+              </label>}
+            </div>
+            {suggestion && <p role="status">{suggestion.reason}</p>}
+            {!models.length && <div className="model-toolbar">
+              <p>Catálogo indisponível. Você pode usar o padrão ou informar um modelo pelo ID.</p>
+              <button type="button" className="context-action" onClick={refresh}>Tentar novamente</button>
+            </div>}
+          </>}
+        </fieldset>
+      </div>
+    </details>;
   }
   return { fields, value, loading };
 }

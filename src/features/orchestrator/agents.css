@@ -1,34 +1,59 @@
-.agent-tree { padding: 16px 18px; margin-top: 18px; }
-.agent-tree-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 12px; }
+.agent-tree { padding: 18px 20px; margin-top: 16px; }
+.agent-tree-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; margin-bottom: 14px; }
+.agent-tree-title { display: grid; gap: 3px; }
 .agent-tree-heading h2 { display: flex; align-items: center; gap: 8px; margin: 0; }
 .agent-tree-heading svg, .agent-children > li > svg { color: #afd783; }
-.agent-tree-heading > span { color: #a7b4aa; font-size: 11px; }
-.agent-branch { border: 1px solid #38443c; border-radius: 8px; padding: 10px; margin-top: 9px; background: #1c2420; }
-.agent-root-label { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 9px; margin-bottom: 6px; }
-.agent-root-label > span, .agent-role { color: #bbceaa; font-size: 10px; font-weight: 650; }
-.agent-session-row { display: flex; align-items: center; gap: 6px; }
+.agent-tree-title > span { color: var(--text-muted); font-size: 11px; }
+.agent-tree-empty {
+  display: flex; align-items: center; gap: 12px;
+  padding: 14px 16px; border: 1px dashed #323d35; border-radius: var(--radius-md); background: #151a18;
+}
+.agent-tree-empty-icon {
+  width: 34px; height: 34px; flex: none; display: grid; place-items: center;
+  border-radius: 9px; border: 1px solid #324034; background: #1e2720; color: #b9e781;
+}
+.agent-tree-empty strong { display: block; font-size: 12px; color: var(--text-primary); }
+.agent-tree-empty p { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+.agent-tree-filter-empty { font-size: 12px; color: var(--text-muted); padding: 10px 2px; }
+.agent-branch { border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); padding: 11px 12px; margin-top: 10px; background: #151a18; }
+.agent-root-label { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 9px; margin-bottom: 7px; }
+.agent-root-label > span, .agent-role { color: #b7cca6; font-size: 10px; font-weight: 700; letter-spacing: .6px; text-transform: uppercase; }
+.agent-root-closed { font-size: 12px; color: var(--text-muted); padding: 4px 2px; }
+.agent-session-row { display: flex; align-items: center; gap: 7px; }
 .agent-session-row .agent-open { flex: 1; min-width: 0; }
 .session-delete {
   flex: none; display: grid; place-items: center; width: 32px; min-height: 32px;
-  padding: 0; border: 1px solid #684943; border-radius: 6px; color: #ffb8ae; background: #302522;
+  padding: 0; border: 1px solid #2f3733; border-radius: var(--radius-sm); color: var(--text-muted); background: #1a201d;
 }
-.session-delete:not(:disabled):hover { background: #49302b; }
+.session-delete:not(:disabled):is(:hover, :focus-visible) {
+  border-color: #7c4b44; color: #ffb8ae; background: #3b2623;
+}
 .session-delete:disabled { opacity: .45; }
 .agent-open {
-  display: flex; flex-wrap: wrap; width: 100%; align-items: center; gap: 4px 10px; text-align: left; border: 1px solid #354039;
-  color: #dfebde; background: #222c25; padding: 8px 10px; border-radius: 6px; font-size: 12px;
+  display: flex; flex-wrap: wrap; width: 100%; align-items: center; gap: 5px 10px; text-align: left; border: 1px solid #2d3631;
+  color: var(--text-primary); background: #1b221e; padding: 9px 11px; border-radius: var(--radius-md); font-size: 12px;
 }
-.agent-open[aria-pressed=true] { border-color: #9cc773; background: #303f2e; }
-.agent-open:hover { background: #2a392d; }
+.agent-open[aria-pressed=true] { border-color: #96c76c; background: #263425; box-shadow: 0 0 0 1px #96c76c26 inset; }
+.agent-open:hover { border-color: #46574a; background: #222d25; }
 .agent-session-details { flex: 1 1 140px; min-width: 0; }
-.agent-session-details strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.agent-open small { display: block; font-size: 11px; color: #a7b4aa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.agent-status { color: #adbaaf; font-size: 10px; white-space: nowrap; }
-.agent-status.running { color: #c3e697; }
-.agent-children { list-style: none; padding: 0 0 0 12px; margin: 6px 0 0 8px; border-left: 1px solid #4c624d; }
-.agent-children > li { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
+.agent-session-details strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.agent-open small { display: block; font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+.agent-status {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 8px; border-radius: 999px; border: 1px solid #353f38;
+  background: #1e2421; color: #adbaaf; font-size: 10px; font-weight: 600; white-space: nowrap;
+}
+.agent-status-dot { width: 6px; height: 6px; border-radius: 50%; background: #c3e697; box-shadow: 0 0 0 3px #c3e6972b; }
+.agent-status.tone-running, .agent-status.running { background: #1f3321; border-color: #497546; color: #c7f09f; }
+.agent-status.tone-handoff { background: #32291a; border-color: #6b532b; color: #f5d399; }
+.agent-status.tone-done { background: #1d2822; border-color: #354c3d; color: #b7d7c0; }
+.agent-status.tone-error { background: #372323; border-color: #704141; color: #f7bfb9; }
+.agent-status.tone-history { background: #1d2220; border-color: #323a36; color: #9aa79f; }
+.agent-children { list-style: none; padding: 0 0 0 13px; margin: 8px 0 0 8px; border-left: 1px solid #3f5542; }
+.agent-children > li { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .agent-children > li > div { flex: 1; min-width: 0; }
-.agent-role { display: block; margin: 0 0 3px 1px; }
-.session-provider-icon { flex: none; font-size: 15px; line-height: 1; }
+.agent-role { display: block; margin: 0 0 4px 1px; }
+.session-provider-icon { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; font-size: 15px; line-height: 1; }
 .session-provider-icon.claude { color: #d19b7e; }
 .session-provider-icon.codex { color: #b5d6ba; }
+.session-provider-icon.antigravity { color: #a8d5ff; }

@@ -5,7 +5,7 @@ const { accumulateProviderUsage } = require('../providers/usage.cjs');
 const { startWorker } = require('./worker-transport.cjs');
 const { approvalAdapter } = require('../providers/registry.cjs');
 const { openChatMcp, toolText } = require('./chat-mcp.cjs');
-const { workflowSummary, stepOutcome, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch } = require('./workflows.cjs');
+const { extractOrchestratorContext, workflowSummary, stepOutcome, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch, hasWorkflowLoop, stopWorkflowLoop } = require('./workflows.cjs');
 const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode, parseCavemanMode } = require('./caveman.cjs');
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
@@ -16,9 +16,15 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   let worker;
   const children = new Set();
   const stepSubagents = new Set();
+  const priorTurns = [];
   let waitingSubagents = [];
+  let waitingLoopDelay = 0;
+  let loopDelayCancel;
+  let workflowCancelRequested = false;
+  let workflowStopLoopRequested = false;
   const workers = () => [worker, ...children].filter(Boolean);
   const stopWorkers = () => {
+    loopDelayCancel?.('interrupted');
     workers().forEach(active => { active.resume(); active.kill(); });
     for (const child of stepSubagents) child.stop?.();
   };
@@ -38,7 +44,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     return {
       running, queued: queue.length, approvals: workers().flatMap(active => active.approvals()), questions: workers().flatMap(active => active.questions()),
       configuration, effective, changingModel, changingProvider: Boolean(providerChange), autonomous, cavemanMode,
-      workflow: workflowSummary(workflow, { waitingSubagents }),
+      workflow: workflowSummary(workflow, { waitingSubagents, waitingLoopDelay }),
       pendingMessages: queue.filter(turn => !turn.handoff && !turn.change && !turn.workflow && !turn.workflowControl).map(({ id, message, images }) =>
         ({ id, message, ...(images?.length ? { imageCount: images.length } : {}) })),
     };
@@ -54,6 +60,33 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   function workflowNotice(run, text) {
     const { name, step } = workflowSummary(run);
     activity('notice', `${name} · ${step} · ${text}`);
+  }
+
+  function waitLoopDelay(seconds, run) {
+    return new Promise(resolve => {
+      let remaining = seconds;
+      waitingLoopDelay = remaining;
+      events.emit('state');
+      workflowNotice(run, `Aguardando ${seconds}s para próxima rodada`);
+      let settled = false;
+      const done = reason => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        clearInterval(ticker);
+        waitingLoopDelay = 0;
+        loopDelayCancel = undefined;
+        events.emit('state');
+        resolve(reason);
+      };
+      const ticker = setInterval(() => {
+        remaining = Math.max(0, remaining - 1);
+        waitingLoopDelay = remaining;
+        events.emit('state');
+      }, 1000);
+      const timer = setTimeout(() => done('done'), seconds * 1000);
+      loopDelayCancel = done;
+    });
   }
 
   async function runWorkflowChild(run, step, settings) {
@@ -110,8 +143,20 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       let chatMcp;
       try {
         if (workflowControl === 'cancel') {
+          workflowCancelRequested = false;
+          workflowStopLoopRequested = false;
           await checkpoint(finishWorkflow(workflow, 'cancelled'));
           workflowNotice(workflow, 'Workflow cancelado');
+          continue;
+        }
+        if (workflowControl === 'stop-loop') {
+          workflowStopLoopRequested = false;
+          const stopped = stopWorkflowLoop(workflow);
+          if (stopped) {
+            await checkpoint(stopped);
+            workflowNotice(workflow, stopped.event || 'Loop encerrado pelo usuário');
+            if (stopped.status === 'ready') queue.unshift(workflowTurn(stopped, { continuation: true }));
+          }
           continue;
         }
         const settings = change?.configuration ?? configuration;
@@ -272,6 +317,9 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             const message = 'O turno terminou com código de saída ' + result.exitCode + '.';
             events.emit('data', '\r\n[' + message + ']\r\n');
             activity('error', message);
+          } else if (!activeWorkflow && result.report?.trim()) {
+            priorTurns.push({ kind: handoff ? 'handoff' : 'assistant', text: result.report.trim(), ...(source ? { source } : {}) });
+            if (priorTurns.length > 12) priorTurns.splice(0, priorTurns.length - 12);
           }
         }
       } catch (error) {
@@ -332,12 +380,49 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             }
           }
           if (mainStep) results.unshift({ step: mainStep, result, interrupted: mainInterrupted || (!dispatched && (interrupted || closing)), subagentReports, subagentHold });
-          const next = batch ? nextWorkflowBatch(activeWorkflow, results) : nextWorkflowStep(activeWorkflow, result, interrupted || closing, nativeId);
-          await checkpoint(next);
-          workflowNotice(activeWorkflow, next.status === 'interrupted' ? 'Etapa interrompida' : next.event);
-          if (next.status === 'ready') {
-            if (closing || interrupted) await checkpoint({ ...next, status: 'interrupted' });
-            else queue.unshift(workflowTurn(next, { continuation: true }));
+          if (workflowCancelRequested) {
+            workflowCancelRequested = false;
+            workflowStopLoopRequested = false;
+            await checkpoint(finishWorkflow(activeWorkflow, 'cancelled'));
+            workflowNotice(activeWorkflow, 'Workflow cancelado');
+          } else {
+            const runForNext = workflowStopLoopRequested ? { ...activeWorkflow, loopStopRequested: true } : activeWorkflow;
+            const next = batch ? nextWorkflowBatch(runForNext, results) : nextWorkflowStep(runForNext, result, interrupted || closing, nativeId);
+            workflowStopLoopRequested = Boolean(next.loopStopRequested);
+            await checkpoint(next);
+            workflowNotice(activeWorkflow, next.status === 'interrupted' ? 'Etapa interrompida' : next.event);
+            if (next.status === 'ready') {
+              if (closing || interrupted) {
+                if (workflowCancelRequested) {
+                  workflowCancelRequested = false;
+                  workflowStopLoopRequested = false;
+                  await checkpoint(finishWorkflow(next, 'cancelled'));
+                  workflowNotice(next, 'Workflow cancelado');
+                } else {
+                  await checkpoint({ ...next, status: 'interrupted', pendingDelaySeconds: undefined });
+                }
+              } else if (next.pendingDelaySeconds > 0) {
+                const waitReason = await waitLoopDelay(next.pendingDelaySeconds, next);
+                if (waitReason === 'cancel' || workflowCancelRequested) {
+                  workflowCancelRequested = false;
+                  workflowStopLoopRequested = false;
+                  await checkpoint(finishWorkflow(next, 'cancelled'));
+                  workflowNotice(next, 'Workflow cancelado');
+                } else if (waitReason === 'stop-loop') {
+                  workflowStopLoopRequested = false;
+                  const stopped = stopWorkflowLoop(next) ?? finishWorkflow(next, 'completed');
+                  await checkpoint(stopped);
+                  workflowNotice(next, stopped.event || 'Loop encerrado pelo usuário');
+                  if (stopped.status === 'ready') queue.unshift(workflowTurn(stopped, { continuation: true }));
+                } else if (waitReason === 'interrupted' || closing || interrupted) {
+                  await checkpoint({ ...next, status: 'interrupted', pendingDelaySeconds: undefined });
+                } else {
+                  queue.unshift(workflowTurn({ ...next, pendingDelaySeconds: undefined }, { continuation: true }));
+                }
+              } else {
+                queue.unshift(workflowTurn(next, { continuation: true }));
+              }
+            }
           }
         } catch (error) {
           workflow = { ...activeWorkflow, status: 'interrupted', uncertain: true, event: 'Falha ao salvar o resultado' };
@@ -364,7 +449,8 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   const unfinishedWorkflow = () => workflow && ['paused', 'failed', 'interrupted'].includes(workflow.status);
   function workflowTurn(run, flags = {}) {
     const step = run.steps.find(item => item.id === run.stepId);
-    return { ...flags, workflow: run, prompt: step.prompt, message: run.message,
+    const { prompt } = run.pending ? { prompt: step.prompt } : workflowInput(run, step);
+    return { ...flags, workflow: run, prompt, message: run.message,
       images: run.position === 1 ? run.images : [], label: `[${run.name} · ${step.name}]` };
   }
   function enqueueChange(next, message) {
@@ -381,23 +467,81 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     startWorkflow(run) {
       if (!canRunWorkflow()) throw new Error('Aguarde o chat ficar livre para iniciar o workflow.');
       if (unfinishedWorkflow()) throw new Error('Retome ou cancele o workflow anterior antes de iniciar outro.');
-      queue.push(workflowTurn(run, { initial: true }));
+      workflowCancelRequested = false;
+      workflowStopLoopRequested = false;
+      const enriched = run.pending && !run.orchestratorContext?.length && priorTurns.length
+        ? { ...run, orchestratorContext: extractOrchestratorContext(priorTurns) }
+        : run;
+      queue.push(workflowTurn(enriched, { initial: true }));
       void drain();
     },
     controlWorkflow(id, action, confirmed) {
-      if (!canRunWorkflow() || !unfinishedWorkflow() || workflow.id !== id) throw new Error('Este workflow não pode ser retomado ou cancelado agora.');
+      if (closing || !workflow || workflow.id !== id) throw new Error('Este workflow não pode ser retomado ou cancelado agora.');
       if (action === 'resume') {
+        if (!canRunWorkflow() || !unfinishedWorkflow()) throw new Error('Este workflow não pode ser retomado ou cancelado agora.');
         if (workflow.uncertain && confirmed !== true) throw new Error('Confirme a repetição da etapa com resultado incerto.');
+        workflowCancelRequested = false;
+        workflowStopLoopRequested = false;
         queue.push(workflowTurn(workflow));
-      } else if (action === 'cancel') queue.push({ workflowControl: 'cancel' });
-      else throw new Error('Ação inválida para o workflow.');
-      void drain();
+        void drain();
+      } else if (action === 'cancel') {
+        if (running && ['ready', 'running'].includes(workflow.status)) {
+          workflowCancelRequested = true;
+          if (loopDelayCancel) loopDelayCancel('cancel');
+          else {
+            interrupted = true;
+            stopWorkers();
+          }
+          return;
+        }
+        if (!canRunWorkflow() || !unfinishedWorkflow()) throw new Error('Este workflow não pode ser retomado ou cancelado agora.');
+        queue.push({ workflowControl: 'cancel' });
+        void drain();
+      } else if (action === 'stop-loop') {
+        if (!hasWorkflowLoop(workflow)) throw new Error('Este workflow não possui loop ativo.');
+        if (loopDelayCancel) {
+          loopDelayCancel('stop-loop');
+          return;
+        }
+        if (running && ['ready', 'running'].includes(workflow.status)) {
+          workflowStopLoopRequested = true;
+          workflow = { ...workflow, loopStopRequested: true };
+          events.emit('state');
+          workflowNotice(workflow, 'Encerramento do loop solicitado');
+          return;
+        }
+        if (!canRunWorkflow() || !unfinishedWorkflow()) throw new Error('Este workflow não pode encerrar o loop agora.');
+        queue.push({ workflowControl: 'stop-loop' });
+        void drain();
+      } else throw new Error('Ação inválida para o workflow.');
     },
-    push(turn) {
+    push(turn, options) {
+      const force = options === true || options?.force === true;
       if (closing || queue.length >= 32) return false;
-      queue.push({ ...turn, id: randomUUID() });
-      if (running) events.emit('state');
-      else void drain();
+      const entry = { ...turn, id: turn.id || randomUUID() };
+      if (force) queue.unshift(entry);
+      else queue.push(entry);
+      if (running) {
+        if (force && !interrupted) {
+          interrupted = true;
+          stopWorkers();
+        }
+        events.emit('state');
+      } else void drain();
+      return true;
+    },
+    forceMessage(id) {
+      const index = queue.findIndex(turn => !turn.handoff && !turn.change && !turn.workflow && !turn.workflowControl && turn.id === id);
+      if (closing || index < 0) return false;
+      const [entry] = queue.splice(index, 1);
+      queue.unshift(entry);
+      if (running) {
+        if (!interrupted) {
+          interrupted = true;
+          stopWorkers();
+        }
+        events.emit('state');
+      } else void drain();
       return true;
     },
     changeModel(configuration, prepare, save) {

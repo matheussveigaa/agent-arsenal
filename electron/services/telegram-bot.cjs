@@ -29,9 +29,10 @@ const BOT_COMMANDS = [
   { command: 'contexts', description: 'Listar e trocar de contexto' },
   { command: 'newcontext', description: 'Criar novo contexto' },
   { command: 'sessions', description: 'Listar e selecionar sessões' },
-  { command: 'new', description: 'Abrir novo chat integrado' },
+  { command: 'new', description: 'Abrir novo chat (escolher provedor, modelo e esforço)' },
   { command: 'resume', description: 'Retomar sessão vinculada' },
   { command: 'interrupt', description: 'Interromper turno em execução' },
+  { command: 'force', description: 'Forçar envio de mensagem interrompendo execução atual' },
   { command: 'stop', description: 'Encerrar sessão atual' },
   { command: 'delete', description: 'Excluir sessão vinculada' },
   { command: 'provider', description: 'Trocar provedor (Claude, Codex, Antigravity)' },
@@ -174,6 +175,8 @@ function createTelegramBotService({
   const postedApprovals = new Map(); // `${key}|${sessionId}|${requestId}` -> { chatId, threadId, messageId }
   const postedQuestions = new Map(); // `${key}|${sessionId}|${requestId}` -> { chatId, threadId, messageId, selected: Set<string>, multi: boolean, question }
   const syncingSessions = new Set(); // sessionId currently being auto-synced to forum
+  const telegramStoppingSessions = new Map(); // sessionId -> bindingKey initiating /stop
+  const telegramDeletingSessions = new Set(); // sessionId currently being deleted from Telegram
   let telegramLaunchDepth = 0;
   let lastForumSyncError = '';
 
@@ -441,7 +444,13 @@ function createTelegramBotService({
     };
   }
 
-  async function ensureActiveSession(key, { autoCreate = true, driverOverride = undefined, initialPrompt = '' } = {}) {
+  async function ensureActiveSession(key, {
+    autoCreate = true,
+    driverOverride = undefined,
+    model = undefined,
+    effort = undefined,
+    initialPrompt = '',
+  } = {}) {
     const resolved = await resolveBinding(key);
     if (!resolved.project) {
       throw new Error('Nenhum projeto selecionado no Agent Arsenal. Use /projects para escolher um.');
@@ -493,6 +502,8 @@ function createTelegramBotService({
       project: resolved.project,
       contextId: resolved.contextId,
       prompt: initialPrompt,
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
     }, { announce: true }));
 
     const info = controller.getSessionInfo(launched.id);
@@ -545,6 +556,28 @@ function createTelegramBotService({
     const suffix = `|${sessionId}`;
     for (const mapKey of autoApprovalNotices.keys()) {
       if (mapKey.endsWith(suffix)) autoApprovalNotices.delete(mapKey);
+    }
+  }
+
+  async function clearPendingInteractionsForSession(api, sessionId) {
+    for (const [mapKey, posted] of postedApprovals.entries()) {
+      const [, sessId] = mapKey.split('|');
+      if (sessId !== sessionId) continue;
+      postedApprovals.delete(mapKey);
+      try {
+        await api?.editMessageReplyMarkup(posted.chatId, posted.messageId, { reply_markup: undefined });
+      } catch {}
+    }
+    for (const [mapKey, posted] of postedQuestions.entries()) {
+      const [, sessId] = mapKey.split('|');
+      if (sessId !== sessionId) continue;
+      postedQuestions.delete(mapKey);
+      try {
+        await api?.editMessageReplyMarkup(posted.chatId, posted.messageId, { reply_markup: undefined });
+      } catch {}
+    }
+    for (const [bKey, pending] of awaitingQuestionText.entries()) {
+      if (pending?.sessionId === sessionId) awaitingQuestionText.delete(bKey);
     }
   }
 
@@ -845,12 +878,31 @@ function createTelegramBotService({
 
     if (event.type === 'exit' && event.id) {
       const bindings = await configStore.findBindingsBySession(event.id);
+      const stopInitiatorKey = telegramStoppingSessions.get(event.id);
+      const deletingFromTelegram = telegramDeletingSessions.has(event.id);
       clearAutoApprovalForSession(event.id);
+      await clearPendingInteractionsForSession(api, event.id);
       for (const binding of bindings) {
         const { chatId, threadId } = parseBindingKey(binding.key);
         clearStreamFor(binding.key, event.id);
+        if (deletingFromTelegram || stopInitiatorKey === binding.key) continue;
         await safeSendHtml(api, chatId, threadId, `⏹️ Sessão encerrada (código ${escapeHtml(event.exitCode ?? 0)}).`);
       }
+      return;
+    }
+
+    if (event.type === 'session-deleted' && event.id) {
+      clearAutoApprovalForSession(event.id);
+      await clearPendingInteractionsForSession(api, event.id);
+      if (telegramDeletingSessions.has(event.id)) return;
+      const bindings = await configStore.findBindingsBySession(event.id);
+      for (const binding of bindings) {
+        const { chatId, threadId } = parseBindingKey(binding.key);
+        clearStreamFor(binding.key, event.id);
+        await safeSendHtml(api, chatId, threadId, `🗑️ Sessão <code>${escapeHtml(event.id.slice(0, 8))}</code> excluída no desktop.`);
+      }
+      await configStore.deleteBindingsBySession(event.id);
+      deliveredCounts.delete(event.id);
     }
   }
 
@@ -892,7 +944,7 @@ function createTelegramBotService({
       return;
     }
 
-    if (event.id && ['conversation-changed', 'session-provider', 'session-error', 'exit'].includes(event.type)) {
+    if (event.id && ['conversation-changed', 'session-provider', 'session-error', 'exit', 'session-deleted'].includes(event.type)) {
       return enqueueSessionEvent(event.id, () => processSessionControllerEvent(event));
     }
   }
@@ -958,9 +1010,10 @@ function createTelegramBotService({
         '',
         '<b>Sessões</b>',
         '/sessions — listar/selecionar sessões',
-        '/new [provedor] [tarefa] — abrir novo chat integrado',
+        '/new [provedor] [tarefa] — abrir novo chat (escolhendo provedor, modelo e esforço)',
         '/resume [fresh] — retomar sessão vinculada',
         '/interrupt — interromper turno em execução',
+        '/force &lt;mensagem&gt; — interromper execução atual e enviar mensagem imediatamente',
         '/stop — encerrar sessão',
         '/delete — excluir sessão',
         '',
@@ -1168,6 +1221,285 @@ function createTelegramBotService({
       );
     });
 
+    function buildNewSessionProviderView({ key, project, contextId, initialPrompt = '', harnesses = [], sourceForumChatId = undefined }) {
+      const hasAnyAvailable = harnesses.some(h => h.path);
+      if (!hasAnyAvailable) {
+        throw new Error('Nenhum provedor (Claude, Codex ou Antigravity) está disponível nesta máquina.');
+      }
+      const kb = new InlineKeyboard();
+      for (const h of harnesses) {
+        const statusLabel = h.path ? '' : ' (indisponível)';
+        kb.text(`${h.name}${statusLabel}`.slice(0, 56), registerCallback({
+          action: 'new-pick-provider',
+          key,
+          project,
+          contextId,
+          driver: h.id,
+          available: Boolean(h.path),
+          initialPrompt,
+          sourceForumChatId,
+        })).row();
+      }
+      kb.text('Cancelar', registerCallback({ action: 'noop' }));
+      const lines = ['✨ <b>Nova sessão — 1/3 Provedor</b>'];
+      if (initialPrompt) {
+        lines.push(`Tarefa: <i>${escapeHtml(initialPrompt.slice(0, 120))}</i>`);
+      }
+      lines.push('', 'Escolha qual provedor deseja rodar:');
+      return { html: lines.join('\n'), reply_markup: kb };
+    }
+
+    function buildNewSessionEffortView({
+      key,
+      project,
+      contextId,
+      driver,
+      modelId,
+      modelLabel,
+      efforts,
+      defaultEffort,
+      initialPrompt = '',
+      backTarget = 'model',
+      catalogUnavailable = false,
+      sourceForumChatId = undefined,
+    }) {
+      const providerName = controller.drivers?.[driver]?.displayName || driver;
+      const targetModel = modelId === 'default' ? undefined : modelId;
+      const kb = new InlineKeyboard();
+      const defaultSuffix = defaultEffort ? ` (${formatEffortLabel(defaultEffort)})` : '';
+      kb.text(`Padrão${defaultSuffix}`.slice(0, 56), registerCallback({
+        action: 'new-pick-effort',
+        key,
+        project,
+        contextId,
+        driver,
+        model: targetModel,
+        effort: undefined,
+        initialPrompt,
+        sourceForumChatId,
+      })).row();
+
+      for (let i = 0; i < efforts.length; i += 2) {
+        for (const level of efforts.slice(i, i + 2)) {
+          kb.text(formatEffortLabel(level).slice(0, 28), registerCallback({
+            action: 'new-pick-effort',
+            key,
+            project,
+            contextId,
+            driver,
+            model: targetModel,
+            effort: level,
+            initialPrompt,
+            sourceForumChatId,
+          }));
+        }
+        kb.row();
+      }
+
+      if (backTarget === 'model') {
+        kb.text('⬅️ Voltar aos modelos', registerCallback({
+          action: 'new-pick-provider',
+          key,
+          project,
+          contextId,
+          driver,
+          available: true,
+          initialPrompt,
+          sourceForumChatId,
+        }));
+      } else if (backTarget === 'provider') {
+        kb.text('⬅️ Voltar aos provedores', registerCallback({
+          action: 'new-back-provider',
+          key,
+          project,
+          contextId,
+          initialPrompt,
+          sourceForumChatId,
+        }));
+      }
+      kb.text('Cancelar', registerCallback({ action: 'noop' }));
+
+      const lines = [
+        '✨ <b>Nova sessão — 3/3 Esforço</b>',
+        `🤖 Provedor: <b>${escapeHtml(providerName)}</b>`,
+        `🧠 Modelo: <code>${escapeHtml(modelLabel || modelId || 'padrão')}</code>`,
+      ];
+      if (initialPrompt) {
+        lines.push(`Tarefa: <i>${escapeHtml(initialPrompt.slice(0, 120))}</i>`);
+      }
+      if (catalogUnavailable) {
+        lines.push('', '<i>Catálogo de modelos indisponível no momento. Escolha o nível de esforço:</i>');
+      } else {
+        lines.push('', 'Escolha o nível de esforço desejado:');
+      }
+      return { html: lines.join('\n'), reply_markup: kb };
+    }
+
+    function buildNewSessionModelView({
+      key,
+      project,
+      contextId,
+      driver,
+      initialPrompt = '',
+      models = [],
+      showBackToProvider = true,
+      sourceForumChatId = undefined,
+    }) {
+      const providerName = controller.drivers?.[driver]?.displayName || driver;
+      if (!models.length) {
+        const fallbackEfforts = resolveModelEfforts(undefined, driver);
+        if (!fallbackEfforts.length) {
+          return { launchImmediately: true, model: undefined, effort: undefined };
+        }
+        return buildNewSessionEffortView({
+          key,
+          project,
+          contextId,
+          driver,
+          modelId: undefined,
+          modelLabel: 'padrão',
+          efforts: fallbackEfforts,
+          defaultEffort: undefined,
+          initialPrompt,
+          backTarget: showBackToProvider ? 'provider' : null,
+          catalogUnavailable: true,
+          sourceForumChatId,
+        });
+      }
+
+      const kb = new InlineKeyboard();
+      for (const item of models.slice(0, 15)) {
+        kb.text(`${item.label || item.id}`.slice(0, 56), registerCallback({
+          action: 'new-pick-model',
+          key,
+          project,
+          contextId,
+          driver,
+          model: item.id,
+          modelLabel: item.label || item.id,
+          efforts: Array.isArray(item.efforts) ? item.efforts : undefined,
+          defaultEffort: item.defaultEffort,
+          initialPrompt,
+          sourceForumChatId,
+        })).row();
+      }
+      if (showBackToProvider) {
+        kb.text('⬅️ Voltar aos provedores', registerCallback({
+          action: 'new-back-provider',
+          key,
+          project,
+          contextId,
+          initialPrompt,
+          sourceForumChatId,
+        }));
+      }
+      kb.text('Cancelar', registerCallback({ action: 'noop' }));
+
+      const lines = [
+        '✨ <b>Nova sessão — 2/3 Modelo</b>',
+        `🤖 Provedor: <b>${escapeHtml(providerName)}</b>`,
+      ];
+      if (initialPrompt) {
+        lines.push(`Tarefa: <i>${escapeHtml(initialPrompt.slice(0, 120))}</i>`);
+      }
+      lines.push('', 'Escolha qual modelo deseja rodar:');
+      return { html: lines.join('\n'), reply_markup: kb };
+    }
+
+    async function createAndStartNewSession({
+      api,
+      chat,
+      chatId,
+      threadId,
+      key,
+      project,
+      contextId,
+      driver,
+      model = undefined,
+      effort = undefined,
+      initialPrompt = '',
+      sourceForumChatId = undefined,
+      editCtx = null,
+    }) {
+      const snap = await controller.snapshot();
+      const availableDriver = snap.harnesses.find(h => h.id === driver && h.path)?.id;
+      if (!availableDriver) {
+        throw new Error('O provedor selecionado não está disponível nesta máquina.');
+      }
+
+      const resolvedForumChatId = await resolveForumChatId(chat);
+      const cfg = await configStore.getPublicConfig();
+      const forumChatId = resolvedForumChatId ?? (cfg.autoTopics !== false && Number.isInteger(sourceForumChatId) ? sourceForumChatId : null);
+      let topicError = '';
+      if (forumChatId) {
+        const contextName = await resolveContextName(project, contextId);
+        const driverName = controller.drivers?.[availableDriver]?.displayName || availableDriver;
+        const topicName = formatTopicName({
+          driverName,
+          title: initialPrompt,
+          contextName,
+          project,
+        });
+        let topic = null;
+        try {
+          topic = await createTopicBinding(api, forumChatId, {
+            project,
+            contextId,
+            sessionId: null,
+            topicName,
+          });
+          lastForumSyncError = '';
+        } catch (topicErr) {
+          topicError = formatTopicCreationError(topicErr);
+          console.warn('Telegram /new createForumTopic:', topicErr?.description || topicErr?.message || topicErr);
+        }
+        if (topic) {
+          const created = await ensureActiveSession(topic.key, {
+            autoCreate: true,
+            driverOverride: availableDriver,
+            model,
+            effort,
+            initialPrompt,
+          });
+          const indicator = formatSessionIndicator(created.session, controller.drivers);
+          await safeSendHtml(
+            api,
+            topic.chatId,
+            topic.threadId,
+            `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.\n${indicator}`,
+          );
+          const summaryHtml = `✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.\n${indicator}`;
+          if (editCtx) {
+            await editCtx.editMessageText(summaryHtml, { parse_mode: 'HTML' }).catch(() => {});
+          } else if (chatId !== topic.chatId || threadId !== topic.threadId) {
+            await safeSendHtml(api, chatId, threadId, summaryHtml);
+          }
+          return created;
+        }
+      }
+
+      // Clear current session binding so ensureActiveSession creates a fresh one
+      await configStore.setBinding(key, { project, contextId, sessionId: null });
+      const created = await ensureActiveSession(key, {
+        autoCreate: true,
+        driverOverride: availableDriver,
+        model,
+        effort,
+        initialPrompt,
+      });
+      const indicator = formatSessionIndicator(created.session, controller.drivers);
+      const fallbackWarning = topicError
+        ? `\n\n⚠️ Não foi possível criar o tópico automaticamente: ${escapeHtml(topicError)}`
+        : '';
+      const messageHtml = `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.\n${indicator}${fallbackWarning}`;
+      if (editCtx) {
+        await editCtx.editMessageText(messageHtml, { parse_mode: 'HTML' }).catch(() => {});
+      } else {
+        await safeSendHtml(api, chatId, threadId, messageHtml);
+      }
+      return created;
+    }
+
     instance.command('new', async ctx => {
       const threadId = normalizeThreadId(ctx.message?.message_thread_id);
       const key = bindingKey(ctx.chat.id, threadId);
@@ -1185,71 +1517,55 @@ function createTelegramBotService({
         if (!resolved.project) {
           throw new Error('Nenhum projeto selecionado no Agent Arsenal. Use /projects para escolher um.');
         }
-        const forumChatId = await resolveForumChatId(ctx.chat);
-        let topicError = '';
-        if (forumChatId) {
-          const cfg = await configStore.getPublicConfig();
-          const snap = await controller.snapshot();
-          const preferred = driverOverride || cfg.defaultDriver || 'claude';
-          const availableDriver = snap.harnesses.find(h => h.id === preferred && h.path)?.id
-            || snap.harnesses.find(h => h.path)?.id;
-          if (!availableDriver) {
-            throw new Error('Nenhum provedor (Claude, Codex ou Antigravity) está disponível nesta máquina.');
+        const snap = await controller.snapshot();
+        const sourceForumChatId = ctx.chat?.type === 'supergroup' && ctx.chat?.is_forum ? ctx.chat.id : undefined;
+
+        if (driverOverride) {
+          const harness = snap.harnesses.find(h => h.id === driverOverride && h.path);
+          if (!harness) {
+            throw new Error('O provedor selecionado não está disponível nesta máquina.');
           }
-          const contextName = await resolveContextName(resolved.project, resolved.contextId);
-          const driverName = controller.drivers?.[availableDriver]?.displayName || availableDriver;
-          const topicName = formatTopicName({
-            driverName,
-            title: initialPrompt,
-            contextName,
+          const models = await controller.harnessModels(resolved.project, driverOverride).catch(() => []);
+          const view = buildNewSessionModelView({
+            key,
             project: resolved.project,
+            contextId: resolved.contextId,
+            driver: driverOverride,
+            initialPrompt,
+            models,
+            showBackToProvider: true,
+            sourceForumChatId,
           });
-          let topic = null;
-          try {
-            topic = await createTopicBinding(ctx.api, forumChatId, {
+          if (view.launchImmediately) {
+            await createAndStartNewSession({
+              api: ctx.api,
+              chat: ctx.chat,
+              chatId: ctx.chat.id,
+              threadId,
+              key,
               project: resolved.project,
               contextId: resolved.contextId,
-              sessionId: null,
-              topicName,
+              driver: driverOverride,
+              model: view.model,
+              effort: view.effort,
+              initialPrompt,
+              sourceForumChatId,
             });
-            lastForumSyncError = '';
-          } catch (topicErr) {
-            topicError = formatTopicCreationError(topicErr);
-            console.warn('Telegram /new createForumTopic:', topicErr?.description || topicErr?.message || topicErr);
-          }
-          if (topic) {
-            const created = await ensureActiveSession(topic.key, { autoCreate: true, driverOverride: availableDriver, initialPrompt });
-            const indicator = formatSessionIndicator(created.session, controller.drivers);
-            await safeSendHtml(
-              ctx.api,
-              topic.chatId,
-              topic.threadId,
-              `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.\n${indicator}`,
-            );
-            if (ctx.chat.id !== topic.chatId || threadId !== topic.threadId) {
-              await safeSendHtml(
-                ctx.api,
-                ctx.chat.id,
-                threadId,
-                `✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.\n${indicator}`,
-              );
-            }
             return;
           }
+          await safeSendHtml(ctx.api, ctx.chat.id, threadId, view.html, { reply_markup: view.reply_markup });
+          return;
         }
-        // Clear current session binding so ensureActiveSession creates a fresh one
-        await configStore.setBinding(key, { project: resolved.project, contextId: resolved.contextId, sessionId: null });
-        const created = await ensureActiveSession(key, { autoCreate: true, driverOverride, initialPrompt });
-        const indicator = formatSessionIndicator(created.session, controller.drivers);
-        const fallbackWarning = topicError
-          ? `\n\n⚠️ Não foi possível criar o tópico automaticamente: ${escapeHtml(topicError)}`
-          : '';
-        await safeSendHtml(
-          ctx.api,
-          ctx.chat.id,
-          threadId,
-          `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.\n${indicator}${fallbackWarning}`,
-        );
+
+        const view = buildNewSessionProviderView({
+          key,
+          project: resolved.project,
+          contextId: resolved.contextId,
+          initialPrompt,
+          harnesses: snap.harnesses,
+          sourceForumChatId,
+        });
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, view.html, { reply_markup: view.reply_markup });
       } catch (error) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
       }
@@ -1297,19 +1613,75 @@ function createTelegramBotService({
       }
     });
 
+    instance.command('force', async ctx => {
+      const threadId = normalizeThreadId(ctx.message?.message_thread_id);
+      const key = bindingKey(ctx.chat.id, threadId);
+      const text = (
+        ctx.match
+        || ctx.message?.reply_to_message?.text
+        || ctx.message?.reply_to_message?.caption
+        || ''
+      ).trim();
+      if (!text) {
+        await safeSendHtml(
+          ctx.api,
+          ctx.chat.id,
+          threadId,
+          '⚠️ Informe a mensagem após <code>/force</code> (ou responda a uma mensagem com <code>/force</code>).',
+        );
+        return;
+      }
+      try {
+        const { sessionId, session } = await ensureActiveSession(key, { autoCreate: true });
+        const wasRunning = Boolean(controller.getSessionInfo(sessionId)?.state?.running);
+        const skills = pendingSkills.get(key) || [];
+        const workflow = pendingWorkflows.get(key);
+        await controller.sendPrompt(sessionId, text, [], workflow?.id, skills, { force: true });
+        pendingSkills.delete(key);
+        pendingWorkflows.delete(key);
+        if (wasRunning) {
+          await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⚡ Execução interrompida — enviando mensagem agora.');
+        }
+        if (threadId && session && !session.title) {
+          const bindings = await configStore.findBindingsBySession(sessionId);
+          await syncTopicName(ctx.api, session, bindings, text);
+        }
+      } catch (error) {
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+      }
+    });
+
     instance.command('stop', async ctx => {
-      const threadId = ctx.message?.message_thread_id;
+      const threadId = normalizeThreadId(ctx.message?.message_thread_id);
       const key = bindingKey(ctx.chat.id, threadId);
       const resolved = await resolveBinding(key);
       if (!resolved.sessionId) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, 'Nenhuma sessão vinculada.');
         return;
       }
+      const sessionId = resolved.sessionId;
+      telegramStoppingSessions.set(sessionId, key);
       try {
-        await controller.stop(resolved.sessionId);
+        if (typeof controller.closeSession === 'function') {
+          await controller.closeSession(sessionId, {
+            project: resolved.project,
+            contextId: resolved.contextId,
+            source: 'telegram',
+          });
+        } else {
+          await controller.stop(sessionId);
+        }
+        clearAutoApprovalForSession(sessionId);
+        clearStreamFor(key, sessionId);
+        await clearPendingInteractionsForSession(ctx.api, sessionId);
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⏹️ Sessão encerrada.');
       } catch (error) {
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+      } finally {
+        await (sessionEventQueues.get(sessionId) || Promise.resolve()).catch(() => {});
+        if (telegramStoppingSessions.get(sessionId) === key) {
+          telegramStoppingSessions.delete(sessionId);
+        }
       }
     });
 
@@ -1724,7 +2096,10 @@ function createTelegramBotService({
       const lines = ['📬 <b>Mensagens na fila:</b>'];
       pending.forEach((item, idx) => {
         lines.push(`${idx + 1}. ${escapeHtml((item.message || '(imagem)').slice(0, 80))}`);
-        kb.text(`❌ Remover #${idx + 1}`, registerCallback({ action: 'remove-queued', sessionId: session.id, messageId: item.id })).row();
+        kb
+          .text(`⚡ Forçar #${idx + 1}`, registerCallback({ action: 'force-queued', sessionId: session.id, messageId: item.id }))
+          .text(`❌ Remover #${idx + 1}`, registerCallback({ action: 'remove-queued', sessionId: session.id, messageId: item.id }))
+          .row();
       });
       await safeSendHtml(ctx.api, ctx.chat.id, threadId, lines.join('\n'), { reply_markup: kb });
     });
@@ -1842,61 +2217,154 @@ function createTelegramBotService({
           }
 
           case 'new-session': {
-            const forumChatId = await resolveForumChatId(ctx.callbackQuery?.message?.chat);
-            let topicError = '';
-            if (forumChatId) {
-              const cfg = await configStore.getPublicConfig();
-              const snap = await controller.snapshot();
-              const preferred = cfg.defaultDriver || 'claude';
-              const availableDriver = snap.harnesses.find(h => h.id === preferred && h.path)?.id
-                || snap.harnesses.find(h => h.path)?.id;
-              if (availableDriver) {
-                const contextName = await resolveContextName(payload.project, payload.contextId);
-                const driverName = controller.drivers?.[availableDriver]?.displayName || availableDriver;
-                const topicName = formatTopicName({ driverName, contextName, project: payload.project });
-                let topic = null;
-                try {
-                  topic = await createTopicBinding(ctx.api, forumChatId, {
-                    project: payload.project,
-                    contextId: payload.contextId,
-                    sessionId: null,
-                    topicName,
-                  });
-                  lastForumSyncError = '';
-                } catch (err) {
-                  topicError = formatTopicCreationError(err);
-                  console.warn('Telegram new-session createForumTopic:', err?.description || err?.message || err);
-                }
-                if (topic) {
-                  const created = await ensureActiveSession(topic.key, { autoCreate: true, driverOverride: availableDriver });
-                  const indicator = formatSessionIndicator(created.session, controller.drivers);
-                  await safeSendHtml(
-                    ctx.api,
-                    topic.chatId,
-                    topic.threadId,
-                    `✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> iniciada com <b>${escapeHtml(created.session.name)}</b>.\n${indicator}`,
-                  );
-                  await ctx.answerCallbackQuery({ text: 'Tópico e sessão criados!' });
-                  await ctx.editMessageText(`✨ Tópico <b>${escapeHtml(topic.topicName)}</b> criado com a sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code>.\n${indicator}`, { parse_mode: 'HTML' }).catch(() => {});
-                  break;
-                }
-              }
+            const snap = await controller.snapshot();
+            const msgChat = ctx.callbackQuery?.message?.chat;
+            const sourceForumChatId = msgChat?.type === 'supergroup' && msgChat?.is_forum ? msgChat.id : undefined;
+            const view = buildNewSessionProviderView({
+              key: payload.key,
+              project: payload.project,
+              contextId: payload.contextId,
+              initialPrompt: '',
+              harnesses: snap.harnesses,
+              sourceForumChatId,
+            });
+            await ctx.answerCallbackQuery({ text: 'Escolha o provedor.' });
+            await ctx.editMessageText(view.html, { parse_mode: 'HTML', reply_markup: view.reply_markup }).catch(() => {});
+            break;
+          }
+
+          case 'new-back-provider': {
+            const snap = await controller.snapshot();
+            const view = buildNewSessionProviderView({
+              key: payload.key,
+              project: payload.project,
+              contextId: payload.contextId,
+              initialPrompt: payload.initialPrompt || '',
+              harnesses: snap.harnesses,
+              sourceForumChatId: payload.sourceForumChatId,
+            });
+            await ctx.answerCallbackQuery({ text: 'Escolha o provedor.' });
+            await ctx.editMessageText(view.html, { parse_mode: 'HTML', reply_markup: view.reply_markup }).catch(() => {});
+            break;
+          }
+
+          case 'new-pick-provider': {
+            if (!payload.available) {
+              await ctx.answerCallbackQuery({ text: 'Este provedor não está disponível nesta máquina.', show_alert: true });
+              break;
             }
-            await configStore.setBinding(payload.key, { project: payload.project, contextId: payload.contextId, sessionId: null });
-            const created = await ensureActiveSession(payload.key, { autoCreate: true });
-            const indicator = formatSessionIndicator(created.session, controller.drivers);
-            const warning = topicError ? `\n\n⚠️ Não foi possível criar o tópico automaticamente: ${escapeHtml(topicError)}` : '';
-            await ctx.answerCallbackQuery({ text: 'Sessão criada!' });
-            await ctx.editMessageText(`✨ Nova sessão <code>${escapeHtml(created.sessionId.slice(0, 8))}</code> (${escapeHtml(created.session.name)}) iniciada.\n${indicator}${warning}`, { parse_mode: 'HTML' }).catch(() => {});
+            await ctx.answerCallbackQuery({ text: 'Carregando modelos...' }).catch(() => {});
+            const models = await controller.harnessModels(payload.project, payload.driver).catch(() => []);
+            const view = buildNewSessionModelView({
+              key: payload.key,
+              project: payload.project,
+              contextId: payload.contextId,
+              driver: payload.driver,
+              initialPrompt: payload.initialPrompt || '',
+              models,
+              showBackToProvider: true,
+              sourceForumChatId: payload.sourceForumChatId,
+            });
+            if (view.launchImmediately) {
+              const msg = ctx.callbackQuery?.message;
+              await createAndStartNewSession({
+                api: ctx.api,
+                chat: msg?.chat,
+                chatId: msg?.chat?.id,
+                threadId: normalizeThreadId(msg?.message_thread_id),
+                key: payload.key,
+                project: payload.project,
+                contextId: payload.contextId,
+                driver: payload.driver,
+                model: view.model,
+                effort: view.effort,
+                initialPrompt: payload.initialPrompt || '',
+                sourceForumChatId: payload.sourceForumChatId,
+                editCtx: ctx,
+              });
+              break;
+            }
+            await ctx.editMessageText(view.html, { parse_mode: 'HTML', reply_markup: view.reply_markup }).catch(() => {});
+            break;
+          }
+
+          case 'new-pick-model': {
+            const efforts = resolveModelEfforts({ efforts: payload.efforts }, payload.driver);
+            const targetModel = payload.model === 'default' ? undefined : payload.model;
+            if (!efforts.length) {
+              await ctx.answerCallbackQuery({ text: 'Iniciando sessão...' }).catch(() => {});
+              const msg = ctx.callbackQuery?.message;
+              await createAndStartNewSession({
+                api: ctx.api,
+                chat: msg?.chat,
+                chatId: msg?.chat?.id,
+                threadId: normalizeThreadId(msg?.message_thread_id),
+                key: payload.key,
+                project: payload.project,
+                contextId: payload.contextId,
+                driver: payload.driver,
+                model: targetModel,
+                effort: undefined,
+                initialPrompt: payload.initialPrompt || '',
+                sourceForumChatId: payload.sourceForumChatId,
+                editCtx: ctx,
+              });
+              break;
+            }
+            const view = buildNewSessionEffortView({
+              key: payload.key,
+              project: payload.project,
+              contextId: payload.contextId,
+              driver: payload.driver,
+              modelId: payload.model,
+              modelLabel: payload.modelLabel,
+              efforts,
+              defaultEffort: payload.defaultEffort,
+              initialPrompt: payload.initialPrompt || '',
+              backTarget: 'model',
+              sourceForumChatId: payload.sourceForumChatId,
+            });
+            await ctx.answerCallbackQuery({ text: 'Escolha o nível de esforço.' });
+            await ctx.editMessageText(view.html, { parse_mode: 'HTML', reply_markup: view.reply_markup }).catch(() => {});
+            break;
+          }
+
+          case 'new-pick-effort': {
+            await ctx.answerCallbackQuery({ text: 'Iniciando sessão...' }).catch(() => {});
+            const msg = ctx.callbackQuery?.message;
+            await createAndStartNewSession({
+              api: ctx.api,
+              chat: msg?.chat,
+              chatId: msg?.chat?.id,
+              threadId: normalizeThreadId(msg?.message_thread_id),
+              key: payload.key,
+              project: payload.project,
+              contextId: payload.contextId,
+              driver: payload.driver,
+              model: payload.model,
+              effort: payload.effort,
+              initialPrompt: payload.initialPrompt || '',
+              sourceForumChatId: payload.sourceForumChatId,
+              editCtx: ctx,
+            });
             break;
           }
 
           case 'delete-confirm':
-            await controller.deleteAgent(payload.project, payload.contextId, payload.sessionId);
-            await configStore.deleteBindingsBySession(payload.sessionId);
-            deliveredCounts.delete(payload.sessionId);
-            await ctx.answerCallbackQuery({ text: 'Sessão excluída.' });
-            await ctx.editMessageText(`🗑️ Sessão <code>${escapeHtml(payload.sessionId.slice(0, 8))}</code> excluída.`, { parse_mode: 'HTML' }).catch(() => {});
+            telegramDeletingSessions.add(payload.sessionId);
+            try {
+              await controller.deleteAgent(payload.project, payload.contextId, payload.sessionId);
+              await configStore.deleteBindingsBySession(payload.sessionId);
+              deliveredCounts.delete(payload.sessionId);
+              clearAutoApprovalForSession(payload.sessionId);
+              clearStreamFor(payload.key, payload.sessionId);
+              await clearPendingInteractionsForSession(ctx.api, payload.sessionId);
+              await ctx.answerCallbackQuery({ text: 'Sessão excluída.' });
+              await ctx.editMessageText(`🗑️ Sessão <code>${escapeHtml(payload.sessionId.slice(0, 8))}</code> excluída.`, { parse_mode: 'HTML' }).catch(() => {});
+            } finally {
+              await (sessionEventQueues.get(payload.sessionId) || Promise.resolve()).catch(() => {});
+              telegramDeletingSessions.delete(payload.sessionId);
+            }
             break;
 
           case 'change-provider': {
@@ -2080,6 +2548,12 @@ function createTelegramBotService({
             await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
             break;
 
+          case 'force-queued':
+            controller.forceMessage(payload.sessionId, payload.messageId);
+            await ctx.answerCallbackQuery({ text: 'Execução interrompida. Enviando mensagem agora!' });
+            await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+            break;
+
           case 'approval':
             controller.decideApproval(payload.project, payload.contextId, payload.sessionId, payload.requestId, payload.allowed, payload.remember);
             await ctx.answerCallbackQuery({ text: payload.allowed ? (payload.remember ? 'Sempre permitido!' : 'Permitido!') : 'Negado.' });
@@ -2204,12 +2678,28 @@ function createTelegramBotService({
       try {
         const dataUrl = await downloadTelegramImage(ctx.api, fileId, fallbackMime);
         const { sessionId, session } = await ensureActiveSession(key, { autoCreate: true });
+        const wasRunning = Boolean(controller.getSessionInfo(sessionId)?.state?.running);
         const skills = pendingSkills.get(key) || [];
         const workflow = pendingWorkflows.get(key);
+        const rawCaption = (ctx.message.caption || '').trim();
+        const forceMatch = rawCaption.match(/^\/force(?:@\S+)?(?:\s+([\s\S]*))?$/i);
+        const force = Boolean(forceMatch);
+        const caption = force ? (forceMatch[1] || '').trim() : rawCaption;
+        const messageId = await controller.sendPrompt(sessionId, caption, [dataUrl], workflow?.id, skills, force ? { force: true } : undefined);
         pendingSkills.delete(key);
         pendingWorkflows.delete(key);
-        const caption = (ctx.message.caption || '').trim();
-        await controller.sendPrompt(sessionId, caption, [dataUrl], workflow?.id, skills);
+        if (force && wasRunning) {
+          await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⚡ Execução interrompida — enviando imagem agora.');
+        } else if (!force && wasRunning && !workflow) {
+          const latestPending = controller.getSessionInfo(sessionId)?.state?.pendingMessages?.at(-1);
+          const queuedId = typeof messageId === 'string' ? messageId : latestPending?.id;
+          if (queuedId) {
+            const kb = new InlineKeyboard()
+              .text('⚡ Forçar envio agora', registerCallback({ action: 'force-queued', sessionId, messageId: queuedId }))
+              .text('❌ Remover da fila', registerCallback({ action: 'remove-queued', sessionId, messageId: queuedId }));
+            await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⏳ Mensagem adicionada à fila. Há uma execução em andamento.', { reply_markup: kb });
+          }
+        }
         if (threadId && caption && session && !session.title) {
           const bindings = await configStore.findBindingsBySession(sessionId);
           await syncTopicName(ctx.api, session, bindings, caption);
@@ -2253,11 +2743,22 @@ function createTelegramBotService({
 
       try {
         const { sessionId, session } = await ensureActiveSession(key, { autoCreate: true });
+        const wasRunning = Boolean(controller.getSessionInfo(sessionId)?.state?.running);
         const skills = pendingSkills.get(key) || [];
         const workflow = pendingWorkflows.get(key);
+        const messageId = await controller.sendPrompt(sessionId, text, [], workflow?.id, skills);
         pendingSkills.delete(key);
         pendingWorkflows.delete(key);
-        await controller.sendPrompt(sessionId, text, [], workflow?.id, skills);
+        if (wasRunning && !workflow) {
+          const latestPending = controller.getSessionInfo(sessionId)?.state?.pendingMessages?.at(-1);
+          const queuedId = typeof messageId === 'string' ? messageId : latestPending?.id;
+          if (queuedId) {
+            const kb = new InlineKeyboard()
+              .text('⚡ Forçar envio agora', registerCallback({ action: 'force-queued', sessionId, messageId: queuedId }))
+              .text('❌ Remover da fila', registerCallback({ action: 'remove-queued', sessionId, messageId: queuedId }));
+            await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⏳ Mensagem adicionada à fila. Há uma execução em andamento.', { reply_markup: kb });
+          }
+        }
         if (threadId && session && !session.title) {
           const bindings = await configStore.findBindingsBySession(sessionId);
           await syncTopicName(ctx.api, session, bindings, text);

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, GitBranch, LoaderCircle, MessageSquare, Terminal, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, GitBranch, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
@@ -420,6 +420,11 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
     }
     catch (failure) { setQueueError(failure instanceof Error ? failure.message : String(failure)); }
   }
+  async function forceMessage(id: string) {
+    setQueueError('');
+    try { await window.arsenal.forceMessage(session.id, id); }
+    catch (failure) { setQueueError(failure instanceof Error ? failure.message : String(failure)); }
+  }
   async function decide(request: string, allowed: boolean, remember = false) {
     setResponding(request);
     setApprovalError('');
@@ -532,6 +537,7 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       <summary>Mensagens aguardando envio ({pendingMessages.length})</summary>
       <ul>{pendingMessages.map(({ id, message, imageCount }) => <li key={id}>
         <span>{message}{imageCount ? ` [${imageCount} ${imageCount === 1 ? 'imagem anexada' : 'imagens anexadas'}]` : ''}</span>
+        <button type="button" onClick={() => void forceMessage(id)}>Forçar envio</button>
         <button type="button" onClick={() => void removeMessage(id)}>Remover da fila</button>
         <button type="button" disabled={!canRecover} title={!canRecover ? 'Esvazie o campo de mensagem para recuperar o item' : undefined}
           onClick={() => void removeMessage(id, true)}>Voltar ao rascunho</button>
@@ -700,7 +706,7 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
     }
   }
 
-  async function send(value = message) {
+  async function send(value = message, force = false) {
     if ((!value.trim() && !images.length) || sending || pasting || recovering || switching) return;
     const [, name, args] = value.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/) ?? [];
     const command = commands.find(command => command.name === name?.toLowerCase());
@@ -733,7 +739,7 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
     setSending(true);
     setError('');
     try {
-      await window.arsenal.sendPrompt(id, value, images, workflow, selectedSkills);
+      await window.arsenal.sendPrompt(id, value, images, workflow, selectedSkills, force ? { force: true } : undefined);
       setCanContinue(false);
       if (workflow) selectWorkflow();
       history.current = undefined;
@@ -828,6 +834,12 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
               void interrupt();
               return;
             }
+            if (running && event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey
+              && !sending && !recovering && !switching && !workflow) {
+              event.preventDefault();
+              void send(message, true);
+              return;
+            }
             if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || sending || recovering) return;
             if (matches.length && ['ArrowUp', 'ArrowDown', 'Tab', 'Enter'].includes(event.key)) {
               event.preventDefault();
@@ -896,6 +908,13 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
         <div className="orchestrator-composer-actions">
           <ConversationModel key={session.driver} session={session} conversation={conversation} openPanel={modelOpen} closePanel={closePanel} compact/>
           {running && <button type="button" className="orchestrator-stop" title="Interromper execução (Esc ou Ctrl+C)" onClick={() => void interrupt()}>Parar</button>}
+          {running && <button type="button" className="orchestrator-force-send"
+            aria-label="Forçar envio"
+            title={workflow ? 'Remova o workflow para forçar o envio' : 'Interromper execução atual e enviar agora (Ctrl+Enter)'}
+            disabled={sending || pasting || recovering || switching || Boolean(workflow) || (!message.trim() && !images.length)}
+            onClick={() => void send(message, true)}>
+            <Zap size={14}/> <span>Forçar</span>
+          </button>}
           <button type="submit" className="orchestrator-send" title={running ? 'Enviar para a fila' : 'Enviar mensagem'}
             disabled={sending || pasting || recovering || switching || (!message.trim() && !images.length)}>
             <ArrowUp size={16}/> <span>Enviar</span>

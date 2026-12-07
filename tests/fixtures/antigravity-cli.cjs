@@ -150,9 +150,23 @@ if (args.includes('-p')) {
           complete(rpcId, '');
         } else if (workflowAction === 'failure') {
           send({ jsonrpc: '2.0', id: rpcId, error: { code: -32000, message: 'Workflow failed' } });
+        } else if (workflowAction === 'loop-continue') {
+          complete(rpcId, 'Continuar loop.\n{"workflowEvent":"continuar"}');
+        } else if (workflowAction === 'loop-stop-on-round') {
+          const round = Number(text.match(/rodada (\d+) de \d+/i)?.[1] ?? 1);
+          complete(rpcId, round >= 2 ? 'Revisão concluída.\n{"workflowEvent":"encerrar"}' : 'Nova revisão pendente.\n{"workflowEvent":"continuar"}');
+        } else if (workflowAction === 'loop-fetch-pr') {
+          const round = text.match(/rodada (\d+) de \d+/i)?.[1] ?? '1';
+          complete(rpcId, `Revisões do PR coletadas na rodada ${round}.`);
         } else {
           complete(rpcId, 'Workflow stage: ' + workflowAction);
         }
+      } else if (/^force-slow-turn$/m.test(text)) {
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'slow-turn-started' } });
+        setTimeout(() => complete(rpcId, 'slow-turn-finished-too-late'), 10000);
+      } else if (/^force-urgent-turn(?:\s+(.*))?$/m.test(text)) {
+        const tag = text.match(/^force-urgent-turn(?:\s+(.*))?$/m)?.[1]?.trim();
+        complete(rpcId, tag ? `Resposta urgente (${tag}) por antigravity` : 'Resposta urgente por antigravity');
       } else if (/^chat-mcp-test$/m.test(text)) {
         const { tryChatMcp } = require('./chat-mcp-client.cjs');
         const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');

@@ -1,7 +1,7 @@
 import { GithubSkillsImport } from '../features/skills/github-skills';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, Circle, Code2, FileText, FolderOpen, GitFork, Layers3, Plus, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
+import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, ChevronRight, Circle, Code2, Cpu, FileText, FolderOpen, GitBranch, GitFork, Layers3, Plus, Search, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, type AgentSession as Session } from '../features/orchestrator/agents';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
 import { Projects, type ProjectItem } from '../features/projects/projects';
@@ -57,6 +57,7 @@ export function App() {
   const [integrated, setIntegrated] = useState(true);
   const [rawConversation, setRawConversation] = useState('');
   const [copiedHandoff, setCopiedHandoff] = useState('');
+  const [skillsQuery, setSkillsQuery] = useState('');
   const contexts = useContexts(snapshot.project, setError);
   const [selectedSkills, setSelectedSkills] = useState<Skill[]>([]);
   const sessionModels = useSessionModels({ workspace: snapshot.project, driver,
@@ -86,7 +87,76 @@ export function App() {
       if (event.type === 'workspace-changed') void refresh();
       if (event.type === 'session-launched' && event.session) {
         const session = event.session;
+        setDeletedSessions(previous => {
+          if (!previous.has(session.id)) return previous;
+          const next = new Set(previous);
+          next.delete(session.id);
+          return next;
+        });
+        setSnapshot(previous => previous.project === session.project && previous.hiddenTerminals.includes(session.id)
+          ? { ...previous, hiddenTerminals: previous.hiddenTerminals.filter(item => item !== session.id) }
+          : previous);
         setSessions(previous => [...previous.filter(item => item.id !== session.id), session]);
+      }
+      if (event.type === 'session-closed' && event.id) {
+        const { id, project } = event;
+        window.arsenal.detach(id);
+        setSessions(previous => previous.filter(item => item.id !== id));
+        setActive(previous => previous === id ? '' : previous);
+        setDrafts(previous => {
+          if (!(id in previous)) return previous;
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        });
+        setNotices(previous => {
+          if (!(id in previous)) return previous;
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        });
+        setPendingClose(previous => previous?.id === id ? undefined : previous);
+        setPendingMigration(previous => previous?.id === id ? undefined : previous);
+        setChatPanel(previous => previous?.id === id ? undefined : previous);
+        setHandoffDraft(previous => previous?.id === id ? undefined : previous);
+        setSnapshot(previous => {
+          if (!project || previous.project !== project || previous.hiddenTerminals.includes(id)) return previous;
+          return { ...previous, hiddenTerminals: [...previous.hiddenTerminals, id] };
+        });
+      }
+      if (event.type === 'session-deleted' && event.id) {
+        const { id, project } = event;
+        setDeletedSessions(previous => previous.has(id) ? previous : new Set([...previous, id]));
+        setSessions(previous => previous.filter(item => item.id !== id));
+        setActive(previous => previous === id ? '' : previous);
+        setDrafts(previous => {
+          if (!(id in previous)) return previous;
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        });
+        setNotices(previous => {
+          if (!(id in previous)) return previous;
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        });
+        setPendingClose(previous => previous?.id === id ? undefined : previous);
+        setPendingMigration(previous => previous?.id === id ? undefined : previous);
+        setPendingDelete(previous => previous?.session.id === id ? undefined : previous);
+        setChatPanel(previous => previous?.id === id ? undefined : previous);
+        setHandoffDraft(previous => previous?.id === id ? undefined : previous);
+        setSnapshot(previous => {
+          if (!project || previous.project !== project) return previous;
+          const hasHidden = previous.hiddenTerminals.includes(id);
+          const hasSelected = previous.selection.agentId === id;
+          if (!hasHidden && !hasSelected) return previous;
+          return {
+            ...previous,
+            hiddenTerminals: hasHidden ? previous.hiddenTerminals.filter(item => item !== id) : previous.hiddenTerminals,
+            selection: hasSelected ? { ...previous.selection, agentId: undefined } : previous.selection,
+          };
+        });
       }
       if (event.type === 'session-provider' && event.provider) {
         const { id, provider } = event;
@@ -445,29 +515,117 @@ export function App() {
     }
     setClosing(previous => previous.filter(id => !ids.has(id)));
   }
-  const launchForm = <section className="panel launch"><div className="panel-heading"><div><div className="section-kicker">01 / NOVA SESSÃO</div><h2>Inicie um agente</h2>{currentContext && <p className="terminal-context-name">Contexto: {currentContext.name}</p>}</div><div className="icon-box"><Plus size={18}/></div></div><label>HARNESS</label><div className="harnesses">{snapshot.harnesses.map(h => <button key={h.id} className={`harness ${driver === h.id ? 'chosen' : ''}`} onClick={() => setDriver(h.id)}><span className={`harness-logo ${h.id}`}>{providerIcons[h.id]}</span><span><strong>{h.name}</strong><small><i className={h.path ? 'available' : ''}/>{h.path ? 'Disponível' : 'Não encontrado'}</small></span>{driver === h.id && <CheckCircle2 size={16}/>}</button>)}</div><CliDiagnostics key={driver} driver={driver}/><label>TIPO DE SESSÃO</label><div className="switch"><button disabled={delegateModal} className={!subagent ? 'on' : ''} onClick={() => setSubagent(false)}>Orquestrador</button><button className={subagent ? 'on' : ''} onClick={() => setSubagent(true)}>Subagente</button></div>
-{subagent && <>
-  <label htmlFor="parent-agent">ORQUESTRADOR</label>
-  {orchestrators.length ? <select id="parent-agent" className="session-skill" value={selectedParent?.id} disabled={busy} onChange={event => setParentId(event.target.value)}>
-    {orchestrators.map(agent => <option key={agent.id} value={agent.id}>{agent.name} · {agent.task || agent.id.slice(0, 8)}</option>)}
-  </select> : <p>Abra um orquestrador neste contexto para criar um subagente.</p>}
-</>}
-{!subagent && <label className="orchestrator-mode">
-  <input type="checkbox" checked={integrated} disabled={busy} onChange={event => setIntegrated(event.target.checked)}/>
-  Orquestrador integrado
-</label>}
-{!subagent && <p className="hint">{integrated ? 'Recebe repasses automaticamente e processa as mensagens em fila.' : 'Terminal nativo com comandos do CLI e repasses disponíveis no histórico.'}</p>}
-<fieldset className="session-skills" disabled={busy}>
-  <legend>SKILLS (OPCIONAL)</legend>
-  <p>Selecione quantas precisar. As instruções seguem a ordem de seleção.</p>
-  {usableSkills.length > 0 || selectedSkills.length > 0 ? <div className="session-skills-list">
-    {usableSkills.map(skill => {
-      const position = selectedSkills.findIndex(item => item.id === skill.id && item.scope === skill.scope);
-      return <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked={position >= 0} onChange={() => setSelectedSkills(previous => position >= 0 ? previous.filter(item => item.id !== skill.id || item.scope !== skill.scope) : [...previous, skill])}/><span>{skill.name} ({skill.scope})</span>{position >= 0 && <small>{position + 1}</small>}</label>;
-    })}
-    {selectedSkills.filter(skill => !usableSkills.some(item => item.id === skill.id && item.scope === skill.scope)).map(skill => <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked onChange={() => setSelectedSkills(previous => previous.filter(item => item.id !== skill.id || item.scope !== skill.scope))}/><span>{skill.name} (indisponível — remova para continuar)</span></label>)}
-  </div> : <p className="hint">Nenhuma skill utilizável disponível neste workspace.</p>}
-</fieldset>{snapshot.project && <><label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label><textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/></>}{sessionModels.fields(busy)}<button className="primary" aria-busy={busy} disabled={busy || !snapshot.project || !currentContext || (subagent && (!selectedParent || sessionModels.loading)) || !snapshot.harnesses.some(h => h.id === driver && h.path) || selectedSkills.some(skill => !usableSkills.some(item => item.id === skill.id && item.scope === skill.scope)) || ((subagent || selectedSkills.length > 0) && !prompt.trim())} onClick={launch}>{busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? 'Iniciando...' : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}</button></section>;
+  const hasUnavailableSkill = selectedSkills.some(skill => !usableSkills.some(item => item.id === skill.id && item.scope === skill.scope));
+  const selectedHarnessAvailable = snapshot.harnesses.some(h => h.id === driver && h.path);
+  const filteredUsableSkills = skillsQuery.trim()
+    ? usableSkills.filter(skill => `${skill.name} ${skill.scope}`.toLocaleLowerCase('pt-BR').includes(skillsQuery.trim().toLocaleLowerCase('pt-BR')))
+    : usableSkills;
+  const launchDisabled = busy || !snapshot.project || !currentContext || (subagent && (!selectedParent || sessionModels.loading))
+    || !selectedHarnessAvailable || hasUnavailableSkill || ((subagent || selectedSkills.length > 0) && !prompt.trim());
+  const launchDisabledReason = busy ? '' : !snapshot.project ? 'Selecione um projeto para continuar.'
+    : !currentContext ? 'Selecione um contexto do projeto.'
+    : !selectedHarnessAvailable ? 'O CLI do provedor selecionado não foi encontrado no PATH.'
+    : subagent && !selectedParent ? 'Abra um orquestrador neste contexto para vincular um subagente.'
+    : subagent && sessionModels.loading ? 'Consultando catálogo de modelos do provedor…'
+    : hasUnavailableSkill ? 'Remova as skills indisponíveis para continuar.'
+    : (subagent || selectedSkills.length > 0) && !prompt.trim()
+      ? (subagent ? 'Descreva a tarefa para lançar o subagente.' : 'Descreva a tarefa para iniciar com skills selecionadas.')
+    : '';
+  const runningOrchestratorsCount = allContextSessionGroups.filter(group => group.root && isSessionRunning(group.root)).length;
+  const runningSubagentsCount = allContextSessionGroups.flatMap(group => group.children).filter(isSessionRunning).length;
+  const availableHarnesses = snapshot.harnesses.filter(item => item.path);
+
+  const launchForm = <section className="panel launch">
+    <div className="panel-heading">
+      <div>
+        <div className="section-kicker">01 / NOVA SESSÃO</div>
+        <h2>Inicie um agente</h2>
+        {currentContext && <p className="terminal-context-name">Contexto: {currentContext.name}</p>}
+      </div>
+      <div className="icon-box"><Plus size={18}/></div>
+    </div>
+    <div className="harnesses-head">
+      <label>PROVEDOR</label>
+    </div>
+    <div className="harnesses">
+      {snapshot.harnesses.map(h => <button key={h.id} type="button" className={`harness ${driver === h.id ? 'chosen' : ''}`} onClick={() => setDriver(h.id)}>
+        <span className={`harness-logo ${h.id}`}>{providerIcons[h.id]}</span>
+        <span><strong>{h.name}</strong><small><i className={h.path ? 'available' : ''}/>{h.path ? 'Disponível' : 'Não encontrado'}</small></span>
+        {driver === h.id && <CheckCircle2 size={16}/>}
+      </button>)}
+    </div>
+    <CliDiagnostics key={driver} driver={driver}/>
+    <label>TIPO DE SESSÃO</label>
+    <div className="switch">
+      <button type="button" disabled={delegateModal} className={!subagent ? 'on' : ''} onClick={() => setSubagent(false)}>Orquestrador</button>
+      <button type="button" className={subagent ? 'on' : ''} onClick={() => setSubagent(true)}>Subagente</button>
+    </div>
+    {subagent && <>
+      <label htmlFor="parent-agent">ORQUESTRADOR</label>
+      {orchestrators.length ? <select id="parent-agent" className="session-skill" value={selectedParent?.id} disabled={busy} onChange={event => setParentId(event.target.value)}>
+        {orchestrators.map(agent => <option key={agent.id} value={agent.id}>{agent.name} · {agent.task || agent.id.slice(0, 8)}</option>)}
+      </select> : <p className="hint">Abra um orquestrador neste contexto para criar um subagente.</p>}
+    </>}
+    {!subagent && <div className="orchestrator-mode-box">
+      <label className="orchestrator-mode">
+        <span className="orchestrator-mode-label">Orquestrador integrado</span>
+        <input type="checkbox" checked={integrated} disabled={busy} onChange={event => setIntegrated(event.target.checked)}/>
+      </label>
+      <p className="hint">{integrated ? 'Recebe repasses automaticamente e processa mensagens em fila.' : 'Terminal nativo com comandos do CLI e repasses disponíveis no histórico.'}</p>
+    </div>}
+    {snapshot.project && <>
+      <label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label>
+      <textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/>
+    </>}
+    <details className="launch-disclosure session-skills-disclosure" open={selectedSkills.length > 0 || undefined}>
+      <summary>
+        <span className="launch-disclosure-title">
+          <ChevronRight size={14} className="launch-disclosure-chevron" aria-hidden="true"/>
+          Skills (opcional)
+        </span>
+        <span className={'launch-disclosure-summary' + (selectedSkills.length ? ' has-value' : '')}>
+          {selectedSkills.length
+            ? `${selectedSkills.length} ${selectedSkills.length === 1 ? 'selecionada' : 'selecionadas'}`
+            : usableSkills.length ? `${usableSkills.length} disponíveis` : 'Nenhuma disponível'}
+        </span>
+      </summary>
+      <div className="launch-disclosure-body">
+        <fieldset className="session-skills" disabled={busy}>
+          <legend>SKILLS (OPCIONAL)</legend>
+          <p>Selecione quantas precisar. As instruções seguem a ordem de seleção.</p>
+          {selectedSkills.length > 0 && <div className="selected-skills-chips">
+            {selectedSkills.map((skill, idx) => {
+              const unavailable = !usableSkills.some(item => item.id === skill.id && item.scope === skill.scope);
+              return <span key={`${skill.scope}:${skill.id}`} className={'skill-chip' + (unavailable ? ' unavailable' : '')}>
+                <span>{idx + 1}. {skill.name}</span>
+                <button type="button" disabled={busy} aria-label={`Remover skill ${skill.name}`}
+                  onClick={() => setSelectedSkills(previous => previous.filter(item => item.id !== skill.id || item.scope !== skill.scope))}>
+                  <X size={12} aria-hidden="true"/>
+                </button>
+              </span>;
+            })}
+          </div>}
+          {usableSkills.length > 5 && <label className="skills-filter">
+            <Search size={13} aria-hidden="true"/>
+            <input type="search" aria-label="Filtrar skills" placeholder="Filtrar skills…" value={skillsQuery} onChange={e => setSkillsQuery(e.target.value)}/>
+          </label>}
+          {usableSkills.length > 0 || selectedSkills.length > 0 ? <div className="session-skills-list">
+            {filteredUsableSkills.map(skill => {
+              const position = selectedSkills.findIndex(item => item.id === skill.id && item.scope === skill.scope);
+              return <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked={position >= 0} onChange={() => setSelectedSkills(previous => position >= 0 ? previous.filter(item => item.id !== skill.id || item.scope !== skill.scope) : [...previous, skill])}/><span>{skill.name} ({skill.scope})</span>{position >= 0 && <small>{position + 1}</small>}</label>;
+            })}
+            {selectedSkills.filter(skill => !usableSkills.some(item => item.id === skill.id && item.scope === skill.scope)).map(skill => <label key={`${skill.scope}:${skill.id}`}><input type="checkbox" checked onChange={() => setSelectedSkills(previous => previous.filter(item => item.id !== skill.id || item.scope !== skill.scope))}/><span>{skill.name} (indisponível — remova para continuar)</span></label>)}
+            {skillsQuery.trim() && filteredUsableSkills.length === 0 && <p className="hint">Nenhuma skill corresponde à busca.</p>}
+          </div> : <p className="hint">Nenhuma skill utilizável disponível neste workspace.</p>}
+        </fieldset>
+      </div>
+    </details>
+    {sessionModels.fields(busy)}
+    <button className="primary" aria-busy={busy} disabled={launchDisabled} onClick={launch}>
+      {busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? 'Iniciando...' : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}
+    </button>
+    {launchDisabledReason && <p className="launch-blocked-hint" role="status">{launchDisabledReason}</p>}
+  </section>;
   return <div className="app"><aside className="sidebar"><div className="brand"><img className="brand-icon" src={brandIconUrl} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav aria-label="Espaço de trabalho">
     {navigation.map(({ id, label, Icon }) => <button key={id} type="button" className={page === id ? 'selected' : ''}
       aria-current={page === id ? 'page' : undefined} onClick={() => setPage(id)}><Icon size={18}/> {label}
@@ -489,6 +647,29 @@ export function App() {
       Esta pasta ainda não tem OpenSpec. Inicialize aqui se ela for a raiz do projeto.
     </EmptyState>}/> }
   <div hidden={page !== 'workspace'} className="workspace-view">
+    {snapshot.project && <section className="workspace-summary" aria-label="Resumo da central">
+      <div className="workspace-kpi">
+        <div className="workspace-kpi-icon"><TerminalSquare size={16} aria-hidden="true"/></div>
+        <div className="workspace-kpi-body">
+          <span className="workspace-kpi-label">Orquestradores</span>
+          <div className="workspace-kpi-value">{runningOrchestratorsCount}<span className="workspace-kpi-sub">em execução no contexto</span></div>
+        </div>
+      </div>
+      <div className="workspace-kpi">
+        <div className="workspace-kpi-icon"><GitBranch size={16} aria-hidden="true"/></div>
+        <div className="workspace-kpi-body">
+          <span className="workspace-kpi-label">Subagentes</span>
+          <div className="workspace-kpi-value">{runningSubagentsCount}<span className="workspace-kpi-sub">ativos vinculados</span></div>
+        </div>
+      </div>
+      <div className="workspace-kpi">
+        <div className="workspace-kpi-icon"><Cpu size={16} aria-hidden="true"/></div>
+        <div className="workspace-kpi-body">
+          <span className="workspace-kpi-label">Provedores</span>
+          <div className="workspace-kpi-value">{availableHarnesses.length}/{snapshot.harnesses.length}<span className="workspace-kpi-sub" title={availableHarnesses.map(h => h.name).join(', ')}>{availableHarnesses.length ? availableHarnesses.map(h => h.name).join(' · ') : 'Nenhum CLI detectado'}</span></div>
+        </div>
+      </div>
+    </section>}
     {snapshot.project && <ContextSwitcher key={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} create={async name => { const item = await contexts.create(name); if (item) { setActive(''); remember(item.id); } }} members={projectSessions}/>}
     {!snapshot.project && <ProjectRequired/>}
     <div className="dashboard">{snapshot.project && !delegateModal && launchForm}

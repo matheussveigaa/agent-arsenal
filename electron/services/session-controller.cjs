@@ -1,4 +1,5 @@
 const { EventEmitter } = require('node:events');
+const { randomUUID } = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const fs = require('node:fs');
@@ -180,6 +181,7 @@ function createSessionController(deps) {
         prompt: background ? previous.task : '',
       }, directory, contextStorage, { previous, fresh: options.fresh === true });
     });
+    await projectStore().setTerminalHidden?.(directory, session.id, false);
     if (announce) emit({ type: 'session-launched', session });
     emit({ type: 'session-opened', session, resumed: true });
     return session;
@@ -211,6 +213,7 @@ function createSessionController(deps) {
           sessions.delete(id);
         }
       });
+      emit({ type: 'session-deleted', id, project: expected, contextId });
     } catch (error) {
       if (session) session.discarded = false;
       throw error;
@@ -220,10 +223,14 @@ function createSessionController(deps) {
     }
   }
 
-  async function sendPrompt(id, text, attachments, workflowId, selections = []) {
+  async function sendPrompt(id, text, attachments, workflowId, selections = [], options = undefined) {
+    const force = options === true || options?.force === true;
     const session = sessions.get(id);
     if (!session?.handoffQueue || session.exited || session.stopping) {
       throw new Error('O orquestrador integrado foi encerrado.');
+    }
+    if (workflowId !== undefined && force) {
+      throw new Error('Não é possível forçar o envio junto com um workflow.');
     }
     const images = validateMessageImages(attachments);
     if (typeof text !== 'string' || (!text.trim() && !images.length) || text.length > 10000 || text.includes('\0')) {
@@ -239,7 +246,9 @@ function createSessionController(deps) {
     const cavemanMode = session.pty.state().cavemanMode ?? session.cavemanMode ?? DEFAULT_CAVEMAN_MODE;
     const buildPrompt = (task, step) => memory.buildContextPrompt(context, id, task, {
       instructions, limit: 16000, chatTools: step?.execution !== 'subagent', cavemanMode,
-      ...(step?.execution !== 'subagent' && session.promptSync ? { syncState: session.promptSync } : {}),
+      ...(step?.execution === 'subagent'
+        ? { parent: { id, name: session.name }, includeParentTask: false }
+        : session.promptSync ? { syncState: session.promptSync } : {}),
     });
     const message = memory.archiveOutput(text.trim());
     let workflow;
@@ -247,11 +256,13 @@ function createSessionController(deps) {
       const definition = (await workflowStore.list()).find(item => item.id === workflowId);
       if (!definition) throw new Error('O workflow selecionado não existe mais.');
       const catalog = definition.steps.some(step => step.kind === 'skill') ? await registry.load(session.directory) : [];
-      workflow = prepareWorkflow(definition, catalog, { request, message, images, buildPrompt });
+      const orchestratorHistory = session.conversation ? session.conversation.history() : [];
+      workflow = prepareWorkflow(definition, catalog, { request, message, images, buildPrompt, orchestratorHistory });
     }
     if (sessions.get(id) !== session || session.stopping || session.exited) {
       throw new Error('O orquestrador integrado foi encerrado.');
     }
+    let messageId;
     if (workflow) session.pty.startWorkflow(workflow);
     else {
       const { prompt, commit } = memory.buildContextPromptWithMeta(context, id, request, {
@@ -262,7 +273,11 @@ function createSessionController(deps) {
       }
       const imageLabel = images.length ? ` [${images.length} ${images.length === 1 ? 'imagem anexada' : 'imagens anexadas'}]` : '';
       const skills = selectedSkills.map(({ id: skillId, scope, name }) => ({ id: skillId, scope, name }));
-      if (!session.pty.push({ prompt, message, text, images, skills, label: '[Você] ' + message.replace(/\n/g, '\r\n') + imageLabel })) {
+      messageId = randomUUID();
+      if (!session.pty.push(
+        { id: messageId, prompt, message, text, images, skills, label: '[Você] ' + message.replace(/\n/g, '\r\n') + imageLabel },
+        force ? { force: true } : undefined,
+      )) {
         throw new Error('A fila de mensagens do orquestrador está cheia.');
       }
       commit();
@@ -273,6 +288,7 @@ function createSessionController(deps) {
         console.warn('Session title:', error.message);
       });
     }
+    return messageId;
   }
 
   function controlWorkflow(id, runId, action, confirmed) {
@@ -295,11 +311,43 @@ function createSessionController(deps) {
     return stopSession(sessions.get(id));
   }
 
+  async function closeSession(id, options = {}) {
+    if (!id) return;
+    const session = sessions.get(id);
+    const project = options.project || session?.directory || getProject();
+    const contextId = options.contextId || session?.contextId;
+    if (session) {
+      await stopSession(session);
+      await session.finished;
+      if (sessions.get(id) === session) {
+        clearTimeout(session.flushTimer);
+        sessions.delete(id);
+      }
+    }
+    if (project) {
+      await projectStore().setTerminalHidden?.(project, id, true);
+    }
+    emit({
+      type: 'session-closed',
+      id,
+      project,
+      contextId,
+      exitCode: session?.exitCode,
+      ...(options.source ? { source: options.source } : {}),
+    });
+  }
+
   function removeMessage(id, messageId, recover) {
     const session = sessions.get(id);
     const draft = session?.handoffQueue && !session.stopping && !session.exited && session.pty.removeMessage(messageId);
     if (!draft) throw new Error('A mensagem já saiu da fila.');
     if (recover === true) return draft;
+  }
+
+  function forceMessage(id, messageId) {
+    const session = sessions.get(id);
+    const forced = session?.handoffQueue && !session.stopping && !session.exited && session.pty.forceMessage?.(messageId);
+    if (!forced) throw new Error('A mensagem já saiu da fila.');
   }
 
   function decideApproval(expected, contextId, id, requestId, allowed, remember) {
@@ -469,7 +517,9 @@ function createSessionController(deps) {
     controlWorkflow,
     interrupt,
     stop,
+    closeSession,
     removeMessage,
+    forceMessage,
     decideApproval,
     setAutonomous,
     setCavemanMode,

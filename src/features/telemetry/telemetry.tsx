@@ -131,7 +131,8 @@ export function TelemetryView() {
 
   useEffect(() => {
     return window.arsenal.onEvent(event => {
-      if (event.type === 'context-changed' || event.type === 'workspace-changed' || event.type === 'session-launched' || event.type === 'exit') {
+      if (event.type === 'context-changed' || event.type === 'workspace-changed' || event.type === 'session-launched'
+        || event.type === 'session-closed' || event.type === 'session-deleted' || event.type === 'exit') {
         void load(true);
       }
     });

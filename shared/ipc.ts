@@ -216,6 +216,8 @@ export interface TelemetrySnapshot {
 export interface ArsenalEvent {
   type: string;
   id?: string;
+  project?: string;
+  contextId?: string;
   data?: string;
   text?: string;
   exitCode?: number;
@@ -285,7 +287,8 @@ export interface ArsenalApi {
   listWorkflows(): Promise<Workflow[]>;
   saveWorkflow(workflow: Workflow): Promise<Workflow[]>;
   removeWorkflow(id: string): Promise<Workflow[]>;
-  controlWorkflow(id: string, run: string, action: 'resume' | 'cancel', confirmed: boolean): Promise<void>;
+  exportWorkflow(workflow: Workflow): Promise<{ canceled: true } | { canceled: false; filePath: string }>;
+  controlWorkflow(id: string, run: string, action: 'resume' | 'cancel' | 'stop-loop', confirmed: boolean): Promise<void>;
 
   // Sessões, orquestrador e provedores
   launch(options: LaunchOptions): Promise<AgentSession>;
@@ -293,9 +296,10 @@ export interface ArsenalApi {
   deleteAgent(project: string, context: string, id: string): Promise<void>;
   readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>;
   readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>;
-  sendPrompt(id: string, text: string, images?: string[], workflow?: string, skills?: ChatSkillRef[]): Promise<void>;
+  sendPrompt(id: string, text: string, images?: string[], workflow?: string, skills?: ChatSkillRef[], options?: { force?: boolean }): Promise<void>;
   removeMessage(id: string, messageId: string): Promise<void>;
   recoverMessage(id: string, messageId: string): Promise<ComposerDraft>;
+  forceMessage(id: string, messageId: string): Promise<void>;
   interrupt(id: string): Promise<void>;
   stop(id: string): Promise<void>;
   decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>;

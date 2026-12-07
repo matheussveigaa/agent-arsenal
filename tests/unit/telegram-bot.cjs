@@ -105,7 +105,8 @@ function makeMessageUpdate(updateId, { chatId = 500, userId = 42, text, threadId
   return { update_id: updateId, message };
 }
 
-function makeCallbackUpdate(updateId, { chatId = 500, userId = 42, messageId = 101, data, threadId } = {}) {
+function makeCallbackUpdate(updateId, { chatId = 500, userId = 42, messageId = 101, data, threadId, isForum = false } = {}) {
+  const isGroup = Boolean(threadId || isForum);
   return {
     update_id: updateId,
     callback_query: {
@@ -116,12 +117,49 @@ function makeCallbackUpdate(updateId, { chatId = 500, userId = 42, messageId = 1
       message: {
         message_id: messageId,
         date: Math.floor(Date.now() / 1000),
-        chat: { id: chatId, type: threadId ? 'supergroup' : 'private' },
+        chat: {
+          id: chatId,
+          type: isGroup ? 'supergroup' : 'private',
+          ...(isForum ? { is_forum: true } : {}),
+        },
         ...(threadId ? { message_thread_id: threadId, is_topic_message: true } : {}),
         text: 'msg',
       },
     },
   };
+}
+
+async function completeNewWizard(bot, apiCalls, {
+  startUpdateId = 9000,
+  chatId = 500,
+  userId = 42,
+  threadId = undefined,
+  isForum = false,
+  providerLabel = undefined,
+  modelLabel = undefined,
+  effortLabel = 'Padrão',
+} = {}) {
+  let uid = startUpdateId;
+  const lastMarkupMsg = () => {
+    const sendsAndEdits = apiCalls.filter(c => (c.method === 'sendMessage' || c.method === 'editMessageText') && c.payload.reply_markup);
+    return sendsAndEdits.at(-1);
+  };
+  const clickButton = async matcher => {
+    const msg = lastMarkupMsg();
+    const btn = msg.payload.reply_markup.inline_keyboard.flat().find(matcher);
+    assert.ok(btn, `botão não encontrado na etapa do wizard: ${msg?.payload?.text}`);
+    uid += 1;
+    await bot.handleUpdate(makeCallbackUpdate(uid, { chatId, userId, threadId, isForum, data: btn.callback_data }));
+  };
+
+  if (providerLabel) {
+    await clickButton(b => b.text.includes(providerLabel));
+  }
+  await clickButton(modelLabel ? (b => b.text.includes(modelLabel)) : (b => !b.text.startsWith('⬅️') && b.text !== 'Cancelar'));
+  const maybeEffort = lastMarkupMsg();
+  if (maybeEffort?.payload?.text?.includes('3/3 Esforço')) {
+    await clickButton(b => b.text === effortLabel || (effortLabel === 'Padrão' && b.text.startsWith('Padrão')));
+  }
 }
 
 function createFakeController() {
@@ -184,7 +222,10 @@ function createFakeController() {
           approvals: [],
           questions: [],
           autonomous: false,
-          configuration: { model: 'default' },
+          configuration: {
+            model: opts.model ?? 'default',
+            ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
+          },
           pendingMessages: [],
         },
         preview: { drafts: [], tools: [] },
@@ -202,15 +243,31 @@ function createFakeController() {
       return existing;
     },
     deleteAgent: async (proj, ctxId, id) => { sessions.delete(id); calls.push(['deleteAgent', proj, ctxId, id]); },
-    sendPrompt: async (id, text, images, workflowId, skills) => {
-      calls.push(['sendPrompt', id, text, images, workflowId, skills]);
+    sendPrompt: async (id, text, images, workflowId, skills, options) => {
+      calls.push(['sendPrompt', id, text, images, workflowId, skills, options]);
       const s = sessions.get(id);
       s.history.push({ kind: 'user', text });
+      const msgId = `msg-${calls.length}`;
+      if (s.state.running && !options?.force) {
+        s.state.pendingMessages = [...(s.state.pendingMessages || []), { id: msgId, message: text }];
+      }
+      return msgId;
     },
     controlWorkflow: (id, runId, action, confirmed) => calls.push(['controlWorkflow', id, runId, action, confirmed]),
     interrupt: id => calls.push(['interrupt', id]),
     stop: async id => { const s = sessions.get(id); if (s) s.exited = true; calls.push(['stop', id]); },
+    closeSession: async (id, opts = {}) => {
+      const s = sessions.get(id);
+      if (s) {
+        s.exited = true;
+        controller.emit({ type: 'exit', id, exitCode: 0 });
+        sessions.delete(id);
+      }
+      calls.push(['closeSession', id, opts]);
+      controller.emit({ type: 'session-closed', id, project: opts.project || s?.project, contextId: opts.contextId || s?.contextId, source: opts.source });
+    },
     removeMessage: (id, msgId) => calls.push(['removeMessage', id, msgId]),
+    forceMessage: (id, msgId) => calls.push(['forceMessage', id, msgId]),
     decideApproval: (proj, ctxId, id, reqId, allowed, remember) => {
       calls.push(['decideApproval', id, reqId, allowed, remember]);
       const s = sessions.get(id);
@@ -418,13 +475,17 @@ test('telegram-bot cria, renomeia e sincroniza tópicos automaticamente (/setfor
   assert.equal(cfgAfterSet.forumChatTitle, 'Arsenal Tópicos');
   assert.equal(cfgAfterSet.autoTopics, true);
 
-  // 2. /new no chat privado cria tópico automaticamente no grupo fórum e vincula a nova sessão
+  // 2. /new no chat privado passa pela seleção de modelo e esforço e cria tópico automaticamente no grupo fórum
   await bot.handleUpdate(makeMessageUpdate(3, { chatId: 500, userId: 42, text: '/new codex Refatorar API' }));
+  assert.equal(sessions.size, 0, 'sessão não deve iniciar antes da escolha de modelo e esforço');
+  await completeNewWizard(bot, apiCalls, { startUpdateId: 30, chatId: 500, userId: 42, modelLabel: 'GPT Main', effortLabel: 'Médio' });
   const topicCall1 = apiCalls.find(c => c.method === 'createForumTopic' && c.payload.chat_id === -100777);
   assert.ok(topicCall1);
   assert.equal(topicCall1.payload.name, 'Codex · Refatorar API');
   const sess1 = [...sessions.values()][0];
   assert.equal(sess1.driver, 'codex');
+  assert.equal(sess1.state.configuration.model, 'gpt-main');
+  assert.equal(sess1.state.configuration.effort, 'medium');
   const binding1 = await configStore.getBinding('-100777:501');
   assert.equal(binding1.sessionId, sess1.id);
 
@@ -539,10 +600,19 @@ test('telegram-bot normaliza tópico General (threadId 1), valida permissão can
     isForum: true,
     chatTitle: 'Arsenal_local',
   }));
-  const fallbackMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  await completeNewWizard(bot, apiCalls, {
+    startUpdateId: 20,
+    chatId: -100888,
+    threadId: 1,
+    isForum: true,
+    userId: 42,
+    providerLabel: 'Antigravity',
+    modelLabel: 'Model A',
+    effortLabel: 'Padrão',
+  });
+  const fallbackMsg = apiCalls.filter(c => c.method === 'editMessageText').at(-1);
   assert.ok(fallbackMsg.payload.text.includes('Não foi possível criar o tópico automaticamente'));
   assert.ok(fallbackMsg.payload.text.includes('Gerenciar tópicos'));
-  assert.equal(fallbackMsg.payload.message_thread_id, undefined);
 
   // 3. Sessão do desktop com falha de createForumTopic avisa no grupo em vez de falhar silenciosamente
   const desktopSessFail = await controller.launch({
@@ -580,6 +650,16 @@ test('telegram-bot normaliza tópico General (threadId 1), valida permissão can
     isForum: true,
     chatTitle: 'Arsenal_local',
   }));
+  await completeNewWizard(bot, apiCalls, {
+    startUpdateId: 40,
+    chatId: -100888,
+    threadId: 1,
+    isForum: true,
+    userId: 42,
+    providerLabel: 'Antigravity',
+    modelLabel: 'Model A',
+    effortLabel: 'Padrão',
+  });
   assert.equal(sessions.size, sessionsBefore + 1);
   const createdTopic = apiCalls.filter(c => c.method === 'createForumTopic').at(-1);
   assert.equal(createdTopic.payload.chat_id, -100888);
@@ -587,7 +667,7 @@ test('telegram-bot normaliza tópico General (threadId 1), valida permissão can
   const topicBinding = await configStore.getBinding('-100888:501');
   assert.ok(topicBinding?.sessionId);
   assert.ok(apiCalls.some(c => c.method === 'sendMessage' && c.payload.message_thread_id === 501 && c.payload.text.includes('Nova sessão')));
-  const generalConfirm = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.message_thread_id === undefined).at(-1);
+  const generalConfirm = apiCalls.filter(c => c.method === 'editMessageText').at(-1);
   assert.ok(generalConfirm.payload.text.includes('Tópico'));
 });
 
@@ -697,6 +777,7 @@ test('telegram-bot exibe opções inline para question.prompts (seleção única
   t.after(() => service.stop());
 
   await bot.handleUpdate(makeMessageUpdate(1, { chatId: 500, userId: 42, text: '/new antigravity' }));
+  await completeNewWizard(bot, apiCalls, { startUpdateId: 10, chatId: 500, userId: 42, modelLabel: 'Model A', effortLabel: 'Padrão' });
   const sess = [...sessions.values()][0];
 
   // 1. Pergunta no formato canônico `prompts` com 2 etapas (1ª única, 2ª múltipla)
@@ -781,12 +862,13 @@ test('telegram-bot permite selecionar modelo + esforço em etapas, alterar apena
   const bot = await service.start({ polling: false });
   t.after(() => service.stop());
 
-  // 1. /new exibe indicador de provedor, modelo e esforço
+  // 1. /new exibe seleção antes de criar sessão e inicia com indicador de provedor, modelo e esforço
   await bot.handleUpdate(makeMessageUpdate(1, { chatId: 500, userId: 42, text: '/new claude' }));
+  await completeNewWizard(bot, apiCalls, { startUpdateId: 100, chatId: 500, userId: 42, modelLabel: 'Model A', effortLabel: 'Padrão' });
   const sess = [...sessions.values()][0];
-  const newMsg = apiCalls.filter(c => c.method === 'sendMessage').at(-1);
+  const newMsg = apiCalls.filter(c => c.method === 'editMessageText').at(-1);
   assert.ok(newMsg.payload.text.includes('Claude Code'));
-  assert.ok(newMsg.payload.text.includes('padrão'));
+  assert.ok(newMsg.payload.text.includes('model-a'));
   assert.ok(newMsg.payload.text.includes('Esforço: <b>Padrão</b>'));
 
   // 2. /model exibe indicador atual, modelos e botão para alterar apenas o esforço
@@ -875,4 +957,248 @@ test('telegram-bot permite selecionar modelo + esforço em etapas, alterar apena
   assert.ok(noEffortBtn);
   await bot.handleUpdate(makeCallbackUpdate(13, { chatId: 500, userId: 42, data: noEffortBtn.callback_data }));
   assert.deepEqual(ctrlCalls.filter(c => c[0] === 'changeSessionModel').at(-1)[2], { model: 'model-no-effort', effort: undefined });
+});
+
+test('telegram-bot /new exige escolha de provedor, modelo e esforço antes de iniciar a sessão (com voltar, cancelar e /sessions)', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'arsenal-tg-new-wizard-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const configStore = createTelegramConfigStore(dir);
+  await configStore.updateConfig({ enabled: true, token: '888:new-wizard', defaultDriver: 'claude' });
+  await configStore.addUser({ id: 42, username: 'dev', name: 'Dev' });
+
+  const { controller, sessions, calls: ctrlCalls } = createFakeController();
+  const apiCalls = [];
+  const service = createTelegramBotService({
+    configStore,
+    controller,
+    createBot: createMockBotFactory(apiCalls),
+    streamThrottleMs: 0,
+  });
+  const bot = await service.start({ polling: false });
+  t.after(() => service.stop());
+
+  // 1. /new sem argumentos exibe etapa 1/3 (Provedor) e NÃO cria sessão ainda
+  await bot.handleUpdate(makeMessageUpdate(1, { chatId: 500, userId: 42, text: '/new' }));
+  assert.equal(sessions.size, 0);
+  const step1Msg = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+  assert.ok(step1Msg.payload.text.includes('1/3 Provedor'));
+  const step1Btns = step1Msg.payload.reply_markup.inline_keyboard.flat();
+  assert.ok(step1Btns.some(b => b.text.includes('Claude Code')));
+  assert.ok(step1Btns.some(b => b.text.includes('Codex')));
+  assert.ok(step1Btns.some(b => b.text.includes('Antigravity')));
+
+  // 2. Selecionar Codex abre etapa 2/3 (Modelo) sem criar sessão
+  const codexBtn = step1Btns.find(b => b.text.includes('Codex'));
+  await bot.handleUpdate(makeCallbackUpdate(2, { chatId: 500, userId: 42, data: codexBtn.callback_data }));
+  assert.equal(sessions.size, 0);
+  const step2Msg = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  assert.ok(step2Msg.payload.text.includes('2/3 Modelo'));
+  assert.ok(step2Msg.payload.text.includes('Codex'));
+  const step2Btns = step2Msg.payload.reply_markup.inline_keyboard.flat();
+  const gptFastBtn = step2Btns.find(b => b.text.includes('GPT Fast'));
+  const backToProvBtn = step2Btns.find(b => b.text.includes('Voltar aos provedores'));
+  assert.ok(gptFastBtn);
+  assert.ok(backToProvBtn);
+
+  // 3. Voltar aos provedores funciona e permite trocar para Claude Code
+  await bot.handleUpdate(makeCallbackUpdate(3, { chatId: 500, userId: 42, data: backToProvBtn.callback_data }));
+  assert.equal(sessions.size, 0);
+  const backStep1 = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  assert.ok(backStep1.payload.text.includes('1/3 Provedor'));
+  const claudeBtn = backStep1.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Claude Code'));
+  await bot.handleUpdate(makeCallbackUpdate(4, { chatId: 500, userId: 42, data: claudeBtn.callback_data }));
+
+  // 4. Selecionar Model B abre etapa 3/3 (Esforço) sem criar sessão ainda
+  const step2Claude = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  const modelBBtn = step2Claude.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Model B'));
+  await bot.handleUpdate(makeCallbackUpdate(5, { chatId: 500, userId: 42, data: modelBBtn.callback_data }));
+  assert.equal(sessions.size, 0);
+  const step3Msg = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  assert.ok(step3Msg.payload.text.includes('3/3 Esforço'));
+  assert.ok(step3Msg.payload.text.includes('Model B'));
+
+  // 5. Voltar aos modelos e escolher Model B -> Alto finalmente cria a sessão com driver/model/effort exatos
+  const backToModelsBtn = step3Msg.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Voltar aos modelos'));
+  assert.ok(backToModelsBtn);
+  await bot.handleUpdate(makeCallbackUpdate(6, { chatId: 500, userId: 42, data: backToModelsBtn.callback_data }));
+  const step2Again = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  const modelBBtn2 = step2Again.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Model B'));
+  await bot.handleUpdate(makeCallbackUpdate(7, { chatId: 500, userId: 42, data: modelBBtn2.callback_data }));
+  const step3Again = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  const highBtn = step3Again.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Alto'));
+  await bot.handleUpdate(makeCallbackUpdate(8, { chatId: 500, userId: 42, data: highBtn.callback_data }));
+
+  assert.equal(sessions.size, 1);
+  const launchCall = ctrlCalls.filter(c => c[0] === 'launch').at(-1);
+  assert.equal(launchCall[1].driver, 'claude');
+  assert.equal(launchCall[1].model, 'model-b');
+  assert.equal(launchCall[1].effort, 'high');
+  const confirmMsg = apiCalls.filter(c => c.method === 'editMessageText').at(-1);
+  assert.ok(confirmMsg.payload.text.includes('Claude Code'));
+  assert.ok(confirmMsg.payload.text.includes('<code>model-b</code>'));
+  assert.ok(confirmMsg.payload.text.includes('Esforço: <b>Alto</b>'));
+
+  // 6. Cancelar durante o wizard não cria sessão
+  await bot.handleUpdate(makeMessageUpdate(9, { chatId: 500, userId: 42, text: '/new' }));
+  const cancelMenu = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+  const cancelBtn = cancelMenu.payload.reply_markup.inline_keyboard.flat().find(b => b.text === 'Cancelar');
+  await bot.handleUpdate(makeCallbackUpdate(10, { chatId: 500, userId: 42, data: cancelBtn.callback_data }));
+  assert.equal(sessions.size, 1);
+
+  // 7. Modelo sem esforço (efforts: []) inicia sessão imediatamente após selecionar o modelo
+  await bot.handleUpdate(makeMessageUpdate(11, { chatId: 500, userId: 42, text: '/new claude Tarefa direta' }));
+  const directModelMenu = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+  const noEffortBtn = directModelMenu.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Model No Effort'));
+  await bot.handleUpdate(makeCallbackUpdate(12, { chatId: 500, userId: 42, data: noEffortBtn.callback_data }));
+  assert.equal(sessions.size, 2);
+  const directLaunch = ctrlCalls.filter(c => c[0] === 'launch').at(-1);
+  assert.equal(directLaunch[1].driver, 'claude');
+  assert.equal(directLaunch[1].model, 'model-no-effort');
+  assert.equal(directLaunch[1].effort, undefined);
+  assert.equal(directLaunch[1].prompt, 'Tarefa direta');
+
+  // 8. Botão "➕ Nova sessão" em /sessions também abre o wizard (1/3 Provedor) antes de criar
+  await bot.handleUpdate(makeMessageUpdate(13, { chatId: 500, userId: 42, text: '/sessions' }));
+  const sessionsMenu = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+  const newSessBtn = sessionsMenu.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Nova sessão'));
+  await bot.handleUpdate(makeCallbackUpdate(14, { chatId: 500, userId: 42, data: newSessBtn.callback_data }));
+  assert.equal(sessions.size, 2);
+  const fromSessionsStep1 = apiCalls.filter(c => c.method === 'editMessageText' && c.payload.reply_markup).at(-1);
+  assert.ok(fromSessionsStep1.payload.text.includes('1/3 Provedor'));
+});
+
+test('telegram-bot suporta /force (texto, reply, foto) e botão inline para forçar mensagem na fila', async t => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'arsenal-tg-force-unit-'));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true }));
+
+  const configStore = createTelegramConfigStore(dir);
+  await configStore.updateConfig({ enabled: true, token: '777:FORCE' });
+  await configStore.addUser({ id: 42, username: 'dev', name: 'Dev' });
+
+  const { controller, calls: ctrlCalls, sessions } = createFakeController();
+  const launched = await controller.launch({ project: '/proj/a', driver: 'claude', contextId: 'geral', integrated: true });
+  await configStore.setBinding('501', { project: '/proj/a', contextId: 'geral', sessionId: launched.id });
+  sessions.get(launched.id).state.running = true;
+
+  const apiCalls = [];
+  const service = createTelegramBotService({
+    configStore,
+    controller,
+    createBot: createMockBotFactory(apiCalls),
+    fetchImpl: async () => ({ ok: true, arrayBuffer: async () => Buffer.from([137, 80, 78, 71]) }),
+    streamThrottleMs: 0,
+  });
+  const bot = await service.start({ polling: false });
+  t.after(() => service.stop());
+
+  // 1. /force sem texto orienta uso
+  await bot.handleUpdate(makeMessageUpdate(1, { chatId: 501, userId: 42, text: '/force' }));
+  assert.ok(apiCalls.at(-1).payload.text.includes('Informe a mensagem após'));
+
+  // 2. /force com texto envia com { force: true } e avisa interrupção
+  await bot.handleUpdate(makeMessageUpdate(2, { chatId: 501, userId: 42, text: '/force Prioridade máxima' }));
+  const forceTextCall = ctrlCalls.filter(c => c[0] === 'sendPrompt').at(-1);
+  assert.equal(forceTextCall[2], 'Prioridade máxima');
+  assert.deepEqual(forceTextCall[6], { force: true });
+  assert.ok(apiCalls.at(-1).payload.text.includes('Execução interrompida'));
+
+  // 3. /force respondendo a uma mensagem usa texto da mensagem respondida
+  const replyUpdate = makeMessageUpdate(3, { chatId: 501, userId: 42, text: '/force' });
+  replyUpdate.message.reply_to_message = { message_id: 99, text: 'Reenviar isto agora' };
+  await bot.handleUpdate(replyUpdate);
+  const forceReplyCall = ctrlCalls.filter(c => c[0] === 'sendPrompt').at(-1);
+  assert.equal(forceReplyCall[2], 'Reenviar isto agora');
+  assert.deepEqual(forceReplyCall[6], { force: true });
+
+  // 4. Foto com legenda /force envia imagem com { force: true }
+  await bot.handleUpdate(makeMessageUpdate(4, {
+    chatId: 501,
+    userId: 42,
+    photo: [{ file_id: 'photo-force-1', file_unique_id: 'u-force-1', width: 100, height: 100 }],
+    caption: '/force Analise urgente',
+  }));
+  const forcePhotoCall = ctrlCalls.filter(c => c[0] === 'sendPrompt').at(-1);
+  assert.equal(forcePhotoCall[2], 'Analise urgente');
+  assert.equal(forcePhotoCall[3].length, 1);
+  assert.deepEqual(forcePhotoCall[6], { force: true });
+
+  // 5. Mensagem normal enquanto running exibe botão inline "Forçar envio agora" que aciona forceMessage
+  const beforeNormal = apiCalls.length;
+  await bot.handleUpdate(makeMessageUpdate(5, { chatId: 501, userId: 42, text: 'Mensagem comum' }));
+  const queuedMsg = apiCalls.slice(beforeNormal).find(c => c.method === 'sendMessage' && c.payload.reply_markup);
+  assert.ok(queuedMsg);
+  const forceBtn = queuedMsg.payload.reply_markup.inline_keyboard.flat().find(b => b.text.includes('Forçar envio agora'));
+  assert.ok(forceBtn);
+  await bot.handleUpdate(makeCallbackUpdate(6, { chatId: 501, userId: 42, data: forceBtn.callback_data }));
+  assert.ok(ctrlCalls.some(c => c[0] === 'forceMessage' && c[1] === launched.id));
+});
+
+test('telegram-bot sincroniza /stop, exit do desktop e session-deleted sem duplicar mensagens e limpando botões pendentes', async t => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'arsenal-tg-close-unit-'));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true }));
+
+  const configStore = createTelegramConfigStore(dir);
+  await configStore.updateConfig({ enabled: true, token: '777:CLOSE' });
+  await configStore.addUser({ id: 42, username: 'dev', name: 'Dev' });
+
+  const { controller, calls: ctrlCalls, sessions } = createFakeController();
+  const s1 = await controller.launch({ project: '/workspace/app', driver: 'claude', contextId: 'geral', integrated: true });
+  await configStore.setBinding('510', { project: '/workspace/app', contextId: 'geral', sessionId: s1.id });
+
+  const apiCalls = [];
+  const service = createTelegramBotService({
+    configStore,
+    controller,
+    createBot: createMockBotFactory(apiCalls),
+    streamThrottleMs: 0,
+  });
+  const bot = await service.start({ polling: false });
+  t.after(() => service.stop());
+
+  // Publica aprovação pendente antes do /stop
+  sessions.get(s1.id).state.approvals = [{ id: 'req-close-1', command: 'npm test', summary: 'Executar testes' }];
+  controller.emit({ type: 'conversation-changed', id: s1.id });
+  await new Promise(r => setTimeout(r, 20));
+  const approvalMsg = apiCalls.filter(c => c.method === 'sendMessage' && c.payload.reply_markup).at(-1);
+  assert.ok(approvalMsg);
+
+  // 1. /stop usa closeSession, remove teclado pendente e envia apenas 1 mensagem de encerramento
+  const beforeStop = apiCalls.length;
+  await bot.handleUpdate(makeMessageUpdate(1, { chatId: 510, userId: 42, text: '/stop' }));
+  await new Promise(r => setTimeout(r, 20));
+  const closeCall = ctrlCalls.find(c => c[0] === 'closeSession' && c[1] === s1.id);
+  assert.ok(closeCall);
+  assert.equal(closeCall[2].project, '/workspace/app');
+  assert.equal(closeCall[2].contextId, 'geral');
+  assert.equal(closeCall[2].source, 'telegram');
+  const stopSent = apiCalls.slice(beforeStop).filter(c => c.method === 'sendMessage');
+  assert.equal(stopSent.length, 1);
+  assert.ok(stopSent[0].payload.text.includes('Sessão encerrada'));
+  assert.ok(apiCalls.slice(beforeStop).some(c => c.method === 'editMessageReplyMarkup'));
+
+  // 2. Encerramento vindo do desktop (evento exit) notifica Telegram e limpa teclado pendente
+  const s2 = await controller.launch({ project: '/workspace/app', driver: 'codex', contextId: 'geral', integrated: true });
+  await configStore.setBinding('511', { project: '/workspace/app', contextId: 'geral', sessionId: s2.id });
+  sessions.get(s2.id).state.approvals = [{ id: 'req-exit-1', command: 'git status', summary: 'Status' }];
+  controller.emit({ type: 'conversation-changed', id: s2.id });
+  await new Promise(r => setTimeout(r, 20));
+  const beforeDesktopExit = apiCalls.length;
+  controller.emit({ type: 'exit', id: s2.id, exitCode: 0 });
+  await new Promise(r => setTimeout(r, 20));
+  const exitSent = apiCalls.slice(beforeDesktopExit).filter(c => c.method === 'sendMessage');
+  assert.equal(exitSent.length, 1);
+  assert.ok(exitSent[0].payload.text.includes('Sessão encerrada (código 0)'));
+  assert.ok(apiCalls.slice(beforeDesktopExit).some(c => c.method === 'editMessageReplyMarkup'));
+
+  // 3. Exclusão vinda do desktop (session-deleted) notifica Telegram e remove vínculo
+  const s3 = await controller.launch({ project: '/workspace/app', driver: 'antigravity', contextId: 'geral', integrated: true });
+  await configStore.setBinding('512', { project: '/workspace/app', contextId: 'geral', sessionId: s3.id });
+  const beforeDesktopDelete = apiCalls.length;
+  controller.emit({ type: 'session-deleted', id: s3.id, project: '/workspace/app', contextId: 'geral' });
+  await new Promise(r => setTimeout(r, 20));
+  const delSent = apiCalls.slice(beforeDesktopDelete).filter(c => c.method === 'sendMessage');
+  assert.equal(delSent.length, 1);
+  assert.ok(delSent[0].payload.text.includes('excluída no desktop'));
+  assert.equal((await configStore.findBindingsBySession(s3.id)).length, 0);
 });

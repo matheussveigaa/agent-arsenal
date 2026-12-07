@@ -35,10 +35,12 @@ contextBridge.exposeInMainWorld('arsenal', {
   listWorkflows: () => ipcRenderer.invoke('workflows:list'),
   saveWorkflow: workflow => ipcRenderer.invoke('workflows:save', workflow),
   removeWorkflow: id => ipcRenderer.invoke('workflows:remove', id),
-  sendPrompt: (id, text, images, workflow, skills) => ipcRenderer.invoke('session:prompt', id, text, images, workflow, skills),
+  exportWorkflow: workflow => ipcRenderer.invoke('workflows:export', workflow),
+  sendPrompt: (id, text, images, workflow, skills, options) => ipcRenderer.invoke('session:prompt', id, text, images, workflow, skills, options),
   controlWorkflow: (id, run, action, confirmed) => ipcRenderer.invoke('session:workflow', id, run, action, confirmed),
   removeMessage: (id, messageId) => ipcRenderer.invoke('session:remove-message', id, messageId),
   recoverMessage: (id, messageId) => ipcRenderer.invoke('session:remove-message', id, messageId, true),
+  forceMessage: (id, messageId) => ipcRenderer.invoke('session:force-message', id, messageId),
   answerQuestion: (project, context, id, request, answers) =>
     ipcRenderer.invoke('session:answer', project, context, id, request, answers),
   copyTerminal: text => ipcRenderer.invoke('terminal:copy', text),

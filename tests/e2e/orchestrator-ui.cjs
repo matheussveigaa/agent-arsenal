@@ -712,7 +712,7 @@ async function verifyChatHistory(app, task) {
       await app.run('document.querySelector(".terminal-actions button").click()');
       assert(await app.run('document.querySelector("dialog.ui-confirm[open]")?.textContent.includes("aguardando execução")'));
       await app.run('document.querySelector("dialog.ui-confirm[open] button").click()');
-      await app.run('document.querySelector(".conversation-queue button").click()');
+      await app.run('Array.from(document.querySelectorAll(".conversation-queue button")).find(button => button.textContent === "Remover da fila").click()');
       await waitFor(() => app.run('!document.querySelector(".conversation-queue")'));
       assert.equal(await app.run('document.querySelector(".conversation-history").textContent.includes("Initial response from ' + parent + '")'), false);
       const decision = parent === 'claude' ? 'Permitir uma vez' : 'Negar';
@@ -888,7 +888,7 @@ async function verifyChatHistory(app, task) {
       await fill(composer, 'Rascunho com imagem');
       await chatKey('Enter', 'Enter', 13);
       await waitFor(() => app.run('document.querySelector(".conversation-queue")?.textContent.includes("Rascunho com imagem")'));
-      await app.run('document.querySelector(".conversation-queue").open = true; document.querySelectorAll(".conversation-queue button")[1].click()');
+      await app.run('document.querySelector(".conversation-queue").open = true; Array.from(document.querySelectorAll(".conversation-queue button")).find(button => button.textContent === "Voltar ao rascunho").click()');
       await waitFor(() => app.run(`document.querySelector(${JSON.stringify(composer)}).value === 'Rascunho com imagem' && document.querySelector('.orchestrator-images img')?.naturalWidth === 1`));
       await app.run('document.querySelector(".conversation-question input[value=Detalhado]").click(); document.querySelector(".conversation-question button[type=submit]").click()');
       await waitFor(() => app.run('!document.querySelector(".streaming") && !document.querySelector(".conversation-question") && Array.from(document.querySelectorAll(".conversation-message.assistant")).filter(item => item.textContent.includes("Resposta em partes")).length === 1'));
@@ -1108,6 +1108,32 @@ async function verifyChatHistory(app, task) {
         .find(label => label.textContent.includes('Skill multi teste A')).querySelector('input').click()`);
       await fill(composer, 'chat-mcp-test');
       await sendChat();
+      await waitFor(() => app.run('Boolean(document.querySelector(".orchestrator-stop") && document.querySelector(".orchestrator-force-send"))'));
+      assert.deepEqual(await app.run(`(() => {
+        const card = document.querySelector('.orchestrator-composer-card');
+        const bar = card.querySelector('.orchestrator-composer-options');
+        const dock = card.closest('.terminal-dock');
+        dock.style.width = '1100px';
+        const bounds = element => element.getBoundingClientRect();
+        const [provider, workflow, caveman] = bar.querySelectorAll('.orchestrator-picker');
+        const autonomy = bar.querySelector('.autonomous-chat-toggle');
+        const model = bar.querySelector('[aria-label="Modelo atual"]');
+        const stop = bar.querySelector('.orchestrator-stop');
+        const force = bar.querySelector('.orchestrator-force-send');
+        const send = bar.querySelector('.orchestrator-send');
+        const rowTop = bounds(provider).top;
+        const barRect = bounds(bar);
+        const controls = [provider, workflow, caveman, autonomy, stop, force, send];
+        const singleRow = controls.every(el => Math.abs(bounds(el).top - rowTop) <= 1) &&
+          Math.abs((bounds(model).top + bounds(model).height / 2) - (rowTop + bounds(provider).height / 2)) <= 2;
+        const withinBar = [...controls, model].every(el => bounds(el).left >= barRect.left - 0.5 && bounds(el).right <= barRect.right + 0.5);
+        const ordered = bounds(model).right <= bounds(stop).left &&
+          bounds(stop).right <= bounds(force).left &&
+          bounds(force).right <= bounds(send).left;
+        const forceLabel = force.getAttribute('aria-label');
+        dock.style.removeProperty('width');
+        return { singleRow, withinBar, ordered, forceLabel };
+      })()`), { singleRow: true, withinBar: true, ordered: true, forceLabel: 'Forçar envio' });
       const respondToDelegation = async (task, decision) => {
         await waitFor(() => app.run(`document.querySelector('.conversation-approval')?.textContent.includes(${JSON.stringify(task)})`));
         await app.run(`Array.from(document.querySelectorAll('.conversation-approval button'))
