@@ -14,6 +14,24 @@ on:
         description: 'Marcar como pré-lançamento (prerelease)'
         type: boolean
         default: false
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Tag ou ref Git para build e release'
+        type: string
+        required: false
+      draft:
+        description: 'Publicar como rascunho (draft)'
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Marcar como pré-lançamento (prerelease)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -25,6 +43,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -64,6 +84,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -132,6 +154,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
