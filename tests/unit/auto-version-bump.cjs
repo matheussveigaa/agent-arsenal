@@ -198,9 +198,11 @@ test('runAutoBump faz bump, commit, tag e push no remote e ignora re-execução 
   assert.equal(lock.packages[''].version, '0.5.18');
   assert.match(installSh, /INSTALLER_VERSION="0\.5\.18"/);
 
-  // Verifica commit e tag no remote bare
+  // Verifica commit, committer e tag no remote bare
   const remoteHeadMsg = git(['log', '-1', '--pretty=%s', 'refs/heads/main'], remoteDir);
   assert.equal(remoteHeadMsg, `${RELEASE_COMMIT_PREFIX}0.5.18 [skip ci]`);
+  const remoteCommitter = git(['log', '-1', '--pretty=%cn <%ce>', 'refs/heads/main'], remoteDir);
+  assert.equal(remoteCommitter, 'agent-arsenal-bot[bot] <agent-arsenal-bot[bot]@users.noreply.github.com>');
   const remoteTags = git(['tag', '--list'], remoteDir).split(/\r?\n/);
   assert.ok(remoteTags.includes('v0.5.18'));
 
@@ -256,9 +258,26 @@ test('workflows GitHub Actions (auto-version-bump.yml e release.yml) têm sintax
   assert.ok(autoBump.on.push.branches.includes('main'));
   assert.equal(autoBump.concurrency['cancel-in-progress'], false);
   assert.equal(autoBump.permissions.contents, 'write');
-  assert.equal(autoBump.jobs.release.uses, './.github/workflows/release.yml');
-  assert.equal(autoBump.jobs.release.with.ref, '${{ needs.bump-version.outputs.tag }}');
-  assert.equal(autoBump.jobs.release.secrets, 'inherit');
+
+  const bumpJob = autoBump.jobs['bump-version'];
+  assert.equal(bumpJob.if, "github.actor != 'agent-arsenal-bot[bot]'");
+  assert.equal(autoBump.jobs.release, undefined);
+
+  const tokenStep = bumpJob.steps.find(step => step.uses === 'actions/create-github-app-token@v2');
+  assert.ok(tokenStep, 'Step create-github-app-token@v2 ausente');
+  assert.equal(tokenStep.id, 'generate-token');
+  assert.equal(tokenStep.with['app-id'], '${{ vars.APP_ID }}');
+  assert.equal(tokenStep.with['private-key'], '${{ secrets.APP_PRIVATE_KEY }}');
+
+  const autoBumpCheckout = bumpJob.steps.find(step => step.uses === 'actions/checkout@v4');
+  assert.ok(autoBumpCheckout, 'Checkout step ausente em bump-version');
+  assert.equal(autoBumpCheckout.with.token, '${{ steps.generate-token.outputs.token }}');
+
+  const bumpStep = bumpJob.steps.find(step => step.id === 'bump');
+  assert.ok(bumpStep, 'Step bump ausente');
+  assert.equal(bumpStep.env.BUMP_KIND, "${{ inputs.bump || 'auto' }}");
+  assert.match(bumpStep.env.GIT_USER_NAME, /agent-arsenal-bot/);
+  assert.match(bumpStep.env.GIT_USER_EMAIL, /vars\.APP_ID/);
 
   // release.yml
   assert.deepEqual(release.on.push.tags, ['v*.*.*']);
