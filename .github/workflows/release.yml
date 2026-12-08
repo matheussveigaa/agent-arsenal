@@ -29,7 +29,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
@@ -39,6 +39,8 @@ jobs:
         run: npm test
 
       - name: Build Windows installer
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: |
           npm run build
           npx electron-builder --win nsis --publish never
@@ -63,8 +65,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3 python3-setuptools
 
       - name: Install dependencies
         run: npm ci
@@ -73,6 +80,8 @@ jobs:
         run: npm test
 
       - name: Build Linux installers
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: |
           npm run build
           npx electron-builder --linux AppImage --publish never
@@ -100,7 +109,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4

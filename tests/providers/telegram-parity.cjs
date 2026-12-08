@@ -152,7 +152,7 @@ async function waitFor(predicate, timeoutMs = 10000) {
 for (const providerId of listProviderIds()) {
   test(`paridade completa do Telegram com provedor real (${providerId})`, { timeout: 20000 }, async t => {
     const root = await fsp.mkdtemp(path.join(os.tmpdir(), `arsenal-tg-parity-${providerId}-`));
-    t.after(() => fsp.rm(root, { recursive: true, force: true }));
+    t.after(() => fsp.rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }).catch(() => {}));
 
     const projectDir = path.join(root, 'workspace');
     await fsp.mkdir(projectDir, { recursive: true });
