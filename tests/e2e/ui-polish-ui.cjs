@@ -61,6 +61,18 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       process.mainModule.require('electron').dialog.showOpenDialog = async () => ({ filePaths: [${JSON.stringify(project)}] });
       return true;
     })()`);
+    if (windows) {
+      const agyShim = path.join(fixtureBin, 'agy-ui-polish.cjs');
+      await fs.copyFile(agyFixture, agyShim);
+      await main.run(`(() => {
+        const { AntigravityDriver } = process.mainModule.require('./providers/registry.cjs');
+        AntigravityDriver.prototype.detectBinaryPath = async () => ${JSON.stringify(agyShim + '.cmd')};
+        AntigravityDriver.prototype.getNpmShimInvocation = async (_, args) => ({
+          command: ${JSON.stringify(process.execPath)}, commandArgs: [${JSON.stringify(agyShim)}, ...args],
+        });
+        return true;
+      })()`);
+    }
 
     // 1. Projects menu closes on outside click and Escape
     await waitFor(() => app.run('Boolean(document.querySelector(".projects"))'));
@@ -166,6 +178,42 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       const mcpColor = await app.run('getComputedStyle(document.querySelector(".chat-integrations p")).color');
       assert.notEqual(mcpColor, 'rgb(247, 200, 185)', `${provider}: texto informativo MCP não deve usar cor de erro`);
       await app.run('document.querySelector(".orchestrator-integrations-toggle").click()');
+
+      // Send a message and verify assistant action buttons ("Usar como repasse" and "Anotar / revisar") are aligned
+      await app.run(`(() => {
+        const input = document.querySelector('.orchestrator-composer textarea');
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+        setter.call(input, 'force-urgent-turn');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await waitFor(() => app.run('!document.querySelector(".orchestrator-composer button[type=submit]")?.disabled'));
+      await app.run('document.querySelector(".orchestrator-composer button[type=submit]").click()');
+      await waitFor(() => app.run('Boolean(document.querySelector(".conversation-message.assistant .ui-actions .context-action") && document.querySelector(".conversation-message.assistant .ui-actions .conversation-entry-plan-btn"))'));
+      const actionAlignment = await app.run(`(() => {
+        const actions = document.querySelector('.conversation-message.assistant .ui-actions');
+        const handoff = actions.querySelector('.context-action');
+        const plan = actions.querySelector('.conversation-entry-plan-btn');
+        const hRect = handoff.getBoundingClientRect();
+        const pRect = plan.getBoundingClientRect();
+        const hStyle = getComputedStyle(handoff);
+        const pStyle = getComputedStyle(plan);
+        return {
+          topDiff: Math.abs(hRect.top - pRect.top),
+          bottomDiff: Math.abs(hRect.bottom - pRect.bottom),
+          heightDiff: Math.abs(hRect.height - pRect.height),
+          planMarginTop: pStyle.marginTop,
+          sameRadius: hStyle.borderRadius === pStyle.borderRadius,
+          sameFontSize: hStyle.fontSize === pStyle.fontSize,
+          hRect: { top: hRect.top, height: hRect.height },
+          pRect: { top: pRect.top, height: pRect.height },
+        };
+      })()`);
+      assert(actionAlignment.topDiff <= 1, `${provider}: botões devem alinhar no topo (${JSON.stringify(actionAlignment)})`);
+      assert(actionAlignment.bottomDiff <= 1, `${provider}: botões devem alinhar na base (${JSON.stringify(actionAlignment)})`);
+      assert(actionAlignment.heightDiff <= 1, `${provider}: botões devem ter mesma altura (${JSON.stringify(actionAlignment)})`);
+      assert.equal(actionAlignment.planMarginTop, '0px', `${provider}: botão de revisão não deve ter margin-top`);
+      assert.equal(actionAlignment.sameRadius, true, `${provider}: botões devem compartilhar border-radius`);
+      assert.equal(actionAlignment.sameFontSize, true, `${provider}: botões devem compartilhar font-size`);
     }
 
     // 4. Workflows: SVG graph & dirty confirmation dialog
