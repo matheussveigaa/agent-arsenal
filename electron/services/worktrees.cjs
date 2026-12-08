@@ -12,16 +12,25 @@ const HOOK_TIMEOUT_MS = 120000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const CONFIG_RELATIVE_PATH = path.join('.arsenal', 'worktree.json');
 
+function resolveCanonicalPath(target) {
+  const resolved = path.resolve(target);
+  try {
+    return fsSync.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function isInside(parent, target) {
-  const resolvedParent = path.resolve(parent);
-  const resolvedTarget = path.resolve(target);
+  const resolvedParent = resolveCanonicalPath(parent);
+  const resolvedTarget = resolveCanonicalPath(target);
   const relative = path.relative(resolvedParent, resolvedTarget);
   return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
 }
 
 function isSameOrInside(parent, target) {
-  const resolvedParent = path.resolve(parent);
-  const resolvedTarget = path.resolve(target);
+  const resolvedParent = resolveCanonicalPath(parent);
+  const resolvedTarget = resolveCanonicalPath(target);
   if (process.platform === 'win32') {
     if (resolvedParent.toLowerCase() === resolvedTarget.toLowerCase()) return true;
   } else if (resolvedParent === resolvedTarget) {
@@ -31,7 +40,7 @@ function isSameOrInside(parent, target) {
 }
 
 function normalizePathKey(target) {
-  const resolved = path.resolve(target);
+  const resolved = resolveCanonicalPath(target);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
@@ -415,10 +424,11 @@ async function createWorktree({ projectDir, storageRoot, sessionId, branchName =
   await runGit(['worktree', 'add', '-b', branch, worktreePath, resolvedBase], repoRoot);
 
   try {
-    const copiedFiles = await copyConfiguredFiles(repoRoot, worktreePath, config.copyFiles);
-    const setupResults = await runHooks(config.setup, { cwd: worktreePath, repoRoot, branch, baseBranch: resolvedBase });
+    const canonicalPath = resolveCanonicalPath(worktreePath);
+    const copiedFiles = await copyConfiguredFiles(repoRoot, canonicalPath, config.copyFiles);
+    const setupResults = await runHooks(config.setup, { cwd: canonicalPath, repoRoot, branch, baseBranch: resolvedBase });
     return {
-      path: worktreePath,
+      path: canonicalPath,
       branch,
       baseBranch: resolvedBase,
       repoRoot,
