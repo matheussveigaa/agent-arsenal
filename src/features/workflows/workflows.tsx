@@ -22,7 +22,7 @@ type WorkflowHarness = { id: string; name: string; path: string | null };
 type LoopConfig = { maxIterations: number; onLimit: string | null; delaySeconds?: number };
 type Transition = { event: string; target: string | null; parallel?: string[]; waitForSubagents?: boolean; loop?: LoopConfig };
 type Step = { id: string; name: string; kind: 'skill' | 'text'; skill?: SkillRef; text?: string; transitions: Transition[];
-  execution?: 'orchestrator' | 'subagent'; models?: Partial<Record<Provider, SessionModel>> };
+  execution?: 'orchestrator' | 'subagent'; isolateWorktree?: boolean; models?: Partial<Record<Provider, SessionModel>> };
 export type Workflow = { id: string; name: string; start: string; steps: Step[] };
 export type WorkflowRun = { id: string; name: string; step: string; position: number; event?: string; uncertain: boolean; activeSteps?: string[];
   loop?: { current: number; max: number; stopRequested?: boolean; waitingDelaySeconds?: number };
@@ -493,6 +493,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
       kind: step.kind,
       ...(step.kind === 'skill' ? { skill: step.skill ? { ...step.skill } : undefined } : { text: step.text ?? '' }),
       ...(step.execution ? { execution: step.execution } : {}),
+      ...(step.execution === 'subagent' && step.isolateWorktree ? { isolateWorktree: true } : {}),
       ...(clonedModels ? { models: clonedModels } : {}),
       transitions: [],
     };
@@ -735,7 +736,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                         className={(step.execution ?? 'orchestrator') === 'orchestrator' ? 'active' : ''}
                         disabled={isReferencedAsParallel}
                         title={isReferencedAsParallel ? 'Etapas usadas em paralelo precisam executar como Subagente' : undefined}
-                        onClick={() => updateStep({ execution: 'orchestrator' })}>
+                        onClick={() => updateStep({ execution: 'orchestrator', isolateWorktree: undefined })}>
                         <User size={13}/> Orquestrador
                       </button>
                       <button type="button"
@@ -763,8 +764,15 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                   </div>
                 </div>
 
-                {step.execution === 'subagent' && <WorkflowModelFields key={`${draft.id}/${step.id}`}
-                  workspace={workspace} harnesses={harnesses} settings={step.models} onChange={models => updateStep({ models })}/>}
+                {step.execution === 'subagent' && <>
+                  <label className="orchestrator-mode" style={{ marginTop: 8 }}>
+                    <span className="orchestrator-mode-label">Isolar subagente em Git worktree</span>
+                    <input type="checkbox" checked={Boolean(step.isolateWorktree)}
+                      onChange={event => updateStep({ isolateWorktree: event.target.checked || undefined })}/>
+                  </label>
+                  <WorkflowModelFields key={`${draft.id}/${step.id}`}
+                    workspace={workspace} harnesses={harnesses} settings={step.models} onChange={models => updateStep({ models })}/>
+                </>}
               </div>
 
               <div className="workflow-section">

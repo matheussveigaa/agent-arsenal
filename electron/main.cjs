@@ -33,6 +33,8 @@ const { registerContextsIpc } = require('./ipc/contexts.ipc.cjs');
 const { registerWorkflowsIpc } = require('./ipc/workflows.ipc.cjs');
 const { registerTelegramIpc } = require('./ipc/telegram.ipc.cjs');
 const { registerTelemetryIpc } = require('./ipc/telemetry.ipc.cjs');
+const { registerWorktreesIpc } = require('./ipc/worktrees.ipc.cjs');
+const worktrees = require('./services/worktrees.cjs');
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.agentarsenal.desktop');
 const windowIcon = path.join(__dirname, process.platform === 'win32' ? '../resources/icon.ico' : '../resources/icon-512.png');
@@ -402,6 +404,14 @@ const telemetryService = createTelemetryService({
   probeProviderLimits,
 });
 registerTelemetryIpc(ipcMain, { telemetryService, shell, getWindow: () => window });
+registerWorktreesIpc(ipcMain, {
+  app,
+  shell,
+  sessions,
+  selectedMemory,
+  getProject: () => project,
+  contextChanged,
+});
 
 ipcMain.handle('agent:conversation', (_, expected, contextId, id, before) => controller.readConversation(expected, contextId, id, before));
 
@@ -420,7 +430,7 @@ async function prepareSessionTransfer(session, id) {
   const { contextStorage: storage, contextId } = session;
   const context = await memory.getContext(storage, contextId, { sessionId: id });
   const [instructions, own, linked] = await Promise.all([
-    readProjectInstructions(session.directory),
+    readProjectInstructions(session.workingDirectory || session.directory),
     memory.readAgent(storage, contextId, id),
     Promise.all(context.agents.filter(agent => agent.parentId === id).map(async agent => {
       const { task, result, handoff, exitCode } = await memory.readAgent(storage, contextId, agent.id);
@@ -485,6 +495,30 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   const id = restore && !background ? restore.previous.id : crypto.randomUUID();
   const mode = background ? 'background-subagent' : 'interactive';
   const previousId = restore?.previous.id ?? id;
+  let sessionWorktree = undefined;
+  let createdWorktree = undefined;
+  const wantsWorktree = options.isolateWorktree === true || workflowChild?.isolateWorktree === true;
+  if (restore?.previous.worktree?.path && fs.existsSync(restore.previous.worktree.path)) {
+    sessionWorktree = restore.previous.worktree;
+  } else if (wantsWorktree) {
+    const created = await worktrees.createWorktree({
+      projectDir: directory,
+      storageRoot: app.getPath('userData'),
+      sessionId: id,
+      branchName: typeof options.worktreeBranch === 'string' ? options.worktreeBranch : undefined,
+      label: task || workflowChild?.name || options.driver,
+    });
+    sessionWorktree = {
+      path: created.path,
+      branch: created.branch,
+      baseBranch: created.baseBranch,
+      repoRoot: created.repoRoot,
+    };
+    createdWorktree = sessionWorktree;
+  } else if (background && parent?.worktree?.path && fs.existsSync(parent.worktree.path)) {
+    sessionWorktree = parent.worktree;
+  }
+  const workingDirectory = sessionWorktree?.path || directory;
   const context = workflowChild ? { id: contextId }
     : await memory.getContext(contextStorage, contextId, { sessionId: previousId, parentId: parentRecord?.id });
   const previousTask = restore?.previous.task;
@@ -498,7 +532,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   );
   const promptSync = integrated ? memory.createPromptSyncState() : undefined;
   const promptMeta = workflowChild ? { prompt: '', commit: () => {} } : memory.buildContextPromptWithMeta(context, id, request, {
-    parent: parentRecord, previousId, instructions: await readProjectInstructions(directory), limit: 16000,
+    parent: parentRecord, previousId, instructions: await readProjectInstructions(workingDirectory), limit: 16000,
     chatTools: integrated, cavemanMode, syncState: promptSync,
   });
   const prompt = promptMeta.prompt;
@@ -546,6 +580,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
     id, agent: driver.displayName, driver: driver.id, mode, task: task || previousTask || '',
     ...configuration, usage, title,
     integrated, workflowChild: workflowChild ? true : undefined,
+    worktree: sessionWorktree,
     nativeId: nativeResume ? savedIdentity : integrated ? undefined : newIdentity, parentId: parentRecord?.id,
     parentName: parentRecord?.name,
     skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName,
@@ -587,11 +622,11 @@ async function launchSession(options, directory, contextStorage, restore, workfl
         }
       });
     }
-    terminal = workflowChild ? workflowChild.start() : background
-      ? startWorker(command, commandArgs, directory, driver, undefined, undefined,
+    terminal = workflowChild ? workflowChild.start(workingDirectory) : background
+      ? startWorker(command, commandArgs, workingDirectory, driver, undefined, undefined,
         { resumed: Boolean(nativeResume), nativeTotal: usage.nativeTotal })
       : integrated
-        ? startOrchestrator({ command, prefix: commandArgs, cwd: directory, driver,
+        ? startOrchestrator({ command, prefix: commandArgs, cwd: workingDirectory, driver,
           configuration, nativeId: nativeResume ? savedIdentity : undefined, newIdentity, commandApprovals, usage,
           workflow, saveWorkflow: run.workflow, cavemanMode,
           loadSkills: () => registry.load(directory),
@@ -619,11 +654,15 @@ async function launchSession(options, directory, contextStorage, restore, workfl
             };
           }),
           launchWorkflowChild: child => launchSession({ ...child.options, driver: child.driver, mode: 'background-subagent',
-            contextId, parentId: id, prompt: child.name, cavemanMode: terminal.state().cavemanMode }, directory, contextStorage, undefined, child) })
+            contextId, parentId: id, prompt: child.name, cavemanMode: terminal.state().cavemanMode,
+            isolateWorktree: Boolean(child.isolateWorktree) }, directory, contextStorage, undefined, child) })
         : pty.spawn(command, [...(identityTracker?.args ?? []), ...commandArgs], { name: 'xterm-256color', cols: 100, rows: 30,
-          cwd: directory, env: identityTracker?.env ?? { ...process.env, TERM: 'xterm-256color' } });
+          cwd: workingDirectory, env: identityTracker?.env ?? { ...process.env, TERM: 'xterm-256color' } });
   } catch (error) {
     await identityTracker?.close();
+    if (createdWorktree) {
+      await worktrees.removeWorktree({ projectDir: directory, worktreePath: createdWorktree.path, branch: createdWorktree.branch, force: true, deleteBranch: true }).catch(() => {});
+    }
     await complete(125);
     throw error;
   }
@@ -635,7 +674,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   let resolveFinished;
   let savedConversationRevision = 0;
   let savedUsage = usage;
-  record = { pty: terminal, output: recoveryNote, log: (restoredOutput + recoveryNote).slice(-memory.LOG_LIMIT), attached: false, exited: false, contextStorage, contextId: context.id, mode, directory,
+  record = { pty: terminal, output: recoveryNote, log: (restoredOutput + recoveryNote).slice(-memory.LOG_LIMIT), attached: false, exited: false, contextStorage, contextId: context.id, mode, directory, workingDirectory, worktree: sessionWorktree,
     usage, cavemanMode, promptSync,
     handoffQueue: integrated ? new Set() : undefined,
     conversation: integrated || background ? conversationLog(previousConversation) : undefined,
@@ -798,6 +837,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   contextChanged();
   return { id, driver: driver.id, name: driver.displayName, mode, integrated, project: directory, contextId: context.id,
     ...configuration,
+    worktree: sessionWorktree,
     nativeResume: Boolean(nativeResume ? savedIdentity : !integrated && newIdentity),
     task: record.task, title: record.title, parentId: parentRecord?.id, parentName: parentRecord?.name,
     skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName, terminalKey: crypto.randomUUID() };

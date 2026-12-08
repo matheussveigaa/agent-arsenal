@@ -96,18 +96,19 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     /** @type {Promise<any> | undefined} */
     let done;
     try {
-      const start = () => {
+      const start = (cwdOverride) => {
         if (closing || interrupted) throw new Error('Execução interrompida.');
+        const effectiveCwd = cwdOverride || cwd;
         const args = configuredArgs(driver.getPromptArgs(prompt, driver.id === 'claude' ? randomUUID() : undefined), driver.id, options);
-        const adapter = approvalAdapter(driver.id, { args, cwd, configuration: options, prompt, images });
-        child = startWorker(command, [...prefix, ...adapter.args], cwd, driver, adapter, commandApprovals, undefined, () => autonomous);
+        const adapter = approvalAdapter(driver.id, { args, cwd: effectiveCwd, configuration: options, prompt, images });
+        child = startWorker(command, [...prefix, ...adapter.args], effectiveCwd, driver, adapter, commandApprovals, undefined, () => autonomous);
         children.add(child);
         child.onApproval(() => events.emit('state'));
         child.onLimits((windows, replace) => events.emit('limits', windows, replace));
         done = new Promise(resolve => child.onExit(result => resolve({ step, result, interrupted: closing || interrupted })));
         return child;
       };
-      if (launchWorkflowChild) await launchWorkflowChild({ name: `${run.name} · ${step.name}`, message: run.message, driver: driver.id, options, start });
+      if (launchWorkflowChild) await launchWorkflowChild({ name: `${run.name} · ${step.name}`, message: run.message, driver: driver.id, options, isolateWorktree: Boolean(step.isolateWorktree), start });
       else start();
       const outcome = await done;
       if (outcome?.result?.report) {

@@ -230,6 +230,56 @@ export interface ArsenalEvent {
 
 export type CavemanMode = 'off' | 'lite' | 'full' | 'ultra';
 
+export interface SessionWorktree {
+  path: string;
+  branch: string;
+  baseBranch?: string;
+  repoRoot?: string;
+}
+
+export interface WorktreeHooksConfig {
+  copyFiles: string[];
+  setup: string[];
+  teardown: string[];
+  exists?: boolean;
+}
+
+export interface WorktreeInspection {
+  available: boolean;
+  repoRoot: string | null;
+  currentBranch: string | null;
+  hasCommits: boolean;
+  config: WorktreeHooksConfig;
+}
+
+export interface WorktreeSessionRef {
+  id: string;
+  name: string;
+  task: string;
+  contextId: string;
+  live: boolean;
+}
+
+export interface WorktreeInfo {
+  path: string;
+  head: string;
+  branch: string | null;
+  baseBranch: string | null;
+  detached: boolean;
+  bare: boolean;
+  locked: boolean;
+  prunable: boolean;
+  isMain: boolean;
+  managed: boolean;
+  orphan: boolean;
+  exists: boolean;
+  dirty: boolean;
+  changedFiles: number;
+  ahead: number;
+  behind: number;
+  sessions: WorktreeSessionRef[];
+}
+
 export interface LaunchOptions extends SessionModel {
   driver: string;
   integrated?: boolean;
@@ -240,6 +290,8 @@ export interface LaunchOptions extends SessionModel {
   contextId: string;
   parentId?: string;
   cavemanMode?: CavemanMode;
+  isolateWorktree?: boolean;
+  worktreeBranch?: string;
 }
 
 export interface ResumeOptions {
@@ -333,6 +385,16 @@ export interface ArsenalApi {
   telemetrySnapshot(): Promise<TelemetrySnapshot>;
   telemetryRefreshLimits(): Promise<TelemetrySnapshot>;
   telemetryOpenPath(targetPath: string): Promise<void>;
+
+  // Git Worktrees
+  inspectWorktrees(project: string): Promise<WorktreeInspection>;
+  listWorktrees(project: string): Promise<WorktreeInfo[]>;
+  saveWorktreeConfig(project: string, config: WorktreeHooksConfig): Promise<WorktreeHooksConfig>;
+  openWorktreeFolder(targetPath: string): Promise<void>;
+  openWorktreeTerminal(targetPath: string): Promise<void>;
+  mergeWorktree(project: string, worktreePath: string, branch: string, targetBranch?: string, mode?: 'merge' | 'rebase'): Promise<{ ok: boolean; mode: string; message: string }>;
+  openWorktreePr(project: string, worktreePath: string, branch: string, baseBranch?: string, push?: boolean): Promise<{ url: string; pushed: boolean }>;
+  removeWorktree(project: string, worktreePath: string, branch?: string | null, force?: boolean, deleteBranch?: boolean): Promise<{ ok: boolean }>;
 
   // Eventos do processo principal
   onEvent(fn: (event: ArsenalEvent) => void): () => void;

@@ -240,7 +240,7 @@ function createSessionController(deps) {
     if (sessions.get(id) !== session || session.stopping || session.exited) {
       throw new Error('O orquestrador integrado foi encerrado.');
     }
-    const instructions = await readProjectInstructions(session.directory);
+    const instructions = await readProjectInstructions(session.workingDirectory || session.directory);
     const selectedSkills = resolveSkills(Array.isArray(selections) && selections.length ? await registry.load(session.directory) : [], selections);
     const request = buildSkillRequest(text.trim() || 'Considere as imagens anexadas.', selectedSkills);
     const cavemanMode = session.pty.state().cavemanMode ?? session.cavemanMode ?? DEFAULT_CAVEMAN_MODE;

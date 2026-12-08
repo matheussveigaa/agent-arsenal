@@ -4,6 +4,7 @@ import { ErrorAlert } from '../../shared/ui/ui';
 import { TerminalSearch, textMatches } from '../terminal/terminal-search';
 import type { Delivery } from './orchestrator';
 import { providerIcons, type SessionModel } from './session-models';
+import type { SessionWorktree } from '../../../shared/ipc';
 import './agents.css';
 
 export type AgentSession = {
@@ -30,6 +31,7 @@ export type AgentSession = {
   workflowChild?: boolean;
   live?: boolean;
   terminalKey?: string;
+  worktree?: SessionWorktree;
 };
 
 export function sessionTitle(session: AgentSession) {
@@ -136,6 +138,9 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
           const subtitle = [session.model ?? 'Modelo padrão', session.effort].filter(Boolean).join(' · ');
           return <small title={subtitle}>{subtitle}</small>;
         })()}</span>
+      {session.worktree?.branch && <span className="worktree-badge" title={`Worktree: ${session.worktree.branch}`}>
+        <GitBranch size={11} aria-hidden="true"/> {session.worktree.branch}
+      </span>}
       <span className={`agent-status tone-${tone}` + (isSessionRunning(session) ? ' running' : '')}>
         {tone === 'running' && <i className="agent-status-dot" aria-hidden="true"/>}
         {sessionStatus(session)}

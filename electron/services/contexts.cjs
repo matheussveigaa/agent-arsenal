@@ -270,6 +270,14 @@ async function getContext(project, id, scope) {
         exitCode: Number.isInteger(entry.exitCode) ? entry.exitCode : undefined,
         live: entry.instance === instance && entry.exitCode === undefined,
         interrupted: entry.interrupted === true || (entry.instance !== instance && entry.exitCode === undefined),
+        worktree: entry.worktree && typeof entry.worktree.path === 'string' && typeof entry.worktree.branch === 'string'
+          ? {
+            path: entry.worktree.path,
+            branch: entry.worktree.branch,
+            baseBranch: typeof entry.worktree.baseBranch === 'string' ? entry.worktree.baseBranch : undefined,
+            repoRoot: typeof entry.worktree.repoRoot === 'string' ? entry.worktree.repoRoot : undefined,
+          }
+          : undefined,
       });
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;

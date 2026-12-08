@@ -2,9 +2,11 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
   escapeHtml,
+  stripHtmlToPlainText,
   markdownToTelegramHtml,
   splitPlainText,
   splitMarkdownForTelegram,
+  formatStreamingPreviewHtml,
   formatPreviewText,
   formatApprovalMessage,
   parseAutoApprovalNotice,
@@ -288,4 +290,78 @@ test('formatEffortLabel, parseEffortInput, resolveModelEfforts e formatSessionIn
   assert.ok(indicator.includes('Antigravity'));
   assert.ok(indicator.includes('<code>gemini-pro</code>'));
   assert.ok(indicator.includes('Esforço: <b>Baixo</b>'));
+});
+
+test('markdownToTelegramHtml formata links file://, caminhos do projeto, listas, tabelas e citações de forma legível', () => {
+  const projectDir = 'C:\\Users\\veiga\\Documents\\projetos\\agent-arsenal';
+  const md = [
+    '- Testes: [telegram-parity.cjs](file:///C:/Users/veiga/Documents/projetos/agent-arsenal/tests/providers/telegram-parity.cjs#L510-L535) (paridade) e [`telegram-bot.cjs`](file:///C:/Users/veiga/Documents/projetos/agent-arsenal/tests/unit/telegram-bot.cjs#L1137-L1204).',
+    '- Referência descritiva: [função de formatação](file:///C:/Users/veiga/Documents/projetos/agent-arsenal/electron/services/telegram-format.cjs#L65-L93).',
+    '- Caminho já com linha: [app.tsx:42](file:///C:/Users/veiga/Documents/projetos/agent-arsenal/src/app.tsx#L42).',
+    '- Link relativo: [README.md](docs/README.md#L10) e URL: [Docs](https://en.wikipedia.org/wiki/Foo_(bar)).',
+    '- URL file solta: file:///C:/Users/veiga/Documents/projetos/agent-arsenal/electron/services/telegram-bot.cjs#L400.',
+    '- Caminho absoluto do projeto: `C:\\Users\\veiga\\Documents\\projetos\\agent-arsenal\\src\\main.tsx` e snake_case_ident.',
+    '  - Subitem com ~~riscado~~ e _itálico_',
+    '- [x] Tarefa concluída',
+    '- [ ] Tarefa pendente',
+    '',
+    '> Nota importante com **destaque**',
+    '',
+    '| Arquivo | Alteração | Status |',
+    '| --- | --- | --- |',
+    '| [telegram-format.cjs](file:///C:/Users/veiga/Documents/projetos/agent-arsenal/electron/services/telegram-format.cjs#L1) | Formatação legível | OK |',
+    '',
+    '---',
+    '',
+    '```ts',
+    'const keep = "C:\\\\Users\\\\veiga\\\\Documents\\\\projetos\\\\agent-arsenal\\\\src\\\\main.tsx";',
+    '```',
+  ].join('\n');
+
+  const html = markdownToTelegramHtml(md, { projectDir });
+
+  // Nunca expõe file:/// ou sintaxe crua [label](file://...)
+  assert.ok(!html.includes('file:///'), `não deveria conter file:///: ${html}`);
+  assert.ok(!html.includes('](file:'), `não deveria conter link markdown cru: ${html}`);
+  assert.ok(!html.includes('<code><code>'), `não deveria aninhar tags <code>: ${html}`);
+
+  // Links de arquivo viram referências curtas em <code>
+  assert.ok(html.includes('• Testes: <code>telegram-parity.cjs:510-535</code> (paridade) e <code>telegram-bot.cjs:1137-1204</code>.'));
+  assert.ok(html.includes('função de formatação (<code>electron/services/telegram-format.cjs:65-93</code>)'));
+  assert.ok(html.includes('<code>app.tsx:42</code>'), `não deve duplicar número de linha: ${html}`);
+  assert.ok(!html.includes('app.tsx:42:42'));
+  assert.ok(html.includes('<code>README.md:10</code>'));
+  assert.ok(html.includes('<a href="https://en.wikipedia.org/wiki/Foo_(bar)">Docs</a>'));
+  assert.ok(html.includes('<code>electron/services/telegram-bot.cjs:400</code>.'));
+  assert.ok(html.includes('<code>src/main.tsx</code>'));
+  assert.ok(html.includes('snake_case_ident'), 'não deve transformar snake_case em itálico');
+
+  // Listas, tarefas, citações, divisores e tabela mobile-friendly
+  assert.ok(html.includes('  ◦ Subitem com <s>riscado</s> e <i>itálico</i>'));
+  assert.ok(html.includes('☑ Tarefa concluída'));
+  assert.ok(html.includes('☐ Tarefa pendente'));
+  assert.ok(html.includes('<blockquote>Nota importante com <b>destaque</b></blockquote>'));
+  assert.ok(html.includes('• <b><code>telegram-format.cjs:1</code></b>'));
+  assert.ok(html.includes('  ◦ Alteração: Formatação legível'));
+  assert.ok(html.includes('  ◦ Status: OK'));
+  assert.ok(!html.includes('| --- |'));
+  assert.ok(html.includes('──────────'));
+
+  // Bloco de código preserva conteúdo literal sem encurtar caminhos
+  assert.ok(html.includes('C:\\\\Users\\\\veiga\\\\Documents\\\\projetos\\\\agent-arsenal\\\\src\\\\main.tsx'));
+});
+
+test('formatStreamingPreviewHtml e stripHtmlToPlainText preservam legibilidade em streaming e fallback', () => {
+  const preview = formatStreamingPreviewHtml(
+    '- Lendo [bot.cjs](file:///repo/electron/bot.cjs#L12)\n```js\nconst a = 1 < 2;',
+    { projectDir: '/repo' },
+  );
+  assert.ok(preview.includes('• Lendo <code>bot.cjs:12</code>'));
+  assert.ok(preview.includes('<pre><code>const a = 1 &lt; 2;</code></pre>'));
+  assert.ok(!preview.includes('file:///'));
+
+  assert.equal(
+    stripHtmlToPlainText('<b>Olá</b> &lt;tag&gt; &amp; &quot;ok&quot;'),
+    'Olá <tag> & "ok"',
+  );
 });

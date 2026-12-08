@@ -69,5 +69,16 @@ contextBridge.exposeInMainWorld('arsenal', {
   telemetrySnapshot: () => ipcRenderer.invoke('telemetry:snapshot'),
   telemetryRefreshLimits: () => ipcRenderer.invoke('telemetry:refresh-limits'),
   telemetryOpenPath: (targetPath) => ipcRenderer.invoke('telemetry:open-path', targetPath),
+  inspectWorktrees: (project) => ipcRenderer.invoke('worktree:inspect', project),
+  listWorktrees: (project) => ipcRenderer.invoke('worktree:list', project),
+  saveWorktreeConfig: (project, config) => ipcRenderer.invoke('worktree:save-config', project, config),
+  openWorktreeFolder: (targetPath) => ipcRenderer.invoke('worktree:open-folder', targetPath),
+  openWorktreeTerminal: (targetPath) => ipcRenderer.invoke('worktree:open-terminal', targetPath),
+  mergeWorktree: (project, worktreePath, branch, targetBranch, mode) =>
+    ipcRenderer.invoke('worktree:merge', project, worktreePath, branch, targetBranch, mode),
+  openWorktreePr: (project, worktreePath, branch, baseBranch, push) =>
+    ipcRenderer.invoke('worktree:open-pr', project, worktreePath, branch, baseBranch, push),
+  removeWorktree: (project, worktreePath, branch, force, deleteBranch) =>
+    ipcRenderer.invoke('worktree:remove', project, worktreePath, branch, force, deleteBranch),
   onEvent: (callback) => { const listener = (_, event) => callback(event); ipcRenderer.on('arsenal:event', listener); return () => ipcRenderer.removeListener('arsenal:event', listener); }
 });

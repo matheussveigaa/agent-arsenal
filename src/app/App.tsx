@@ -18,8 +18,9 @@ import { WorkflowEditor, type Workflow } from '../features/workflows/workflows';
 import { TelegramSettings } from '../features/telegram/telegram-settings';
 import { TelemetryView } from '../features/telemetry/telemetry';
 import { CodeViewer, type GitOriginalResult, type WorkspaceDirResult, type WorkspaceEntry, type WorkspaceFileResult } from '../features/code-viewer/code-viewer';
+import { SessionWorktreeBar, WorktreesManagerModal } from '../features/worktrees/worktrees';
 import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../shared/ui/ui';
-import type { ArsenalApi, ArsenalEvent as Event, Harness, Skill, Snapshot } from '../../shared/ipc';
+import type { ArsenalApi, ArsenalEvent as Event, Harness, Skill, Snapshot, WorktreeInspection } from '../../shared/ipc';
 
 declare global {
   interface Window {
@@ -55,6 +56,10 @@ export function App() {
   const [hiddenModal, setHiddenModal] = useState(false);
   const [pendingPurge, setPendingPurge] = useState<{ sessions: Session[]; host: Document; error?: string }>();
   const [integrated, setIntegrated] = useState(true);
+  const [isolateWorktree, setIsolateWorktree] = useState(false);
+  const [worktreeBranch, setWorktreeBranch] = useState('');
+  const [worktreeInspection, setWorktreeInspection] = useState<WorktreeInspection | null>(null);
+  const [worktreesModal, setWorktreesModal] = useState(false);
   const [rawConversation, setRawConversation] = useState('');
   const [copiedHandoff, setCopiedHandoff] = useState('');
   const [skillsQuery, setSkillsQuery] = useState('');
@@ -192,7 +197,19 @@ export function App() {
     setParentId('');
     setSubagent(false);
     setPrompt('');
+    setIsolateWorktree(false);
+    setWorktreeBranch('');
+    setWorktreesModal(false);
     setSelectedSkills(previous => previous.filter(skill => skill.scope !== 'project'));
+    if (!snapshot.project) {
+      setWorktreeInspection(null);
+      return;
+    }
+    let alive = true;
+    void window.arsenal.inspectWorktrees(snapshot.project)
+      .then(info => { if (alive) setWorktreeInspection(info); })
+      .catch(() => { if (alive) setWorktreeInspection(null); });
+    return () => { alive = false; };
   }, [snapshot.project]);
 
   function useSkill(skill: Skill) {
@@ -282,12 +299,15 @@ export function App() {
         parentId: subagent ? selectedParent?.id : undefined,
         prompt,
         skills: selectedSkills.map(({ id, scope }) => ({ id, scope })),
+        isolateWorktree: Boolean(isolateWorktree && worktreeInspection?.available && worktreeInspection.hasCommits),
+        worktreeBranch: isolateWorktree && worktreeBranch.trim() ? worktreeBranch.trim() : undefined,
         ...sessionModels.value,
       });
       setSessions(previous => [...previous, session]);
       setActive(session.id);
       remember(session.contextId, session.id);
       setPrompt('');
+      setWorktreeBranch('');
       setDelegateModal(false);
       setSelectedSkills([]);
       setPage('workspace');
@@ -312,7 +332,7 @@ export function App() {
     return projectSessions.filter(session => session.contextId === contexts.selected)
       .map(session => {
         const entry = savedById.get(session.id);
-        return { ...session, title: entry?.title ?? session.title, delivery: entry?.delivery, effective: entry?.effective };
+        return { ...session, title: entry?.title ?? session.title, delivery: entry?.delivery, effective: entry?.effective, worktree: session.worktree ?? entry?.worktree };
       });
   }, [projectSessions, contexts.selected, saved]);
   const history = useMemo<Session[]>(() => {
@@ -327,6 +347,7 @@ export function App() {
       parentId: agent.parentId, parentName: agent.parentName ?? (agent.parentId ? names.get(agent.parentId) : undefined),
       exitCode: agent.exitCode, interrupted: agent.interrupted, archived: true, nativeResume: agent.nativeResume, workflowChild: agent.workflowChild,
       live: agent.workflowChild && agent.live,
+      worktree: agent.worktree,
     }));
   }, [openSessions, saved, snapshot.project, contexts.selected]);
   const contextSessions = useMemo(() => [...openSessions, ...history], [openSessions, history]);
@@ -573,6 +594,20 @@ export function App() {
       </label>
       <p className="hint">{integrated ? 'Recebe repasses automaticamente e processa mensagens em fila.' : 'Terminal nativo com comandos do CLI e repasses disponíveis no histórico.'}</p>
     </div>}
+    {snapshot.project && worktreeInspection?.available && <div className="worktree-launch-box">
+      <label className="orchestrator-mode">
+        <span className="orchestrator-mode-label">Isolar em Git worktree</span>
+        <input type="checkbox" checked={isolateWorktree} disabled={busy || !worktreeInspection.hasCommits}
+          onChange={event => setIsolateWorktree(event.target.checked)}/>
+      </label>
+      <p className="hint">{!worktreeInspection.hasCommits
+        ? 'Faça pelo menos um commit inicial no repositório para habilitar worktrees.'
+        : 'Cria uma pasta e branch isoladas para esta sessão sem conflitar com o workspace principal.'}</p>
+      {isolateWorktree && worktreeInspection.hasCommits && <input type="text" className="worktree-branch-input" disabled={busy}
+        placeholder="Nome da branch (opcional, padrão: arsenal/...)"
+        aria-label="Nome da branch da worktree"
+        value={worktreeBranch} onChange={event => setWorktreeBranch(event.target.value)}/>}
+    </div>}
     {snapshot.project && <>
       <label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label>
       <textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/>
@@ -633,7 +668,7 @@ export function App() {
     </button>)}
   </nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
   <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'workflows' ? 'WORKFLOWS' : page === 'telegram' ? 'TELEGRAM' : page === 'telemetry' ? 'TELEMETRIA' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
-  <div className="workspace-panes"><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : page === 'telegram' ? 'Controle remoto via Telegram' : page === 'telemetry' ? 'Telemetria e armazenamento' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : page === 'telegram' ? 'Opere suas sessões, provedores, aprovações e git status pelo celular.' : page === 'telemetry' ? 'Acompanhe o consumo de memória da máquina, uso por provedor, espaço em disco e localização das pastas do aplicativo.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions"><button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
+  <div className="workspace-panes"><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : page === 'telegram' ? 'Controle remoto via Telegram' : page === 'telemetry' ? 'Telemetria e armazenamento' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : page === 'telegram' ? 'Opere suas sessões, provedores, aprovações e git status pelo celular.' : page === 'telemetry' ? 'Acompanhe o consumo de memória da máquina, uso por provedor, espaço em disco e localização das pastas do aplicativo.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions">{worktreeInspection?.available && <button className="context-action" onClick={() => setWorktreesModal(true)}><GitBranch size={15}/> Worktrees</button>}<button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
   {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
   {page === 'telegram' && <TelegramSettings harnesses={snapshot.harnesses}/>}
   {page === 'telemetry' && <TelemetryView/>}
@@ -680,6 +715,7 @@ export function App() {
   </div>{page === 'memory' && <MemoryLibrary key={snapshot.project ?? ''} project={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} memory={contexts.memory} loading={contexts.loading}/>}
   {page === 'workspace' || page === 'memory' ? null : page === 'skills' ? <><GithubSkillsImport disabled={busy} onImport={async repository => { const result = await window.arsenal.importGithubSkills(repository); setSnapshot(result.snapshot); return result; }} />{snapshot.skills.length === 0 ? <EmptyState title="Nenhuma skill disponível">Importe skills do GitHub para usá-las na próxima sessão.</EmptyState> : <div className="cards">{snapshot.skills.map(s => <article className="panel skill" key={`${s.scope}:${s.id}`}><div className="skill-top"><div className="icon-box"><Blocks size={18}/></div><span className="badge">{s.scope}</span></div><h3>{s.name}</h3><p>{s.description || 'Skill local disponível neste workspace.'}</p><div className="skill-meta">{s.category} <span>·</span> {s.repository ?? s.id}</div>{s.usable ? <button className="skill-apply" disabled={busy} onClick={() => useSkill(s)}>Usar em uma sessão</button> : <p className="skill-unavailable">Sem instruções para sessão</p>}</article>)}</div>}</> : null}
   </div></div>
+  {snapshot.project && <WorktreesManagerModal project={snapshot.project} open={worktreesModal} onClose={() => setWorktreesModal(false)}/>}
   {pendingDelete?.session.project === snapshot.project && pendingDelete && (() => {
     const { session, host, error } = pendingDelete;
     const deleting = closing.includes(session.id);
@@ -782,6 +818,7 @@ export function App() {
         {copiedHandoff === nextHandoff.id ? 'Repasse copiado' : 'Copiar repasse'}
       </button>
     </div>}
+    {current?.worktree && <SessionWorktreeBar project={current.project} worktree={current.worktree} host={host.body.ownerDocument}/>}
     {current && !current.archived && notices[current.id] && <div className="notice"><ShieldCheck size={15}/>Confira a possível solicitação de permissão no terminal.<button aria-label="Dispensar aviso" onClick={() => setNotices(previous => ({ ...previous, [current.id]: false }))}><X size={14}/></button></div>}
     {hasTerminalUsage && <TerminalUsage total={chat?.conversation?.usage?.total}/>}
     <div className={'terminal-body' + (hasConversation ? ' has-conversation' : '')}>

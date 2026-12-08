@@ -62,37 +62,394 @@ function escapeAttr(text) {
   return escapeHtml(text).replace(/"/g, '&quot;');
 }
 
-function formatInlineMarkdown(text) {
-  const codeSpans = [];
-  let out = String(text ?? '').replace(/`([^`\n]+)`/g, (_, code) => {
-    const token = `\x00CODE${codeSpans.length}\x00`;
-    codeSpans.push(`<code>${escapeHtml(code)}</code>`);
+function stripHtmlToPlainText(html) {
+  return String(html ?? '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function normalizeSlashes(value) {
+  return String(value ?? '').replace(/\\/g, '/');
+}
+
+function safeDecodeUri(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function normalizeProjectPrefix(projectDir) {
+  if (!projectDir || typeof projectDir !== 'string') return '';
+  const cleaned = normalizeSlashes(projectDir.trim()).replace(/\/+$/, '');
+  return cleaned;
+}
+
+function shortenProjectPath(rawPath, projectDir) {
+  const normalized = normalizeSlashes(rawPath);
+  const prefix = normalizeProjectPrefix(projectDir);
+  if (!prefix) return normalized;
+
+  const isWinDrive = /^[A-Za-z]:\//.test(prefix);
+  const targetCmp = isWinDrive ? normalized.toLowerCase() : normalized;
+  const prefixCmp = isWinDrive ? prefix.toLowerCase() : prefix;
+  if (targetCmp.startsWith(`${prefixCmp}/`)) {
+    return normalized.slice(prefix.length + 1);
+  }
+  return normalized;
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function replaceProjectRootInText(text, projectDir) {
+  const prefix = normalizeProjectPrefix(projectDir);
+  if (!prefix || !text) return text;
+  const escaped = escapeRegExp(prefix).replace(/\//g, '[\\\\/]');
+  const flags = /^[A-Za-z]:\//.test(prefix) ? 'gi' : 'g';
+  const regex = new RegExp(`${escaped}[\\\\/]([^\\s"'` + '`' + `<>()\\[\\]]+)`, flags);
+  return text.replace(regex, (_, rel) => normalizeSlashes(rel));
+}
+
+function extractLineSuffix(rawTarget) {
+  let target = String(rawTarget ?? '');
+  let lineSuffix = '';
+
+  const hashMatch = target.match(/#L(\d+)(?:-L?(\d+))?$/i);
+  if (hashMatch) {
+    lineSuffix = hashMatch[2] ? `:${hashMatch[1]}-${hashMatch[2]}` : `:${hashMatch[1]}`;
+    target = target.slice(0, hashMatch.index);
+    return { pathPart: target, lineSuffix };
+  }
+
+  const colonMatch = target.match(/:(\d+(?:-\d+)?)(?::\d+)?$/);
+  if (colonMatch && !/^[a-z][a-z0-9+.-]*:\/\//i.test(target.slice(0, colonMatch.index + 1))) {
+    lineSuffix = `:${colonMatch[1]}`;
+    target = target.slice(0, colonMatch.index);
+  }
+  return { pathPart: target, lineSuffix };
+}
+
+function parseFileTarget(rawTarget, projectDir) {
+  const trimmed = String(rawTarget ?? '').trim();
+  if (!trimmed) return null;
+
+  let isLocalFile = false;
+  let withoutScheme = trimmed;
+
+  if (/^file:\/\//i.test(trimmed)) {
+    isLocalFile = true;
+    withoutScheme = trimmed.replace(/^file:\/\//i, '');
+    if (/^\/[A-Za-z]:[\\/]/.test(withoutScheme)) {
+      withoutScheme = withoutScheme.slice(1);
+    }
+  } else if (/^(?:vscode|vscode-insiders|cursor):\/\/file\//i.test(trimmed)) {
+    isLocalFile = true;
+    withoutScheme = trimmed.replace(/^(?:vscode|vscode-insiders|cursor):\/\/file\//i, '');
+    if (/^\/[A-Za-z]:[\\/]/.test(withoutScheme)) {
+      withoutScheme = withoutScheme.slice(1);
+    }
+  } else if (/^(?:\.\.?[\\/]|\/|[A-Za-z]:[\\/])/.test(trimmed)) {
+    isLocalFile = true;
+  } else if (
+    !/^[a-z][a-z0-9+.-]*:/i.test(trimmed)
+    && (
+      /[\\/]/.test(trimmed)
+      || /#L\d+/i.test(trimmed)
+      || /\.[A-Za-z0-9]{1,8}(?::\d+(?:-\d+)?)?$/.test(trimmed)
+    )
+  ) {
+    isLocalFile = true;
+  }
+
+  if (!isLocalFile) return null;
+
+  const { pathPart, lineSuffix } = extractLineSuffix(withoutScheme);
+  const decoded = safeDecodeUri(pathPart).replace(/#.*$/, '');
+  const normalized = normalizeSlashes(decoded);
+  if (!normalized) return null;
+
+  const shortened = shortenProjectPath(normalized, projectDir);
+  const segments = normalized.split('/').filter(Boolean);
+  const basename = segments.length ? segments[segments.length - 1] : normalized;
+  const isRelative = shortened !== normalized || !/^(?:\/|[A-Za-z]:\/)/.test(shortened);
+  const displayPath = isRelative ? shortened : basename;
+
+  return {
+    normalized,
+    shortened,
+    basename,
+    displayPath,
+    lineSuffix,
+  };
+}
+
+function looksLikeFileLabel(label, parsed) {
+  const clean = String(label ?? '').trim();
+  if (!clean) return false;
+  const cleanNorm = normalizeSlashes(clean);
+  if (
+    cleanNorm === parsed.basename
+    || cleanNorm === parsed.shortened
+    || cleanNorm === parsed.displayPath
+    || cleanNorm === parsed.normalized
+  ) {
+    return true;
+  }
+  if (cleanNorm.startsWith(`${parsed.basename}:`) || cleanNorm.startsWith(`${parsed.basename}#`)) {
+    return true;
+  }
+  if (!/\s/.test(cleanNorm) && (/[\\/]/.test(cleanNorm) || /\.[A-Za-z0-9]{1,8}(?:(?::|#L?)\d+(?:-\d+)?)?$/i.test(cleanNorm))) {
+    return true;
+  }
+  return false;
+}
+
+function appendLineSuffixIfMissing(label, lineSuffix) {
+  if (!lineSuffix) return label;
+  if (/(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$/i.test(label)) return label;
+  return `${label}${lineSuffix}`;
+}
+
+function formatFileReference(rawLabel, parsed, projectDir) {
+  const cleanLabel = replaceProjectRootInText(String(rawLabel ?? '').trim(), projectDir);
+  const normalizedLabel = cleanLabel ? normalizeSlashes(cleanLabel) : '';
+  if (!normalizedLabel || looksLikeFileLabel(cleanLabel, parsed)) {
+    const base = normalizedLabel || parsed.displayPath;
+    const display = appendLineSuffixIfMissing(base, parsed.lineSuffix);
+    return `<code>${escapeHtml(display)}</code>`;
+  }
+  const ref = `${parsed.displayPath}${parsed.lineSuffix}`;
+  return `${escapeHtml(cleanLabel)} (<code>${escapeHtml(ref)}</code>)`;
+}
+
+function formatInlineMarkdown(text, options = undefined) {
+  const projectDir = options?.projectDir;
+  const atoms = [];
+  const pushAtom = (html, raw = '') => {
+    const token = `\x00ATOM${atoms.length}\x00`;
+    atoms.push({ html, raw });
     return token;
+  };
+
+  let out = String(text ?? '');
+
+  // 1. Extract inline code spans first so special chars inside code are protected
+  out = out.replace(/`([^`\n]+)`/g, (_, code) => {
+    const cleaned = replaceProjectRootInText(code, projectDir);
+    return pushAtom(`<code>${escapeHtml(cleaned)}</code>`, cleaned);
   });
 
+  const unwrapAtomsToRaw = value => String(value ?? '').replace(/\x00ATOM(\d+)\x00/g, (_, idx) => {
+    const atom = atoms[Number(idx)];
+    return atom ? (atom.raw || stripHtmlToPlainText(atom.html)) : '';
+  });
+
+  // 2. Markdown links [label](target) — supports balanced parens in target
+  out = out.replace(/\[([^\]]+)\]\(((?:\([^()\s]*\)|[^()\s])+)\)/g, (full, label, target) => {
+    if (/^(?:https?|tg):\/\//i.test(target) || /^mailto:/i.test(target)) {
+      const hasAtom = /\x00ATOM\d+\x00/.test(label);
+      const renderedLabel = hasAtom
+        ? escapeHtml(label).replace(/\x00ATOM(\d+)\x00/g, (_, idx) => atoms[Number(idx)]?.html ?? '')
+        : escapeHtml(label);
+      return pushAtom(`<a href="${escapeAttr(target)}">${renderedLabel}</a>`, unwrapAtomsToRaw(label));
+    }
+
+    const parsedFile = parseFileTarget(target, projectDir);
+    if (parsedFile) {
+      const rawLabel = unwrapAtomsToRaw(label);
+      return pushAtom(formatFileReference(rawLabel, parsedFile, projectDir), rawLabel);
+    }
+
+    if (/^(?:conversation|sidecar):\/\//i.test(target)) {
+      const rawLabel = unwrapAtomsToRaw(label);
+      return pushAtom(`<b>${escapeHtml(rawLabel)}</b>`, rawLabel);
+    }
+
+    return full;
+  });
+
+  // 3. Bare file:// URLs outside markdown links
+  out = out.replace(/file:\/\/\/[^\s<>)"'`]+/gi, match => {
+    const trailing = match.match(/[.,;!?]+$/)?.[0] || '';
+    const cleanUrl = trailing ? match.slice(0, -trailing.length) : match;
+    const parsedFile = parseFileTarget(cleanUrl, projectDir);
+    if (!parsedFile) return match;
+    const ref = `${parsedFile.displayPath}${parsedFile.lineSuffix}`;
+    return `${pushAtom(`<code>${escapeHtml(ref)}</code>`, ref)}${trailing}`;
+  });
+
+  // 4. Shorten bare absolute paths inside the current project
+  if (projectDir) {
+    out = replaceProjectRootInText(out, projectDir);
+  }
+
+  // 5. Escape HTML in remaining prose
   out = escapeHtml(out);
 
-  // Links [label](https://...)
-  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => (
-    `<a href="${escapeAttr(url)}">${label}</a>`
-  ));
-
-  // Bold **text**
+  // 6. Bold **text** and __text__
   out = out.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+  out = out.replace(/(^|[\s(])__([^_\n]+)__(?=$|[\s).,!?:;])/g, '$1<b>$2</b>');
 
-  // Italic *text* (avoid matching inside words or list markers)
+  // 7. Strikethrough ~~text~~
+  out = out.replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
+
+  // 8. Italic *text* and _text_ (avoid matching inside words, snake_case, or list markers)
   out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=$|[\s).,!?:;])/g, '$1<i>$2</i>');
+  out = out.replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s).,!?:;])/g, '$1<i>$2</i>');
 
-  // Headings at start of line
-  out = out.replace(/^#{1,6}\s+(.+)$/gm, '<b>$1</b>');
-
-  // Restore inline code spans
-  out = out.replace(/\x00CODE(\d+)\x00/g, (_, idx) => codeSpans[Number(idx)] ?? '');
+  // 9. Restore protected inline atoms
+  out = out.replace(/\x00ATOM(\d+)\x00/g, (_, idx) => atoms[Number(idx)]?.html ?? '');
 
   return out;
 }
 
-function markdownToTelegramHtml(markdown) {
+function isTableSeparatorLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) return false;
+  return /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/.test(trimmed);
+}
+
+function splitTableCells(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  const cells = [];
+  let current = '';
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      current += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      current += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function formatTableBlock(headerLine, bodyLines, options) {
+  const headers = splitTableCells(headerLine);
+  const rows = bodyLines.map(splitTableCells);
+  const out = [];
+
+  for (const cells of rows) {
+    if (!cells.some(Boolean)) continue;
+    const first = formatInlineMarkdown(cells[0] || '', options);
+    if (headers.length <= 2) {
+      const second = formatInlineMarkdown(cells[1] || '', options);
+      out.push(second ? `• <b>${first}</b>: ${second}` : `• <b>${first}</b>`);
+      continue;
+    }
+    out.push(`• <b>${first}</b>`);
+    for (let col = 1; col < Math.max(headers.length, cells.length); col += 1) {
+      const rawVal = cells[col] || '';
+      if (!rawVal) continue;
+      const val = formatInlineMarkdown(rawVal, options);
+      const label = headers[col] ? `${escapeHtml(headers[col])}: ` : '';
+      out.push(`  ◦ ${label}${val}`);
+    }
+  }
+
+  return out.join('\n');
+}
+
+function formatMarkdownBlocks(text, options = undefined) {
+  const lines = String(text ?? '').split('\n');
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // GFM pipe tables
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const bodyLines = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() && lines[j].includes('|')) {
+        bodyLines.push(lines[j]);
+        j += 1;
+      }
+      if (bodyLines.length > 0) {
+        out.push(formatTableBlock(line, bodyLines, options));
+        i = j;
+        continue;
+      }
+    }
+
+    // Blockquotes (> ...)
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines = [];
+      let j = i;
+      while (j < lines.length && /^\s*>\s?/.test(lines[j])) {
+        quoteLines.push(formatInlineMarkdown(lines[j].replace(/^\s*>\s?/, ''), options));
+        j += 1;
+      }
+      out.push(`<blockquote>${quoteLines.join('\n')}</blockquote>`);
+      i = j;
+      continue;
+    }
+
+    // Horizontal rules (---, ***, ___)
+    if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+      out.push('──────────');
+      i += 1;
+      continue;
+    }
+
+    // Headings (# ... )
+    const headingMatch = line.match(/^#{1,6}\s+(.+?)\s*#*$/);
+    if (headingMatch) {
+      out.push(`<b>${formatInlineMarkdown(headingMatch[1], options)}</b>`);
+      i += 1;
+      continue;
+    }
+
+    // Task lists (- [x] / - [ ])
+    const taskMatch = line.match(/^(\s*)[-*+]\s+\[([ xX])\]\s+(.+)$/);
+    if (taskMatch) {
+      const indent = taskMatch[1].length >= 2 ? '  ' : '';
+      const mark = taskMatch[2].toLowerCase() === 'x' ? '☑' : '☐';
+      out.push(`${indent}${mark} ${formatInlineMarkdown(taskMatch[3], options)}`);
+      i += 1;
+      continue;
+    }
+
+    // Unordered bullet lists (- / * / +)
+    const bulletMatch = line.match(/^(\s*)[-*+]\s+(.+)$/);
+    if (bulletMatch) {
+      const spaces = bulletMatch[1].length;
+      const prefix = spaces >= 4 ? '    ▪ ' : spaces >= 2 ? '  ◦ ' : '• ';
+      out.push(`${prefix}${formatInlineMarkdown(bulletMatch[2], options)}`);
+      i += 1;
+      continue;
+    }
+
+    out.push(formatInlineMarkdown(line, options));
+    i += 1;
+  }
+
+  return out.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+
+function markdownToTelegramHtml(markdown, options = undefined) {
   const source = String(markdown ?? '').replace(/\r\n/g, '\n');
   if (!source) return '';
   const parts = [];
@@ -102,7 +459,7 @@ function markdownToTelegramHtml(markdown) {
 
   while ((match = fenceRegex.exec(source)) !== null) {
     if (match.index > lastIndex) {
-      parts.push(formatInlineMarkdown(source.slice(lastIndex, match.index)));
+      parts.push(formatMarkdownBlocks(source.slice(lastIndex, match.index), options));
     }
     const code = match[2].replace(/\n$/, '');
     parts.push(`<pre><code>${escapeHtml(code)}</code></pre>`);
@@ -110,7 +467,7 @@ function markdownToTelegramHtml(markdown) {
   }
 
   if (lastIndex < source.length) {
-    parts.push(formatInlineMarkdown(source.slice(lastIndex)));
+    parts.push(formatMarkdownBlocks(source.slice(lastIndex), options));
   }
 
   return parts.join('');
@@ -166,13 +523,27 @@ function splitPlainText(text, maxLength = MAX_TELEGRAM_LENGTH) {
   return chunks;
 }
 
-function splitMarkdownForTelegram(markdown, maxLength = MAX_TELEGRAM_LENGTH) {
+function splitMarkdownForTelegram(markdown, maxLength = MAX_TELEGRAM_LENGTH, options = undefined) {
   const rawChunks = splitPlainText(markdown, Math.min(maxLength, 3200));
   return rawChunks.map(chunk => {
-    const html = markdownToTelegramHtml(chunk);
+    const html = markdownToTelegramHtml(chunk, options);
     if (html.length <= 4096) return { text: html, parseMode: 'HTML' };
-    return { text: chunk.slice(0, 4096), parseMode: undefined };
+    return { text: stripHtmlToPlainText(html).slice(0, 4096), parseMode: undefined };
   });
+}
+
+function formatStreamingPreviewHtml(text, options = undefined) {
+  let snippet = String(text ?? '').replace(/\r\n/g, '\n');
+  if (snippet.length > 3400) {
+    snippet = `...\n${snippet.slice(-3300)}`;
+  }
+  const fenceCount = (snippet.match(/```/g) || []).length;
+  if (fenceCount % 2 === 1) {
+    snippet = `${snippet}\n\`\`\``;
+  }
+  const html = markdownToTelegramHtml(snippet, options);
+  if (html.length <= 3600) return html;
+  return escapeHtml(stripHtmlToPlainText(html).slice(-3500));
 }
 
 function formatPreviewText(preview) {
@@ -494,9 +865,11 @@ module.exports = {
   MAX_TELEGRAM_LENGTH,
   EFFORT_LABELS,
   escapeHtml,
+  stripHtmlToPlainText,
   markdownToTelegramHtml,
   splitPlainText,
   splitMarkdownForTelegram,
+  formatStreamingPreviewHtml,
   formatPreviewText,
   formatApprovalMessage,
   parseAutoApprovalNotice,

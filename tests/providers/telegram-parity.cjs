@@ -519,6 +519,50 @@ for (const providerId of listProviderIds()) {
       assert.ok(/renova em \d{2}\/\d{2}\/\d{4}/.test(usageMsg.payload.text), `data formatada ausente para ${providerId}: ${usageMsg.payload.text}`);
       assert.ok(!usageMsg.payload.text.includes(String(resetSec)), `timestamp bruto exposto para ${providerId}: ${usageMsg.payload.text}`);
 
+      // 4.6. Mensagens com links file://, caminhos do projeto, listas, tabelas e streaming preview chegam legíveis no Telegram em todos os provedores
+      const fileUrlRoot = projectDir.replace(/\\/g, '/').replace(/^\/?/, '/');
+      const idxBeforeReadable = apiCalls.length;
+      controller.emit({
+        type: 'conversation-preview',
+        id: sessionId,
+        preview: {
+          tools: [{ name: 'read_file', status: 'running' }],
+          drafts: [`- Analisando [telegram-format.cjs](file://${fileUrlRoot}/electron/services/telegram-format.cjs#L65-L93)`],
+        },
+      });
+      const previewMsg = await waitFor(() => apiCalls
+        .slice(idxBeforeReadable)
+        .find(c => c.method === 'sendMessage' && c.payload.text?.includes('Em andamento...')));
+      assert.ok(previewMsg.payload.text.includes('<code>telegram-format.cjs:65-93</code>'), `preview não formatou link file:// para ${providerId}: ${previewMsg.payload.text}`);
+      assert.ok(!previewMsg.payload.text.includes('file://'), `preview expôs file:// para ${providerId}: ${previewMsg.payload.text}`);
+      assert.equal(previewMsg.payload.link_preview_options?.is_disabled, true, `link preview deveria estar desabilitado no preview (${providerId})`);
+
+      const idxBeforeRichMsg = apiCalls.length;
+      session.conversation.add({
+        kind: 'assistant',
+        text: [
+          `- Testes: [telegram-parity.cjs](file://${fileUrlRoot}/tests/providers/telegram-parity.cjs#L510-L535) e [ver bot](file://${fileUrlRoot}/electron/services/telegram-bot.cjs#L400).`,
+          '',
+          '> Resumo validado',
+          '',
+          '| Arquivo | Status |',
+          '| --- | --- |',
+          '| `telegram-format.cjs` | OK |',
+        ].join('\n'),
+      });
+      controller.emit({ type: 'conversation-changed', id: sessionId });
+      const richMsg = await waitFor(() => apiCalls
+        .slice(idxBeforeRichMsg)
+        .find(c => c.method === 'sendMessage' && c.payload.text?.includes('telegram-parity.cjs:510-535')));
+      assert.equal(richMsg.payload.parse_mode, 'HTML', `parse_mode HTML esperado para ${providerId}`);
+      assert.equal(richMsg.payload.link_preview_options?.is_disabled, true, `link preview deveria estar desabilitado (${providerId})`);
+      assert.ok(!richMsg.payload.text.includes('file://'), `URL file:// não deve vazar para ${providerId}: ${richMsg.payload.text}`);
+      assert.ok(richMsg.payload.text.includes('• Testes: <code>telegram-parity.cjs:510-535</code>'), `lista/link de arquivo mal formatado para ${providerId}: ${richMsg.payload.text}`);
+      assert.ok(richMsg.payload.text.includes('ver bot (<code>electron/services/telegram-bot.cjs:400</code>)'), `caminho relativo descritivo ausente para ${providerId}: ${richMsg.payload.text}`);
+      assert.ok(richMsg.payload.text.includes('<blockquote>Resumo validado</blockquote>'), `blockquote ausente para ${providerId}: ${richMsg.payload.text}`);
+      assert.ok(richMsg.payload.text.includes('• <b><code>telegram-format.cjs</code></b>: OK'), `tabela não convertida para ${providerId}: ${richMsg.payload.text}`);
+      assert.ok(!richMsg.payload.text.includes('| --- |'), `separador de tabela cru exposto para ${providerId}: ${richMsg.payload.text}`);
+
       // 5. Encerrar sessão via /stop fecha no desktop (detach + hidden + session-closed) sem duplicar aviso no Telegram
       const beforeStopMsgs = apiCalls.filter(c => c.method === 'sendMessage').length;
       await bot.handleUpdate(makeMsg(6, '/stop'));

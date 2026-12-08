@@ -3,7 +3,9 @@ const path = require('node:path');
 const { Bot, InlineKeyboard, InputFile } = require('grammy');
 const {
   escapeHtml,
+  stripHtmlToPlainText,
   splitMarkdownForTelegram,
+  formatStreamingPreviewHtml,
   formatPreviewText,
   formatApprovalMessage,
   parseAutoApprovalNotice,
@@ -344,7 +346,7 @@ function createTelegramBotService({
     try {
       return await api.sendMessage(chatId, html, threadOptions(threadId, { parse_mode: 'HTML', ...extra }));
     } catch {
-      const plain = html.replace(/<[^>]+>/g, '');
+      const plain = stripHtmlToPlainText(html);
       return api.sendMessage(chatId, plain.slice(0, 4096), threadOptions(threadId, extra));
     }
   }
@@ -356,7 +358,7 @@ function createTelegramBotService({
       const desc = String(error?.description || error?.message || '');
       if (/message is not modified/i.test(desc)) return null;
       if (!/can't parse entities/i.test(desc)) throw error;
-      const plain = html.replace(/<[^>]+>/g, '');
+      const plain = stripHtmlToPlainText(html);
       return api.editMessageText(chatId, messageId, plain.slice(0, 4096), extra);
     }
   }
@@ -374,20 +376,26 @@ function createTelegramBotService({
     return next;
   }
 
-  async function sendFormattedMarkdown(api, chatId, threadId, markdown, { footerHtml = '' } = {}) {
+  async function sendFormattedMarkdown(api, chatId, threadId, markdown, { footerHtml = '', projectDir = undefined } = {}) {
     const text = String(markdown ?? '').trim();
     if (!text) return;
+    const formatOpts = projectDir ? { projectDir } : undefined;
     const suffix = footerHtml ? `\n\n${footerHtml}` : '';
+    const linkPreviewExtra = { link_preview_options: { is_disabled: true } };
     if (text.length > LONG_DOCUMENT_THRESHOLD) {
       const preview = text.slice(0, 1200) + '\n\n... (resposta completa anexada em arquivo)';
-      const chunks = splitMarkdownForTelegram(preview);
+      const chunks = splitMarkdownForTelegram(preview, undefined, formatOpts);
       for (let i = 0; i < chunks.length; i += 1) {
         const chunk = chunks[i];
         const isLast = i === chunks.length - 1;
         const body = isLast && suffix && chunk.parseMode === 'HTML' && (chunk.text.length + suffix.length) <= 4096
           ? chunk.text + suffix
           : chunk.text;
-        await api.sendMessage(chatId, body, threadOptions(threadId, chunk.parseMode ? { parse_mode: chunk.parseMode } : {}));
+        await api.sendMessage(
+          chatId,
+          body,
+          threadOptions(threadId, chunk.parseMode ? { parse_mode: chunk.parseMode, ...linkPreviewExtra } : linkPreviewExtra),
+        );
       }
       await api.sendDocument(
         chatId,
@@ -396,7 +404,7 @@ function createTelegramBotService({
       );
       return;
     }
-    const chunks = splitMarkdownForTelegram(text);
+    const chunks = splitMarkdownForTelegram(text, undefined, formatOpts);
     let footerSent = !suffix;
     for (let i = 0; i < chunks.length; i += 1) {
       const chunk = chunks[i];
@@ -407,10 +415,14 @@ function createTelegramBotService({
         footerSent = true;
       }
       try {
-        await api.sendMessage(chatId, body, threadOptions(threadId, chunk.parseMode ? { parse_mode: chunk.parseMode } : {}));
+        await api.sendMessage(
+          chatId,
+          body,
+          threadOptions(threadId, chunk.parseMode ? { parse_mode: chunk.parseMode, ...linkPreviewExtra } : linkPreviewExtra),
+        );
       } catch {
-        const plainFooter = footerSent && footerHtml ? `\n\n${footerHtml.replace(/<[^>]+>/g, '')}` : '';
-        await api.sendMessage(chatId, (chunk.text.replace(/<[^>]+>/g, '') + plainFooter).slice(0, 4096), threadOptions(threadId));
+        const plainFooter = footerSent && footerHtml ? `\n\n${stripHtmlToPlainText(footerHtml)}` : '';
+        await api.sendMessage(chatId, (stripHtmlToPlainText(chunk.text) + plainFooter).slice(0, 4096), threadOptions(threadId));
       }
     }
     if (!footerSent && footerHtml) {
@@ -524,15 +536,17 @@ function createTelegramBotService({
     const text = entry.pendingText;
     if (!text || text === entry.lastText) return;
     const session = sessionId ? controller.getSessionInfo(sessionId) : null;
+    const projectDir = session?.project || controller.getProject?.();
     const indicator = session ? `\n${formatSessionIndicator(session, controller.drivers)}` : '';
-    const snippet = text.length > 3400 ? `...\n${text.slice(-3300)}` : text;
-    const formatted = `⏳ <b>Em andamento...</b>${indicator}\n\n${escapeHtml(snippet)}`;
+    const previewHtml = formatStreamingPreviewHtml(text, projectDir ? { projectDir } : undefined);
+    const formatted = `⏳ <b>Em andamento...</b>${indicator}\n\n${previewHtml}`;
+    const previewOptions = { parse_mode: 'HTML', link_preview_options: { is_disabled: true } };
     try {
       if (!entry.messageId) {
-        const sent = await api.sendMessage(chatId, formatted, threadOptions(threadId, { parse_mode: 'HTML' }));
+        const sent = await api.sendMessage(chatId, formatted, threadOptions(threadId, previewOptions));
         entry.messageId = sent.message_id;
       } else {
-        await api.editMessageText(chatId, entry.messageId, formatted, { parse_mode: 'HTML' });
+        await api.editMessageText(chatId, entry.messageId, formatted, previewOptions);
       }
       entry.lastText = text;
     } catch {
@@ -813,7 +827,8 @@ function createTelegramBotService({
               if (stream?.messageId) {
                 try { await api.deleteMessage(chatId, stream.messageId); } catch {}
               }
-              await sendFormattedMarkdown(api, chatId, threadId, entry.text, { footerHtml: indicator });
+              const projectDir = session?.project || binding.project || controller.getProject?.();
+              await sendFormattedMarkdown(api, chatId, threadId, entry.text, { footerHtml: indicator, projectDir });
             }
           } else if (entry.kind === 'error' && entry.text) {
             await flushAutoApprovals();

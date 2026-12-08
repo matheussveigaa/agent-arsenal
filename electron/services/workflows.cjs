@@ -73,6 +73,7 @@ function validateWorkflow(input) {
       valid(!events.has('completed'), `Use apenas resultados do agente ou Turno concluído nas saídas de sucesso de ${name}.`);
     }
     valid(step.execution === undefined || ['orchestrator', 'subagent'].includes(step.execution), `Execução inválida em ${name}.`);
+    valid(step.isolateWorktree === undefined || typeof step.isolateWorktree === 'boolean', `Configuração de worktree inválida em ${name}.`);
     const models = {};
     for (const provider of ['claude', 'codex', 'antigravity']) {
       const settings = launchOptions(step.models?.[provider], provider);
@@ -80,6 +81,7 @@ function validateWorkflow(input) {
     }
     return { id: step.id, name, kind: step.kind, ...content, transitions,
       ...(step.execution === 'subagent' ? { execution: 'subagent' } : {}),
+      ...(step.execution === 'subagent' && step.isolateWorktree === true ? { isolateWorktree: true } : {}),
       ...(Object.keys(models).length ? { models } : {}) };
   });
   const byId = new Map(steps.map(step => [step.id, step]));
@@ -310,7 +312,8 @@ function prepareWorkflow(workflow, catalog, { request, message, images, buildPro
     const contract = outcomes.length ? `\n\nDepois de explicar o resultado, termine a resposta com uma única linha JSON no formato ${JSON.stringify({ workflowEvent: outcomes[0] })}. Use apenas um destes valores para workflowEvent: ${outcomes.join(', ')}. Classifique de acordo com o trabalho que você observou nesta etapa.` : '';
     const prompt = buildPrompt(`Workflow ${workflow.name} · etapa ${step.name}\n\n${action}${contract}`, step);
     valid(prompt.length <= 16000 && !prompt.includes('\0'), `Reduza o tamanho da tarefa, da ação ou do AGENTS.md para executar ${step.name}.`);
-    return { id: step.id, name: step.name, transitions: step.transitions, prompt, execution: step.execution, models: step.models };
+    return { id: step.id, name: step.name, transitions: step.transitions, prompt, execution: step.execution, models: step.models,
+      ...(step.isolateWorktree ? { isolateWorktree: true } : {}) };
   });
   const concurrent = steps.some(step => step.execution === 'subagent'
     || step.transitions.some(transition => transition.parallel?.length || transition.waitForSubagents));
