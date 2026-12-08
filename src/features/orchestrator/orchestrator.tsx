@@ -1,5 +1,5 @@
 import { Children, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, ClipboardCheck, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
+import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, ClipboardCheck, Clock, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
@@ -45,6 +45,7 @@ const commands = [
   { name: 'status', label: 'Ver o estado da sessão' },
   { name: 'resume', label: 'Retomar uma conversa' },
   { name: 'subagente', label: 'Configurar um subagente' },
+  { name: 'cron', label: 'Abrir modal de crons agendadas deste chat' },
   { name: 'skills', label: 'Selecionar skills para a próxima mensagem' },
   { name: 'mcp', label: 'Ver como conectar servidores MCP' },
   { name: 'caveman', label: 'Alterar modo Caveman (off|lite|full|ultra)' },
@@ -744,7 +745,7 @@ function ChatProviderIcon({ provider }: { provider: string }) {
 }
 
 export function OrchestratorComposer({ session, conversation, modelOpen, closePanel, draft, updateDraft, delegate, openPanel, entries, running, recovering,
-  autonomous, cavemanMode = 'ultra', provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow, onOpenWorkflowVisual, onOpenCodeFile, onOpenMcpManager }: {
+  autonomous, cavemanMode = 'ultra', provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow, onOpenWorkflowVisual, onOpenCodeFile, onOpenMcpManager, cronActiveCount = 0, cronRunningCount = 0, onOpenCrons }: {
   session: AgentSession; conversation?: Conversation; modelOpen: boolean; closePanel(): void;
   draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
   openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean; autonomous: boolean; cavemanMode?: CavemanMode;
@@ -753,6 +754,9 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
   workflows: Workflow[]; workflow?: string; selectWorkflow(id?: string): void; onOpenWorkflowVisual?: () => void;
   onOpenCodeFile?: (target: CodeFileTarget) => void;
   onOpenMcpManager?: () => void;
+  cronActiveCount?: number;
+  cronRunningCount?: number;
+  onOpenCrons?: () => void;
 }) {
   const { id, project, contextId } = session;
   const { message, images, skills: selectedSkills } = draft;
@@ -984,6 +988,7 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
       }
       if (args && command.name !== 'subagente') { setError('Use /' + command.name + ' para abrir o seletor.'); return; }
       if (command.name === 'subagente') delegate(args?.trim() ?? '');
+      else if (command.name === 'cron') onOpenCrons?.();
       else if (command.name === 'skills' || command.name === 'mcp') setExtras(command.name);
       else openPanel(command.name);
       setError('');
@@ -1170,6 +1175,14 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
               void send();
             }
           }}/>
+        {onOpenCrons && <button type="button"
+          className={`orchestrator-integrations-toggle cron-composer-open ${cronRunningCount > 0 ? 'has-running' : ''}`}
+          aria-label="Crons agendadas deste chat"
+          title="Ver e gerenciar crons vinculadas a este chat (/cron)"
+          onClick={onOpenCrons}>
+          {cronRunningCount > 0 ? <LoaderCircle size={15} className="spin" aria-hidden="true"/> : <Clock size={15} aria-hidden="true"/>}
+          {cronActiveCount > 0 && <span className="cron-composer-badge">{cronActiveCount}</span>}
+        </button>}
       </div>
       <div className="orchestrator-composer-options">
         {selectedProvider &&

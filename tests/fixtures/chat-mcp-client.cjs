@@ -19,7 +19,13 @@ async function tryChatMcp(url, prompt, { discover = false } = {}) {
   check.equal(initialize.protocolVersion, '2025-06-18');
   await rpc('notifications/initialized', undefined, true);
   const { tools } = await rpc('tools/list');
-  check.deepEqual(tools.map(tool => tool.name), ['list_skills', 'read_skill', 'launch_subagent']);
+  const names = tools.map(tool => tool.name);
+  const base = ['list_skills', 'read_skill', 'launch_subagent'];
+  const withCrons = [...base, 'schedule_cron', 'list_crons', 'pause_cron', 'cancel_cron'];
+  check.ok(
+    JSON.stringify(names) === JSON.stringify(base) || JSON.stringify(names) === JSON.stringify(withCrons),
+    `Unexpected MCP tools: ${names.join(', ')}`,
+  );
   const call = (name, args) => rpc('tools/call', { name, arguments: args });
   const catalog = await call('list_skills');
   const { id: skillId, scope } = JSON.parse(catalog.content[0].text).find(skill => skill.name === 'Skill multi teste A');

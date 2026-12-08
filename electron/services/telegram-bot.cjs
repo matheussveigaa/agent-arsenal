@@ -45,6 +45,7 @@ const BOT_COMMANDS = [
   { command: 'caveman', description: 'Alterar modo Caveman (off|lite|full|ultra)' },
   { command: 'skills', description: 'Selecionar skills para a próxima mensagem' },
   { command: 'workflow', description: 'Executar ou controlar workflow' },
+  { command: 'crons', description: 'Listar e controlar crons agendadas da sessão atual' },
   { command: 'review', description: 'Ver ou decidir a revisão de plano/OpenSpec pendente' },
   { command: 'queue', description: 'Gerenciar fila de mensagens' },
   { command: 'usage', description: 'Ver uso de tokens e limites' },
@@ -975,6 +976,29 @@ function createTelegramBotService({
     if (!bot) return;
     const api = bot.api;
 
+    if (event.type === 'cron-event' && event.parentId && event.cronEvent) {
+      await enqueueSessionEvent(event.parentId, async () => {
+        const bindings = await configStore.findBindingsBySession(event.parentId);
+        if (!bindings.length) return;
+        const { type, job, run, reason } = event.cronEvent;
+        let notice = '';
+        if (type === 'started') {
+          notice = `⏰ <b>Cron iniciada:</b> ${escapeHtml(job.name)} (<code>${escapeHtml(job.scheduleLabel)}</code>)`;
+        } else if (type === 'failed') {
+          const detail = (run?.error || run?.summary || 'erro na execução').slice(0, 300);
+          notice = `❌ <b>Cron falhou:</b> ${escapeHtml(job.name)} — ${escapeHtml(detail)}`;
+        } else if (type === 'canceled' && reason !== 'Chat encerrado.' && reason !== 'Chat excluído.') {
+          notice = `🛑 <b>Cron cancelada:</b> ${escapeHtml(job.name)}`;
+        }
+        if (!notice) return;
+        for (const binding of bindings) {
+          const { chatId, threadId } = parseBindingKey(binding.key);
+          await safeSendHtml(api, chatId, threadId, notice);
+        }
+      });
+      return;
+    }
+
     if (event.type === 'plan-review-updated' && event.id) {
       await enqueueSessionEvent(event.id, async () => {
         const bindings = await configStore.findBindingsBySession(event.id);
@@ -1106,6 +1130,7 @@ function createTelegramBotService({
         '/caveman [off|lite|full|ultra] — alterar compressão de saída (padrão: ultra)',
         '/skills — selecionar skills para a próxima mensagem',
         '/workflow — executar ou controlar workflow',
+        '/crons — listar e gerenciar crons da sessão atual',
         '/queue — gerenciar fila de mensagens',
         '/usage — ver uso de tokens e limites',
         '/memory [context|project] [texto] — ler/salvar notas',
@@ -2287,6 +2312,61 @@ function createTelegramBotService({
       );
     });
 
+    function buildCronsView(sessionId) {
+      const items = typeof controller.listCrons === 'function' ? controller.listCrons(sessionId) : [];
+      const activeItems = items.filter(item => item.running || item.status === 'active' || item.status === 'paused');
+      const finishedItems = items.filter(item => !item.running && (item.status === 'completed' || item.status === 'canceled'));
+      const kb = new InlineKeyboard();
+      if (!items.length) {
+        kb.text('🔄 Atualizar', registerCallback({ action: 'cron-refresh', sessionId }));
+        return {
+          html: '⏰ <b>Crons da sessão atual</b>\n\nNenhuma cron vinculada a este chat.\n<i>Peça ao orquestrador no chat para agendar uma cron recorrente ou única.</i>',
+          kb,
+        };
+      }
+      const lines = ['⏰ <b>Crons da sessão atual</b>'];
+      if (activeItems.length) {
+        lines.push('', `<b>Ativas &amp; Rodando (${activeItems.length})</b>`);
+        activeItems.forEach((item, idx) => {
+          const badge = item.running ? '⏳ Rodando' : item.status === 'paused' ? '⏸️ Pausada' : '🟢 Agendada';
+          const nextInfo = item.nextRunAt ? ` · próx: <code>${escapeHtml(item.nextRunAt.slice(11, 19))}Z</code>` : '';
+          lines.push(`${idx + 1}. <b>${escapeHtml(item.name)}</b> — ${badge} (<code>${escapeHtml(item.scheduleLabel)}</code> · ${item.runCount}x${nextInfo})`);
+          if (item.running) {
+            kb.text(`🛑 Cancelar #${idx + 1}`, registerCallback({ action: 'cron-cancel', sessionId, cronId: item.id })).row();
+          } else {
+            const paused = item.status === 'paused';
+            kb
+              .text(paused ? `▶️ Retomar #${idx + 1}` : `⏸️ Pausar #${idx + 1}`, registerCallback({ action: 'cron-pause', sessionId, cronId: item.id, paused: !paused }))
+              .text(`⚡ Agora #${idx + 1}`, registerCallback({ action: 'cron-run-now', sessionId, cronId: item.id }))
+              .text(`🛑 Cancelar #${idx + 1}`, registerCallback({ action: 'cron-cancel', sessionId, cronId: item.id }))
+              .row();
+          }
+        });
+      }
+      if (finishedItems.length) {
+        lines.push('', `<b>Finalizadas (${finishedItems.length})</b>`);
+        finishedItems.slice(0, 10).forEach(item => {
+          const badge = item.status === 'canceled' ? '🛑 Cancelada' : item.lastStatus === 'failed' ? '❌ Falhou' : '✅ Concluída';
+          lines.push(`• <b>${escapeHtml(item.name)}</b> — ${badge} (<code>${escapeHtml(item.scheduleLabel)}</code> · ${item.runCount}x)`);
+        });
+      }
+      kb.text('🔄 Atualizar', registerCallback({ action: 'cron-refresh', sessionId }));
+      return { html: lines.join('\n'), kb };
+    }
+
+    instance.command('crons', async ctx => {
+      const threadId = ctx.message?.message_thread_id;
+      const key = bindingKey(ctx.chat.id, threadId);
+      const resolved = await resolveBinding(key);
+      const session = resolved.sessionId ? controller.getSessionInfo(resolved.sessionId) : null;
+      if (!session) {
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, 'Nenhuma sessão ativa vinculada.');
+        return;
+      }
+      const { html, kb } = buildCronsView(session.id);
+      await safeSendHtml(ctx.api, ctx.chat.id, threadId, html, { reply_markup: kb });
+    });
+
     // Inline keyboard callbacks
     instance.on('callback_query:data', async ctx => {
       const data = ctx.callbackQuery.data;
@@ -2306,6 +2386,37 @@ function createTelegramBotService({
             await ctx.answerCallbackQuery({ text: 'Cancelado.' });
             await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
             break;
+
+          case 'cron-refresh': {
+            const { html, kb } = buildCronsView(payload.sessionId);
+            await ctx.answerCallbackQuery({ text: 'Lista atualizada.' });
+            await ctx.editMessageText(html, { parse_mode: 'HTML', reply_markup: kb }).catch(() => {});
+            break;
+          }
+
+          case 'cron-pause': {
+            await controller.pauseCron(payload.sessionId, payload.cronId, Boolean(payload.paused));
+            const { html, kb } = buildCronsView(payload.sessionId);
+            await ctx.answerCallbackQuery({ text: payload.paused ? 'Cron pausada.' : 'Cron retomada.' });
+            await ctx.editMessageText(html, { parse_mode: 'HTML', reply_markup: kb }).catch(() => {});
+            break;
+          }
+
+          case 'cron-run-now': {
+            await controller.runCronNow(payload.sessionId, payload.cronId);
+            const { html, kb } = buildCronsView(payload.sessionId);
+            await ctx.answerCallbackQuery({ text: 'Execução iniciada.' });
+            await ctx.editMessageText(html, { parse_mode: 'HTML', reply_markup: kb }).catch(() => {});
+            break;
+          }
+
+          case 'cron-cancel': {
+            await controller.cancelCron(payload.sessionId, payload.cronId);
+            const { html, kb } = buildCronsView(payload.sessionId);
+            await ctx.answerCallbackQuery({ text: 'Cron cancelada.' });
+            await ctx.editMessageText(html, { parse_mode: 'HTML', reply_markup: kb }).catch(() => {});
+            break;
+          }
 
           case 'select-project':
             await controller.selectProject(payload.directory);

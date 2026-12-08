@@ -10,7 +10,7 @@ const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode, parseCavemanMode } = require
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
-  onPlanReviewReady, cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
+  cronActions, onPlanReviewReady, cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
   const events = new EventEmitter();
   const queue = [];
   let worker;
@@ -243,6 +243,69 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
                   launching = false;
                 }
               },
+              ...(cronActions ? {
+                cron: {
+                  async schedule(args, signal) {
+                    if (signal.aborted || closing || interrupted || !worker) return toolText('O turno foi encerrado.', true);
+                    if (launching) return toolText('Aguarde a solicitação em andamento.', true);
+                    launching = true;
+                    try {
+                      const scheduleSummary = args.scheduleType === 'cron'
+                        ? `cron ${args.cronExpression}`
+                        : args.scheduleType === 'interval'
+                          ? `a cada ${args.intervalSeconds}s`
+                          : args.delaySeconds
+                            ? `única em ${args.delaySeconds}s`
+                            : `única em ${args.runAt}`;
+                      const detail = [
+                        args.name ? `Nome: ${args.name}` : '',
+                        `Agenda: ${scheduleSummary}`,
+                        `Tarefa: ${args.task}`,
+                        args.context ? `Contexto: ${args.context}` : '',
+                      ].filter(Boolean).join('\n');
+                      const allowed = await worker.requestApproval({ title: 'Agendar cron no Agent Arsenal', detail, cwd }, signal);
+                      if (!allowed || closing || interrupted || signal.aborted) return toolText('Agendamento de cron não autorizado.', true);
+                      const created = await cronActions.create({ ...args, createdBy: 'orchestrator' });
+                      activity('notice', `Cron agendada · ${created.name} (${created.scheduleLabel})`);
+                      return toolText(JSON.stringify({
+                        id: created.id,
+                        name: created.name,
+                        status: created.status,
+                        scheduleLabel: created.scheduleLabel,
+                        nextRunAt: created.nextRunAt,
+                        message: `Cron "${created.name}" agendada (${created.scheduleLabel}). Os resultados serão entregues neste chat em repasses separados.`,
+                      }));
+                    } finally {
+                      launching = false;
+                    }
+                  },
+                  async list() {
+                    const items = await cronActions.list();
+                    return toolText(JSON.stringify(items.map(item => ({
+                      id: item.id,
+                      name: item.name,
+                      status: item.status,
+                      running: item.running,
+                      scheduleLabel: item.scheduleLabel,
+                      nextRunAt: item.nextRunAt,
+                      lastRunAt: item.lastRunAt,
+                      lastStatus: item.lastStatus,
+                      runCount: item.runCount,
+                      skippedCount: item.skippedCount,
+                    }))));
+                  },
+                  async pause(id, paused) {
+                    const updated = await cronActions.pause(id, paused);
+                    activity('notice', `Cron ${paused ? 'pausada' : 'retomada'} · ${updated.name}`);
+                    return toolText(JSON.stringify({ id: updated.id, name: updated.name, status: updated.status, nextRunAt: updated.nextRunAt }));
+                  },
+                  async cancel(id) {
+                    const canceled = await cronActions.cancel(id);
+                    activity('notice', `Cron cancelada · ${canceled.name}`);
+                    return toolText(JSON.stringify({ id: canceled.id, name: canceled.name, status: canceled.status }));
+                  },
+                },
+              } : {}),
             });
             if (closing || interrupted) continue;
           }
