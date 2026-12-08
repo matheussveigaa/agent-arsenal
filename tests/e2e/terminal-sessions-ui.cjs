@@ -6,22 +6,38 @@ const { spawn } = require('node:child_process');
 const { pause, waitFor, client } = require('./helpers.cjs');
 
 (async () => {
+  const root = path.resolve(__dirname, '..', '..');
+  const windows = process.platform === 'win32';
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'arsenal-persistence-'));
   const profile = path.join(temporary, 'profile');
   const alpha = path.join(temporary, 'Alpha');
   const beta = path.join(temporary, 'Beta');
   const fixtureBin = path.join(temporary, 'bin');
   await Promise.all([profile, alpha, beta, fixtureBin].map(folder => fs.mkdir(folder)));
-  await fs.writeFile(path.join(fixtureBin, 'claude'), '#!/bin/sh\nprintf "CLAUDE_ARGS: %s\\n" "$*"\nexec sleep 50\n', { mode: 0o755 });
-  await fs.writeFile(path.join(fixtureBin, 'codex'), '#!/bin/sh\nprintf \'%s\\n\' \'{"type":"thread.started","thread_id":"12345678-1234-1234-1234-123456789abc"}\' \'{"type":"item.completed","item":{"type":"agent_message","text":"Persistent worker result"}}\'\n', { mode: 0o755 });
+  if (windows) {
+    const claudeEntry = path.join(fixtureBin, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
+    const codexEntry = path.join(fixtureBin, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+    await Promise.all([claudeEntry, codexEntry].map(file => fs.mkdir(path.dirname(file), { recursive: true })));
+    await fs.writeFile(claudeEntry, 'console.log("CLAUDE_ARGS:", process.argv.slice(2).join(" ")); setInterval(() => {}, 50000);\n');
+    await fs.writeFile(codexEntry, 'console.log(JSON.stringify({type:"thread.started",thread_id:"12345678-1234-1234-1234-123456789abc"})); console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"Persistent worker result"}}));\n');
+    await fs.writeFile(path.join(fixtureBin, 'claude.cmd'), '@echo off\r\n');
+    await fs.writeFile(path.join(fixtureBin, 'codex.cmd'), '@echo off\r\n');
+  } else {
+    await fs.writeFile(path.join(fixtureBin, 'claude'), '#!/bin/sh\nprintf "CLAUDE_ARGS: %s\\n" "$*"\nexec sleep 50\n', { mode: 0o755 });
+    await fs.writeFile(path.join(fixtureBin, 'codex'), '#!/bin/sh\nprintf \'%s\\n\' \'{"type":"thread.started","thread_id":"12345678-1234-1234-1234-123456789abc"}\' \'{"type":"item.completed","item":{"type":"agent_message","text":"Persistent worker result"}}\'\n', { mode: 0o755 });
+  }
   let running;
   async function open() {
     await fs.rm(path.join(profile, 'DevToolsActivePort'), { force: true });
     const logPath = path.join(temporary, 'app.log');
     const log = await fs.open(logPath, 'w');
-    const processHandle = spawn('xvfb-run', ['-a', '/root/arsenal-build/release/linux-unpacked/agent-arsenal',
-      '--no-sandbox', '--disable-gpu', '--inspect=0', '--remote-debugging-port=0', '--user-data-dir=' + profile],
-    { cwd: '/root/arsenal-build', env: { ...process.env, PATH: fixtureBin + ':/usr/local/bin:/usr/bin:/bin' }, stdio: ['ignore', log.fd, log.fd] });
+    const executable = path.join(root, 'release', windows ? 'win-unpacked/Agent Arsenal.exe' : 'linux-unpacked/agent-arsenal');
+    const args = ['--no-sandbox', '--disable-gpu', '--inspect=0', '--remote-debugging-port=0', '--user-data-dir=' + profile];
+    const env = { ...process.env, CODEX_HOME: path.join(temporary, 'codex-home'), CLAUDE_CONFIG_DIR: path.join(temporary, 'claude-home') };
+    const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') ?? 'PATH';
+    env[pathKey] = fixtureBin + path.delimiter + (windows ? env[pathKey] : '/usr/local/bin:/usr/bin:/bin');
+    const processHandle = spawn(windows ? executable : 'xvfb-run', windows ? args : ['-a', executable, ...args],
+      { cwd: root, env, windowsHide: true, stdio: ['ignore', log.fd, log.fd] });
     await log.close();
     running = processHandle;
     const inspect = await waitFor(async () => (await fs.readFile(logPath, 'utf8')).match(/ws:\/\/127\.0\.0\.1:\d+\/[^\s]+/)?.[0]).catch(async error => {
@@ -31,6 +47,7 @@ const { pause, waitFor, client } = require('./helpers.cjs');
     const port = await waitFor(async () => (await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]);
     const target = await waitFor(async () => (await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()).find(item => item.url.includes('dist/index.html')));
     const app = await client(target.webSocketDebuggerUrl);
+    if (windows) await main.run(`process.mainModule.require('electron').BrowserWindow.getAllWindows().forEach(w => w.webContents.setBackgroundThrottling(false)); true`);
     await waitFor(() => app.run('Boolean(document.querySelector(".projects"))'));
     return { app, main, processHandle };
   }

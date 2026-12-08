@@ -1,12 +1,12 @@
 .workflow-editor { display: grid; gap: 14px; min-width: 0; }
 .workflow-editor fieldset { display: grid; gap: 14px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .workflow-editor label, .workflow-chat-picker { margin: 0; color: #aebbb1; font-size: 11px; letter-spacing: 0; }
-.workflow-editor input, .workflow-editor select, .workflow-editor textarea, .workflow-chat-picker select {
+.workflow-editor input:not([type="checkbox"]), .workflow-editor select, .workflow-editor textarea, .workflow-chat-picker select {
   display: block; width: 100%; min-width: 0; margin-top: 5px; padding: 8px 10px; border: 1px solid #3c4a41;
   border-radius: 7px; background: #131916; color: #e4eee5; font: inherit; font-weight: 400; color-scheme: dark;
   transition: border-color 120ms ease, background 120ms ease;
 }
-.workflow-editor input:focus, .workflow-editor select:focus, .workflow-editor textarea:focus {
+.workflow-editor input:not([type="checkbox"]):focus, .workflow-editor select:focus, .workflow-editor textarea:focus {
   outline: none; border-color: #a9d67d; background: #161e1a;
 }
 .workflow-editor textarea { resize: vertical; min-height: 92px; line-height: 1.45; }
@@ -192,8 +192,9 @@
 .workflow-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .workflow-char-count { font-size: 10px; color: #7f9485; }
 
-.workflow-toggle-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
-.workflow-toggle-group { min-width: 0; }
+.workflow-toggle-row { display: flex; flex-wrap: wrap; gap: 10px; }
+.workflow-toggle-group { flex: 2 1 220px; min-width: 0; }
+.workflow-toggle-group.wide { flex: 3 1 300px; }
 .workflow-segmented {
   display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; border-radius: 8px;
   background: #121715; border: 1px solid #323f37;
@@ -201,11 +202,24 @@
 .workflow-segmented button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: #9cb0a1;
-  font: inherit; font-size: 11.5px; font-weight: 500; cursor: pointer; transition: background 120ms ease, color 120ms ease;
+  font: inherit; font-size: 11.5px; font-weight: 500; white-space: nowrap; min-width: 0; cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
 }
 .workflow-segmented button:hover:not(:disabled) { color: #e2ede4; background: #1c2520; }
 .workflow-segmented button.active { background: #27372b; color: #d5f5ad; }
 .workflow-segmented button:disabled { opacity: 0.45; cursor: not-allowed; }
+.workflow-segmented.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+/* Toggle switch rows inside the editor */
+.workflow-editor .orchestrator-mode {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 9px 12px; border: 1px solid #323f37; border-radius: 8px; background: #121715;
+  color: #d5e3d8; font-size: 12px;
+}
+.workflow-editor .orchestrator-mode-label { flex: 1 1 auto; min-width: 0; line-height: 1.35; }
+.workflow-editor .orchestrator-mode input[type="checkbox"] {
+  flex: 0 0 34px; width: 34px; height: 20px; min-width: 34px;
+}
 
 /* Model box */
 .workflow-model-box {

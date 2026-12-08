@@ -226,6 +226,76 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     assert.equal(await typeDelay('9999'), '3600', 'deve limitar intervalo máximo em 3600s');
     assert.equal(await typeDelay('-12.3'), '123', 'deve manter apenas dígitos numéricos');
 
+    // 6. Workflows: grupo Ação (3 botões em linha) e switch de 2º review automático sem quebra de layout
+    await app.run(`(() => {
+      const group = document.querySelector('.workflow-segmented[aria-label="Tipo de ação"]');
+      Array.from(group.querySelectorAll('button')).find(b => b.textContent.includes('Plano / Spec')).click();
+    })()`);
+    await waitFor(() => app.run('Boolean(Array.from(document.querySelectorAll(".workflow-editor label")).find(l => l.textContent.includes("Skill padrão de 2º review")))'));
+
+    const actionLayout = await app.run(`(() => {
+      const group = document.querySelector('.workflow-segmented[aria-label="Tipo de ação"]');
+      const groupRect = group.getBoundingClientRect();
+      const buttons = Array.from(group.querySelectorAll('button')).map(b => {
+        const r = b.getBoundingClientRect();
+        return { text: b.textContent.trim(), top: r.top, left: r.left, right: r.right, width: r.width, height: r.height };
+      });
+      const planLabel = Array.from(document.querySelectorAll('.workflow-editor label')).find(l => l.textContent.includes('Formato do planejamento'));
+      const sameSection = group.closest('.workflow-section') === planLabel?.closest('.workflow-section');
+      return { groupRight: groupRect.right, buttons, sameSection };
+    })()`);
+    assert.equal(actionLayout.buttons.length, 3, 'Grupo Ação deve ter 3 botões (Texto, Skill, Plano / Spec)');
+    for (let i = 1; i < actionLayout.buttons.length; i++) {
+      assert(Math.abs(actionLayout.buttons[i].top - actionLayout.buttons[0].top) <= 2,
+        `Botões de Ação devem ficar na mesma linha: ${JSON.stringify(actionLayout.buttons)}`);
+      assert(actionLayout.buttons[i].left >= actionLayout.buttons[i - 1].right - 1,
+        `Botões de Ação não devem se sobrepor: ${JSON.stringify(actionLayout.buttons)}`);
+    }
+    assert(actionLayout.buttons[2].right <= actionLayout.groupRight + 1,
+      `Botão Plano / Spec não deve vazar do container: ${JSON.stringify(actionLayout)}`);
+    assert.equal(actionLayout.sameSection, true, 'Campos do plano devem estar na mesma seção de Ação');
+
+    await app.run(`(() => {
+      const reviewLabel = Array.from(document.querySelectorAll('.workflow-editor label')).find(l => l.textContent.includes('Skill padrão de 2º review'));
+      const select = reviewLabel.querySelector('select');
+      const option = Array.from(select.options).find(o => o.value);
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+      setter.call(select, option.value);
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitFor(() => app.run('Boolean(Array.from(document.querySelectorAll(".workflow-editor .orchestrator-mode")).find(l => l.textContent.includes("Executar 2º review")))'));
+
+    const autoReviewSwitch = await app.run(`(() => {
+      const row = Array.from(document.querySelectorAll('.workflow-editor .orchestrator-mode')).find(l => l.textContent.includes('Executar 2º review'));
+      const input = row.querySelector('input[type="checkbox"]');
+      const text = row.querySelector('.orchestrator-mode-label');
+      input.click();
+      const rowRect = row.getBoundingClientRect();
+      const inputRect = input.getBoundingClientRect();
+      const textRect = text.getBoundingClientRect();
+      const radius = parseFloat(getComputedStyle(input).borderRadius);
+      return {
+        checked: input.checked,
+        inputWidth: inputRect.width,
+        inputHeight: inputRect.height,
+        inputRight: inputRect.right,
+        rowRight: rowRect.right,
+        textWidth: textRect.width,
+        radius,
+      };
+    })()`);
+    assert.equal(autoReviewSwitch.checked, true, 'Switch de 2º review automático deve alternar ao clicar');
+    assert(autoReviewSwitch.inputWidth >= 30 && autoReviewSwitch.inputWidth <= 40,
+      `Switch de 2º review deve manter largura compacta (~34px), atual: ${autoReviewSwitch.inputWidth}px`);
+    assert(autoReviewSwitch.inputHeight >= 18 && autoReviewSwitch.inputHeight <= 24,
+      `Switch de 2º review deve manter altura compacta (~20px), atual: ${autoReviewSwitch.inputHeight}px`);
+    assert(autoReviewSwitch.inputRight <= autoReviewSwitch.rowRight + 1,
+      `Switch não deve vazar do container: ${JSON.stringify(autoReviewSwitch)}`);
+    assert(autoReviewSwitch.textWidth >= 140,
+      `Rótulo do switch não deve ser esmagado, largura atual: ${autoReviewSwitch.textWidth}px`);
+    assert(autoReviewSwitch.radius >= 10,
+      `Switch deve manter formato pílula, border-radius atual: ${autoReviewSwitch.radius}px`);
+
     console.log('Claude, Codex e Antigravity: melhorias de UI (shell, orquestrador, workflows) verificadas na interface.');
   } finally {
     app?.close();

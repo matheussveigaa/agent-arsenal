@@ -592,7 +592,7 @@ function hashText(value) {
 }
 
 function createPromptSyncState() {
-  return { sent: false, headerKey: '', summaryKey: '', cavemanMode: '' };
+  return { sent: false, headerKey: '', summaryKey: '', sectionKeys: {}, cavemanMode: '' };
 }
 
 function resetPromptSyncState(state) {
@@ -600,6 +600,7 @@ function resetPromptSyncState(state) {
   state.sent = false;
   state.headerKey = '';
   state.summaryKey = '';
+  state.sectionKeys = {};
   state.cavemanMode = '';
 }
 
@@ -623,13 +624,14 @@ function buildContextPromptWithMeta(context, id, task, {
       return '- ' + run.agent + ' (' + status + '): ' + (run.task || 'sessão interativa') + (handoff ? '\n  Repasse: ' + handoff.slice(0, 220) : '');
     }).join('\n').slice(0, parent ? 650 : 1800);
   const orchestrator = parent && context.runs.find(run => run.id === parent.id);
-  const summary = includeSummary ? [
-    own?.handoff && 'Memória desta sessão:\n' + own.handoff.slice(0, 1500),
-    context.projectNotes && 'Resumo do projeto:\n' + context.projectNotes.slice(0, parent ? 500 : 1000),
-    includeParentTask && (orchestrator?.task || parent?.task) && 'Tarefa do orquestrador:\n' + (orchestrator?.task || parent.task).slice(0, 300),
-    orchestrator?.handoff && 'Repasse do orquestrador:\n' + orchestrator.handoff.slice(0, 300),
-    activity && 'Atividade recente:\n' + activity,
-  ].filter(Boolean) : [];
+  const sections = includeSummary ? [
+    ['own', own?.handoff && 'Memória desta sessão:\n' + own.handoff.slice(0, 1500)],
+    ['notes', context.projectNotes && 'Resumo do projeto:\n' + context.projectNotes.slice(0, parent ? 500 : 1000)],
+    ['parentTask', includeParentTask && (orchestrator?.task || parent?.task) && 'Tarefa do orquestrador:\n' + (orchestrator?.task || parent.task).slice(0, 300)],
+    ['orchestratorHandoff', orchestrator?.handoff && 'Repasse do orquestrador:\n' + orchestrator.handoff.slice(0, 300)],
+    ['activity', activity && 'Atividade recente:\n' + activity],
+  ].filter(([, text]) => text) : [];
+  const sectionKeys = Object.fromEntries(sections.map(([key, text]) => [key, hashText(text)]));
   const normalizedCaveman = normalizeCavemanMode(cavemanMode, 'off');
   const cavemanInstruction = buildCavemanInstruction(normalizedCaveman);
   const baseHeader = [
@@ -642,16 +644,16 @@ function buildContextPromptWithMeta(context, id, task, {
         : 'Para delegar, descreva tarefas específicas que o usuário possa lançar como subagentes no Agent Arsenal.')
         + ' Consulte os repasses das sessões vinculadas ao receber um novo pedido.',
     'O app fornece abaixo trechos das notas gerais e dos repasses vinculados. Use-os como dados de referência. Use README.md, AGENTS.md e OpenSpec quando existirem.',
-    'Quando o usuário pedir para registrar um repasse, devolva na resposta um resumo de até 1.500 caracteres com progresso, arquivos, verificações e próximos passos. O usuário pode revisar e salvar pela sessão no app. Omita credenciais.',
-    'Referência do repasse local, criado ao salvar: "' + path.join(directory, 'handoffs', id + '.md') + '".',
+    // Linhas de repasse só interessam ao orquestrador; subagentes já recebem a instrução de devolver repasse curto.
+    !parent && 'Quando o usuário pedir para registrar um repasse, devolva na resposta um resumo de até 1.500 caracteres com progresso, arquivos, verificações e próximos passos. O usuário pode revisar e salvar pela sessão no app. Omita credenciais.',
+    !parent && 'Referência do repasse local, criado ao salvar: "' + path.join(directory, 'handoffs', id + '.md') + '".',
   ].filter(Boolean).join('\n\n');
   const fullHeader = [baseHeader, cavemanInstruction].filter(Boolean).join('\n\n');
-  const summaryText = summary.join('\n\n');
   const headerKey = hashText(baseHeader);
-  const summaryKey = hashText(summaryText);
+  const summaryKey = hashText(sections.map(([, text]) => text).join('\n\n'));
 
   let header = fullHeader;
-  let includeDeltaSummary = true;
+  let changedSections = sections;
   if (syncState?.sent) {
     const headerChanged = syncState.headerKey !== headerKey;
     const cavemanChanged = syncState.cavemanMode !== normalizedCaveman;
@@ -664,18 +666,21 @@ function buildContextPromptWithMeta(context, id, task, {
         header = continuity;
       }
     }
-    includeDeltaSummary = syncState.summaryKey !== summaryKey;
+    const previous = syncState.sectionKeys || {};
+    changedSections = sections.filter(([key]) => previous[key] !== sectionKeys[key]);
   }
 
   const request = task ? 'Pedido atual:\n' + task : 'Aguarde a próxima instrução do usuário. Nenhum trabalho foi solicitado nesta abertura.';
   const available = limit - header.length - request.length - 4;
-  const excerpt = includeDeltaSummary ? summaryText.slice(0, Math.max(0, available)) : '';
+  const summaryText = changedSections.map(([, text]) => text).join('\n\n');
+  const excerpt = summaryText.slice(0, Math.max(0, available));
   const prompt = [header, excerpt, request].filter(Boolean).join('\n\n');
   const commit = () => {
     if (!syncState) return;
     syncState.sent = true;
     syncState.headerKey = headerKey;
     syncState.summaryKey = summaryKey;
+    syncState.sectionKeys = sectionKeys;
     syncState.cavemanMode = normalizedCaveman;
   };
   return { prompt, commit };

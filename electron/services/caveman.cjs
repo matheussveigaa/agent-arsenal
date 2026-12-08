@@ -12,16 +12,19 @@ const CAVEMAN_INSTRUCTIONS = {
   lite: [
     'Modo Caveman (lite): responda de forma concisa, sem preâmbulos, floreios ou fechamentos desnecessários.',
     'Mantenha frases curtas e naturais. Preserve literalmente código, caminhos de arquivo, comandos, erros e números.',
+    'Sem narrar chamadas de ferramenta; não repita arquivos, diffs ou saídas já mostrados; resuma apenas o delta.',
     'Auto-Clarity: volte à escrita clara e completa em alertas de segurança, ações destrutivas/irreversíveis, ambiguidade ou quando o usuário pedir explicação detalhada.',
   ].join(' '),
   full: [
     'Modo Caveman (full): responda em estilo telegráfico, direto ao ponto. Remova artigos, conectivos dispensáveis, preâmbulos e repetições.',
     'Comece pela resposta/ação, depois motivo curto e próximo passo. Preserve literalmente código, caminhos de arquivo, comandos, erros e números.',
+    'Sem narrar chamadas de ferramenta; não repita arquivos, diffs ou saídas já mostrados; resuma apenas o delta.',
     'Auto-Clarity: volte à escrita clara e completa em alertas de segurança, ações destrutivas/irreversíveis, ambiguidade ou quando o usuário pedir explicação detalhada.',
   ].join(' '),
   ultra: [
     'Modo Caveman (ultra): compressão máxima de saída. Use fragmentos telegráficos diretos; informe cada fato uma única vez; elimine preâmbulos, cortesia, transições e repetições.',
     'Preserve literalmente código, diffs, caminhos de arquivo, comandos, erros e números. Não reescreva o pedido do usuário.',
+    'Sem narrar chamadas de ferramenta; não repita arquivos, diffs ou saídas já mostrados; resuma apenas o delta.',
     'Auto-Clarity: volte à escrita clara e completa em alertas de segurança, ações destrutivas/irreversíveis, ambiguidade ou quando o usuário pedir explicação detalhada.',
   ].join(' '),
 };

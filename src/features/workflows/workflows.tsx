@@ -847,9 +847,9 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                     </div>
                   </div>
 
-                  <div className="workflow-toggle-group">
+                  <div className="workflow-toggle-group wide">
                     <span className="workflow-field-label">Ação</span>
-                    <div className="workflow-segmented" role="group" aria-label="Tipo de ação">
+                    <div className="workflow-segmented three" role="group" aria-label="Tipo de ação">
                       <button type="button"
                         className={step.kind === 'text' ? 'active' : ''}
                         onClick={() => updateStep({ kind: 'text', planSource: undefined, reviewSkill: undefined, autoRunReviewSkill: undefined })}>
@@ -886,9 +886,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                   <WorkflowModelFields key={`${draft.id}/${step.id}`}
                     workspace={workspace} harnesses={harnesses} settings={step.models} onChange={models => updateStep({ models })}/>
                 </>}
-              </div>
 
-              <div className="workflow-section">
                 {step.kind === 'plan-review' ? <div className="workflow-skill-picker">
                   <label>Formato do planejamento
                     <select value={step.planSource ?? 'openspec'} onChange={event => updateStep({ planSource: event.target.value as 'openspec' | 'markdown' })}>

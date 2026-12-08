@@ -70,6 +70,19 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     })()`);
 
     await waitFor(() => app.run('Boolean(document.querySelector(".projects"))'));
+    if (windows) {
+      // No Windows o driver só aceita agy.exe e cai no agy real instalado em %LOCALAPPDATA%; força o fixture.
+      const agyShim = path.join(fixtureBin, 'agy-status.cjs');
+      await fs.copyFile(agyFixture, agyShim);
+      await main.run(`(() => {
+        const { AntigravityDriver } = process.mainModule.require('./providers/registry.cjs');
+        AntigravityDriver.prototype.detectBinaryPath = async () => ${JSON.stringify(agyShim + '.cmd')};
+        AntigravityDriver.prototype.getNpmShimInvocation = async (_, args) => ({
+          command: ${JSON.stringify(process.execPath)}, commandArgs: [${JSON.stringify(agyShim)}, ...args],
+        });
+        return true;
+      })()`);
+    }
     await app.run('document.querySelector(".projects summary").click()');
     await app.run('document.querySelector(".projects-menu > button").click()');
     await waitFor(() => app.run('document.querySelector(".projects summary")?.textContent.includes("Projeto")'));
@@ -136,7 +149,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       assert.equal(state.aboveToolbar, true, `${provider}: status fica dentro da área do chat acima da barra`);
       assert.equal(state.viewsCentered, true, `${provider}: abas Conversa/CLI permanecem centralizadas`);
 
-      await app.run('document.querySelector(".conversation-queue button").click()');
+      await app.run('Array.from(document.querySelectorAll(".conversation-queue button")).find(button => button.textContent === "Remover da fila").click()');
       await waitFor(() => app.run('!document.querySelector(".conversation-queue")'));
       await app.run('Array.from(document.querySelectorAll(".conversation-approval button")).find(button => button.textContent === "Permitir uma vez").click()');
       await waitFor(() => app.run('!document.querySelector(".conversation-approval") && !document.querySelector(".conversation-status")'));

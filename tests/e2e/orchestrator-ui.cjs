@@ -493,7 +493,9 @@ async function verifyChatHistory(app, task) {
         .find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
       const fillWorkflowField = (selector, label, value, event = 'input') => workflowUi.run(`(() => {
         const container = Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(label =>
-          Array.from(label.childNodes).filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join('') === ${JSON.stringify(label)}
+          Array.from(label.childNodes).filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join('').trim() === ${JSON.stringify(label)}
+          || label.querySelector('.sr-only')?.textContent?.trim() === ${JSON.stringify(label)}
+          || label.querySelector('.workflow-label-row > span:first-child')?.textContent?.trim() === ${JSON.stringify(label)}
           || label.querySelector('select')?.getAttribute('aria-label') === ${JSON.stringify(label)});
         const input = container.querySelector('input, select, textarea');
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)});
@@ -504,19 +506,24 @@ async function verifyChatHistory(app, task) {
       await fillWorkflowField('.workflow-editor label', 'Nome do workflow', 'Entrega pela interface');
       await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Preparar');
       await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-prepare');
-      await clickLabel('.workflow-editor button', 'Adicionar etapa');
+      await clickLabel('.workflow-editor button', 'Nova etapa');
       await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Conferir');
       await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-check');
-      await clickLabel('.workflow-editor button', 'Adicionar etapa');
+      await clickLabel('.workflow-editor button', 'Nova etapa');
       await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Revisar');
       await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-review');
-      await fillWorkflowField('.workflow-editor label', 'Executar como', 'subagent', 'change');
+      await clickLabel('.workflow-segmented button', 'Subagente');
       const modelFields = '.workflow-model-fields';
-      const providerOptions = () => workflowUi.run(`Array.from(document.querySelector('${modelFields} select')?.options ?? [], option => option.value)`);
-      const selectProvider = provider => fillWorkflowField(`${modelFields} label`, 'Provedor', provider, 'change');
+      const providerLabels = { claude: 'Claude Code', codex: 'OpenAI Codex', antigravity: 'Antigravity' };
+      const providerOptions = () => workflowUi.run(`Array.from(document.querySelectorAll('.workflow-provider-pills button'), button => {
+        const text = button.textContent.replace(/\\s*·$/, '').trim();
+        return text === 'Claude Code' ? 'claude' : text === 'OpenAI Codex' ? 'codex' : text === 'Antigravity' ? 'antigravity' : text;
+      })`);
+      const selectProvider = provider => workflowUi.run(`Array.from(document.querySelectorAll('.workflow-provider-pills button'))
+        .find(button => button.textContent.replace(/\\s*·$/, '').trim() === ${JSON.stringify(providerLabels[provider])}).click()`);
       const modelSettings = () => workflowUi.run(`({
         model: document.querySelector('${modelFields} input').value,
-        effort: document.querySelector('${modelFields} label:last-child select').value,
+        effort: document.querySelector('${modelFields} select').value,
       })`);
       const providerSettings = {
         claude: { model: 'claude-workflow-test', effort: 'low' },
@@ -531,14 +538,14 @@ async function verifyChatHistory(app, task) {
       ]) {
         await selectProvider(provider);
         assert.equal(await workflowUi.run(`document.querySelectorAll('${modelFields} input').length`), 1);
-        assert.equal(await workflowUi.run(`document.querySelectorAll('${modelFields} select').length`), 2);
+        assert.equal(await workflowUi.run(`document.querySelectorAll('${modelFields} select').length`), 1);
         assert.deepEqual(await modelSettings(), { model: '', effort: '' });
         const catalogHas = model => workflowUi.run(`Array.from(document.querySelector('${modelFields} input').list.options)
           .some(option => option.value === ${JSON.stringify(model)})`);
         await waitFor(() => catalogHas(catalogModel));
         assert.equal(await catalogHas(otherModel), false);
         await fillWorkflowField(`${modelFields} label`, 'Modelo', catalogModel);
-        assert.deepEqual(await workflowUi.run(`Array.from(document.querySelectorAll('${modelFields} select')[1].options, option => option.value)`), efforts);
+        assert.deepEqual(await workflowUi.run(`Array.from(document.querySelector('${modelFields} select').options, option => option.value)`), efforts);
         await fillWorkflowField(`${modelFields} label`, 'Modelo', providerSettings[provider].model);
         await fillWorkflowField(`${modelFields} label`, 'Esforço', providerSettings[provider].effort, 'change');
       }
@@ -561,20 +568,20 @@ async function verifyChatHistory(app, task) {
       }
       await refreshProviders();
       await waitFor(async () => (await providerOptions()).join() === 'claude,codex,antigravity');
-      await clickLabel('.workflow-editor button', 'Adicionar etapa');
+      await clickLabel('.workflow-editor button', 'Nova etapa');
       await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Consolidar');
       await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-join');
       const stepId = name => workflowUi.run(`Array.from(document.querySelectorAll('[data-step]'))
         .find(item => item.querySelector('strong').textContent === ${JSON.stringify(name)}).dataset.step`);
-      const selectStep = name => workflowUi.run(`Array.from(document.querySelectorAll('[data-step] button'))
-        .find(item => item.querySelector('strong').textContent === ${JSON.stringify(name)}).click()`);
+      const selectStep = name => workflowUi.run(`Array.from(document.querySelectorAll('[data-step] button.workflow-node-select'))
+        .find(item => item.querySelector('strong')?.textContent === ${JSON.stringify(name)}).click()`);
       await selectStep('Conferir');
-      await fillWorkflowField('.workflow-editor label', 'Destino', await stepId('Consolidar'), 'change');
+      await fillWorkflowField('.workflow-editor label', 'Ir para', await stepId('Consolidar'), 'change');
       await selectStep('Preparar');
       await fillWorkflowField('.workflow-editor label', 'Subagentes em paralelo', await stepId('Revisar'), 'change');
       assert.ok(await workflowUi.run('document.querySelector("[aria-label=\\"Diagrama do workflow\\"]").textContent.includes("Turno concluído")'));
       assert.ok(await workflowUi.run('document.querySelector("[aria-label=\\"Diagrama do workflow\\"]").textContent.includes("Em paralelo")'));
-      await clickLabel('.workflow-editor button', 'Salvar workflow');
+      await clickLabel('.workflow-editor button', 'Salvar');
       await waitFor(() => workflowUi.run('document.querySelector(".workflow-editor [role=status]")?.textContent === "Workflow salvo."'));
       await selectStep('Revisar');
       for (const provider of ['codex', 'claude', 'antigravity']) {

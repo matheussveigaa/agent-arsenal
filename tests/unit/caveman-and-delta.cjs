@@ -125,6 +125,48 @@ test('delta de contexto: omite AGENTS.md e resumo inalterados nos turnos seguint
   assert.ok(turn7.prompt.includes('Modo Caveman (lite)'));
 });
 
+test('caveman: todos os modos ativos proíbem narração de tools e repetição', () => {
+  for (const mode of ['lite', 'full', 'ultra']) {
+    const text = buildCavemanInstruction(mode);
+    assert.ok(text.includes('Sem narrar chamadas de ferramenta'), `falta regra de narração em ${mode}`);
+    assert.ok(text.includes('não repita arquivos, diffs ou saídas já mostrados'), `falta regra de repetição em ${mode}`);
+  }
+});
+
+test('delta por seção: reenvia apenas a seção alterada do resumo', () => {
+  const base = {
+    name: 'Geral',
+    location: path.join('/tmp', 'ctx-secoes'),
+    projectNotes: 'NOTAS-ESTAVEIS-DO-PROJETO',
+    runs: [{ id: 's1', agent: 'claude', task: 't', handoff: 'MEMORIA-ESTAVEL-DA-SESSAO', live: false, exitCode: 0 }],
+  };
+  const syncState = createPromptSyncState();
+  const opts = { instructions: 'Regra', chatTools: true, cavemanMode: 'ultra', syncState };
+  const turn1 = buildContextPromptWithMeta(base, 's1', 'um', opts);
+  assert.ok(turn1.prompt.includes('NOTAS-ESTAVEIS-DO-PROJETO') && turn1.prompt.includes('MEMORIA-ESTAVEL-DA-SESSAO'));
+  turn1.commit();
+  const changed = { ...base, projectNotes: 'NOTAS-NOVAS' };
+  const turn2 = buildContextPromptWithMeta(changed, 's1', 'dois', opts);
+  assert.ok(turn2.prompt.includes('NOTAS-NOVAS'));
+  assert.ok(!turn2.prompt.includes('MEMORIA-ESTAVEL-DA-SESSAO'), 'seção inalterada não deve ser reenviada');
+  turn2.commit();
+  assert.deepEqual(Object.keys(syncState.sectionKeys).sort(), ['notes', 'own']);
+  resetPromptSyncState(syncState);
+  assert.deepEqual(syncState.sectionKeys, {});
+});
+
+test('header de subagente omite instruções exclusivas do orquestrador', () => {
+  const context = { name: 'Geral', location: path.join('/tmp', 'ctx-sub'), projectNotes: '', runs: [] };
+  const sub = buildContextPromptWithMeta(context, 'sub-1', 'tarefa', {
+    instructions: 'Regra', parent: { id: 'orq-1', name: 'Orq' }, includeParentTask: false, cavemanMode: 'ultra',
+  }).prompt;
+  const orch = buildContextPromptWithMeta(context, 'orq-1', 'tarefa', { instructions: 'Regra', chatTools: true, cavemanMode: 'ultra' }).prompt;
+  assert.ok(sub.includes('Papel: subagente') && sub.includes('Modo Caveman (ultra)') && sub.includes('Regra'));
+  assert.ok(!sub.includes('Referência do repasse local') && !sub.includes('registrar um repasse'));
+  assert.ok(orch.includes('Referência do repasse local') && orch.includes('registrar um repasse'));
+  assert.ok(sub.length < orch.length);
+});
+
 test('telegram-format: status exibe modo Caveman (default ULTRA e modos customizados)', () => {
   const htmlDefault = formatStatusMessage({
     project: '/repo',

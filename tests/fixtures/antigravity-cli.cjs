@@ -80,10 +80,15 @@ if (args.includes('-p')) {
   let approvalRemaining = 0;
   let approvalCommand = '';
   let approvalMulti = false;
-  const askApproval = commandText => send({ jsonrpc: '2.0', id: 'approval', method: 'session/request_permission', params: { sessionId: id,
-    toolCall: { name: 'run_command', rawInput: { CommandLine: commandText } },
-    options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
-  } });
+  const askApproval = commandText => {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: id,
+      update: { sessionUpdate: 'tool_call', toolCallId: 'approval-tool', title: commandText, status: 'in_progress' },
+    } });
+    send({ jsonrpc: '2.0', id: 'approval', method: 'session/request_permission', params: { sessionId: id,
+      toolCall: { name: 'run_command', rawInput: { CommandLine: commandText } },
+      options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
+    } });
+  };
   readline.createInterface({ input: process.stdin }).on('line', line => {
     const message = JSON.parse(line);
     assert.equal(message.jsonrpc, '2.0');
@@ -119,7 +124,7 @@ if (args.includes('-p')) {
     } else if (method === 'session/prompt') {
       assert.equal(params.sessionId, id);
       const text = params.prompt[0].text;
-      const command = /^approval (.+)$/.exec(text)?.[1];
+      const command = /^approval (.+)$/m.exec(text)?.[1];
       const approvalTest = /^approval-test (.+)$/m.exec(text);
       const workflowAction = text.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
       if (workflowAction) {
@@ -228,8 +233,11 @@ if (args.includes('-p')) {
     } else if (rpcId === 'elicitation') {
       complete(request, `Resposta recebida: ${JSON.stringify(message.result)}`);
     } else if (rpcId === 'approval') {
+      const allowed = message.result.outcome.optionId === 'yes';
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: id,
+        update: { sessionUpdate: 'tool_call_update', toolCallId: 'approval-tool', status: allowed ? 'completed' : 'failed' },
+      } });
       if (approvalMulti) {
-        const allowed = message.result.outcome.optionId === 'yes';
         if (!allowed) {
           approvalMulti = false;
           complete(request, 'Permission denied');
