@@ -52,6 +52,7 @@ function createSessionController(deps) {
     launchSession,
     stopSession,
     prepareSessionTransfer,
+    cronScheduler,
     onEmit,
   } = deps;
 
@@ -220,6 +221,7 @@ function createSessionController(deps) {
       return { current, record: saved };
     });
     try {
+      cronScheduler?.removeForParent(id);
       await stopSession(session);
       await session?.finished;
       if (session) session.discarded = true;
@@ -809,6 +811,47 @@ function createSessionController(deps) {
     throw new Error('Decisão de revisão inválida.');
   }
 
+  function listCrons(parentId) {
+    if (!cronScheduler || typeof parentId !== 'string' || !parentId.trim()) return [];
+    return cronScheduler.listForParent(parentId.trim());
+  }
+
+  function createCron(parentId, input) {
+    if (!cronScheduler) throw new Error('Agendador de crons indisponível.');
+    const session = typeof parentId === 'string' ? sessions.get(parentId) : null;
+    if (!session?.handoffQueue || session.exited || session.stopping || deletingSessions.has(parentId)) {
+      throw new Error('O chat orquestrador precisa estar ativo para agendar uma cron.');
+    }
+    return cronScheduler.create({
+      ...input,
+      parentId,
+      project: session.directory,
+      contextId: session.contextId,
+    });
+  }
+
+  function ensureOwnedCron(parentId, cronId) {
+    if (!cronScheduler) throw new Error('Agendador de crons indisponível.');
+    const job = cronScheduler.get(cronId);
+    if (!job || job.parentId !== parentId) throw new Error('Cron não encontrada neste chat.');
+    return job;
+  }
+
+  function pauseCron(parentId, cronId, paused) {
+    ensureOwnedCron(parentId, cronId);
+    return cronScheduler.pause(cronId, Boolean(paused));
+  }
+
+  function cancelCron(parentId, cronId) {
+    ensureOwnedCron(parentId, cronId);
+    return cronScheduler.cancel(cronId);
+  }
+
+  function runCronNow(parentId, cronId) {
+    ensureOwnedCron(parentId, cronId);
+    return cronScheduler.runNow(cronId);
+  }
+
   return {
     emit,
     onEvent,
@@ -847,6 +890,11 @@ function createSessionController(deps) {
     changeSessionProvider,
     getSessionInfo,
     listLiveSessions,
+    listCrons,
+    createCron,
+    pauseCron,
+    cancelCron,
+    runCronNow,
     listWorkflows,
     listSkills,
     gitStatus,

@@ -8,7 +8,7 @@ const field = (name, type, extra) => [name, { type, ...extra }];
 const schema = (fields, required = fields.map(([name]) => name)) => ({
   type: 'object', properties: Object.fromEntries(fields), required, additionalProperties: false,
 });
-const tools = [
+const baseTools = [
   {
     name: 'list_skills',
     description: 'Lista as skills do Agent Arsenal disponíveis no projeto atual (inclui biblioteca pessoal e interna).',
@@ -26,6 +26,47 @@ const tools = [
     description: 'Inicia um subagente do Agent Arsenal vinculado a este chat, com o mesmo provedor e pasta. Use quando o usuário solicitar delegação. O repasse chegará ao chat quando o subagente terminar.',
     inputSchema: schema([field('task', 'string', { minLength: 1, maxLength: 10000 })]),
     annotations: { destructiveHint: false, openWorldHint: true },
+  },
+];
+const cronTools = [
+  {
+    name: 'schedule_cron',
+    description: 'Agenda uma cron local vinculada a este chat que executa um subagente (recorrente via cron/intervalo ou única via delay/runAt) e entrega o repasse ao orquestrador. Sempre forneça em "context" o contexto básico suficiente para o subagente realizar a tarefa com autonomia.',
+    inputSchema: schema([
+      field('task', 'string', { minLength: 1, maxLength: 6000 }),
+      field('context', 'string', { minLength: 1, maxLength: 6000 }),
+      field('scheduleType', 'string', { enum: ['cron', 'interval', 'once'] }),
+      field('name', 'string', { minLength: 1, maxLength: 120 }),
+      field('cronExpression', 'string', { minLength: 5, maxLength: 100 }),
+      field('intervalSeconds', 'integer', { minimum: 10, maximum: 604800 }),
+      field('delaySeconds', 'integer', { minimum: 5, maximum: 604800 }),
+      field('runAt', 'string', { minLength: 10, maxLength: 64 }),
+      field('maxRuns', 'integer', { minimum: 1, maximum: 10000 }),
+    ], ['task', 'context', 'scheduleType']),
+    annotations: { destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: 'list_crons',
+    description: 'Lista as crons agendadas (ativas, rodando e finalizadas) vinculadas a este chat.',
+    inputSchema: schema([]),
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'pause_cron',
+    description: 'Pausa ou retoma uma cron vinculada a este chat.',
+    inputSchema: schema([
+      field('id', 'string', { minLength: 1, maxLength: 100 }),
+      field('paused', 'boolean'),
+    ], ['id', 'paused']),
+    annotations: { destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'cancel_cron',
+    description: 'Cancela/encerra uma cron vinculada a este chat (interrompendo o subagente se estiver rodando).',
+    inputSchema: schema([
+      field('id', 'string', { minLength: 1, maxLength: 100 }),
+    ], ['id']),
+    annotations: { destructiveHint: true, openWorldHint: false },
   },
 ];
 
@@ -48,10 +89,27 @@ async function callTool({ name, arguments: rawArgs = {} }, actions, signal) {
     && !args.task.includes('\0')) {
     return actions.launch(args.task.trim(), signal);
   }
+  if (actions.cron) {
+    if (name === 'schedule_cron' && typeof args.task === 'string' && args.task.trim()
+      && typeof args.context === 'string' && args.context.trim()
+      && ['cron', 'interval', 'once'].includes(args.scheduleType)) {
+      return actions.cron.schedule(args, signal);
+    }
+    if (name === 'list_crons') {
+      return actions.cron.list();
+    }
+    if (name === 'pause_cron' && typeof args.id === 'string' && args.id.trim() && typeof args.paused === 'boolean') {
+      return actions.cron.pause(args.id.trim(), args.paused);
+    }
+    if (name === 'cancel_cron' && typeof args.id === 'string' && args.id.trim()) {
+      return actions.cron.cancel(args.id.trim());
+    }
+  }
   return text('Ferramenta desconhecida ou argumentos inválidos.', true);
 }
 
 async function openChatMcp(name, actions) {
+  const activeTools = actions?.cron ? [...baseTools, ...cronTools] : baseTools;
   const path = '/' + randomUUID();
   let active = 0;
   const server = createServer(async (req, res) => {
@@ -96,7 +154,7 @@ async function openChatMcp(name, actions) {
         result = { protocolVersion: protocolVersions.includes(requested) ? requested : protocolVersions[0],
           serverInfo: { name, version: '1.0.0' }, capabilities: { tools: {} } };
       } else if (method === 'ping') result = {};
-      else if (method === 'tools/list') result = { tools };
+      else if (method === 'tools/list') result = { tools: activeTools };
       else if (method === 'tools/call') {
         try { result = await callTool(params ?? {}, actions, controller.signal); }
         catch (error) { result = text(error.message, true); }
@@ -120,7 +178,7 @@ async function openChatMcp(name, actions) {
         return [...args, '-c', `mcp_servers.${name}.url=${JSON.stringify(url)}`, '-c', `mcp_servers.${name}.tool_timeout_sec=300`];
       }
       return [...args, '--mcp-config', JSON.stringify({ mcpServers: { [name]: { type: 'http', url } } }),
-        '--allowedTools', tools.map(tool => `mcp__${name}__${tool.name}`).join(',')];
+        '--allowedTools', activeTools.map(tool => `mcp__${name}__${tool.name}`).join(',')];
     },
     close() {
       server.close();

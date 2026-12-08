@@ -11,6 +11,7 @@ import { TerminalSessions } from '../features/terminal/terminal-sessions';
 import { TerminalUsage } from '../features/orchestrator/conversation-usage';
 import { emptyComposerDraft, OrchestratorComposer, OrchestratorView, useConversation, type ChatPanel, type ChatSkillRef,
   type ComposerDraft, type Conversation, type ConversationPreview, type SessionActivity } from '../features/orchestrator/orchestrator';
+import { CronModal, useSessionCrons } from '../features/orchestrator/cron-modal';
 import { CliDiagnostics, type CliDiagnostic } from '../features/orchestrator/cli-diagnostics';
 import { providerIcons, useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from '../features/orchestrator/session-models';
 import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from '../features/contexts/contexts';
@@ -56,6 +57,7 @@ export function App() {
   const [workflowLoadError, setWorkflowLoadError] = useState('');
   const [workflowSelections, setWorkflowSelections] = useState<Record<string, string | undefined>>({});
   const [workflowModal, setWorkflowModal] = useState<{ sessionId: string; workflowId?: string } | null>(null);
+  const [cronModalSessionId, setCronModalSessionId] = useState<string | null>(null);
   const [planReviewModal, setPlanReviewModal] = useState<{ sessionId: string; project: string; contextId: string; review: PlanReview } | null>(null);
   const autoOpenedReviewIds = useRef<Set<string>>(new Set());
   useEffect(() => window.arsenal.onEvent(event => {
@@ -426,6 +428,10 @@ export function App() {
   const hasComposer = Boolean(current?.integrated && current.mode === 'interactive' && !current.archived && current.exitCode === undefined);
   const hasTerminalUsage = !hasConversation && current?.driver === 'antigravity';
   const chat = useConversation(hasConversation || hasTerminalUsage ? current : undefined);
+  const activeCronSessionId = current?.mode === 'interactive' && current.integrated && !current.archived && current.exitCode === undefined
+    ? current.id
+    : undefined;
+  const sessionCrons = useSessionCrons(activeCronSessionId);
   const draft = current ? drafts[current.id] ?? emptyComposerDraft : emptyComposerDraft;
   const canRecoverDraft = !recoveringDraft && !draft.message && !draft.images.length;
   const resumable = useMemo(
@@ -954,9 +960,25 @@ export function App() {
         selectWorkflow={id => setWorkflowSelections(previous => ({ ...previous, [current.id]: id }))}
         onOpenWorkflowVisual={() => setWorkflowModal({ sessionId: current.id, workflowId: workflowSelections[current.id] })}
         onOpenCodeFile={openCodeFile}
-        onOpenMcpManager={() => setPage('mcp')}/>
+        onOpenMcpManager={() => setPage('mcp')}
+        cronActiveCount={sessionCrons.activeCount}
+        cronRunningCount={sessionCrons.runningCount}
+        onOpenCrons={() => setCronModalSessionId(current.id)}/>
       : <ContextFollowup key={current.id} sessionId={current.id}/>)}
     {!current?.integrated && <div className="terminal-footer terminal-status-footer"><span><ShieldCheck size={14}/> As permissões são controladas pelo CLI.</span><span>{current?.archived ? 'HISTÓRICO LOCAL' : current?.mode === 'background-subagent' ? 'SAÍDA DO SUBAGENTE' : 'PTY · LOCAL'}</span></div>}
+    {cronModalSessionId && current && cronModalSessionId === current.id && (
+      <CronModal
+        sessionId={current.id}
+        sessionLabel={current.title || current.name}
+        crons={sessionCrons.crons}
+        onClose={() => setCronModalSessionId(null)}
+        onOpenSubagent={subagentId => {
+          setCronModalSessionId(null);
+          selectAgent(subagentId);
+        }}
+        onChanged={() => void sessionCrons.reload()}
+      />
+    )}
     {workflowModal && current && workflowModal.sessionId === current.id && (() => {
       const activeRun = chat?.conversation?.workflow;
       const modalWorkflow = workflowModal.workflowId

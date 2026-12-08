@@ -433,9 +433,73 @@ export interface McpDiscoverResult {
   providerErrors: Record<string, string>;
 }
 
+export type CronSchedule =
+  | { kind: 'cron'; expression: string }
+  | { kind: 'interval'; intervalSeconds: number }
+  | { kind: 'once'; runAt: string; delaySeconds?: number };
+
+export interface CronRun {
+  id: string;
+  sessionId?: string;
+  startedAt: string;
+  finishedAt?: string;
+  status: 'running' | 'succeeded' | 'failed' | 'canceled';
+  exitCode?: number;
+  summary?: string;
+  error?: string;
+}
+
+export interface CronJob {
+  id: string;
+  parentId: string;
+  project: string;
+  contextId: string;
+  name: string;
+  task: string;
+  context: string;
+  schedule: CronSchedule;
+  scheduleLabel: string;
+  status: 'active' | 'paused' | 'completed' | 'canceled';
+  running: boolean;
+  activeRunId?: string;
+  activeSessionId?: string;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: 'orchestrator' | 'user' | 'telegram';
+  nextRunAt?: string;
+  lastRunAt?: string;
+  lastStatus?: 'succeeded' | 'failed' | 'canceled';
+  runCount: number;
+  skippedCount: number;
+  maxRuns?: number;
+  runs: CronRun[];
+}
+
+export interface CronCreateInput {
+  name?: string;
+  task: string;
+  context?: string;
+  scheduleType: 'cron' | 'interval' | 'once';
+  cronExpression?: string;
+  intervalSeconds?: number;
+  delaySeconds?: number;
+  runAt?: string;
+  maxRuns?: number;
+  createdBy?: 'orchestrator' | 'user' | 'telegram';
+}
+
+export interface CronLifecycleEvent {
+  type: 'created' | 'started' | 'completed' | 'failed' | 'skipped' | 'paused' | 'resumed' | 'canceled';
+  job: CronJob;
+  run?: CronRun;
+  manual?: boolean;
+  reason?: string;
+}
+
 export interface ArsenalEvent {
   type: string;
   id?: string;
+  parentId?: string;
   project?: string;
   contextId?: string;
   data?: string;
@@ -448,6 +512,7 @@ export interface ArsenalEvent {
   status?: TelegramBotStatus;
   planReview?: PlanReview | null;
   updater?: UpdaterState;
+  cronEvent?: CronLifecycleEvent;
 }
 
 export type UpdaterStatus =
@@ -645,6 +710,11 @@ export interface ArsenalApi {
   forceMessage(id: string, messageId: string): Promise<void>;
   interrupt(id: string): Promise<void>;
   stop(id: string): Promise<void>;
+  listCrons(parentId: string): Promise<CronJob[]>;
+  createCron(parentId: string, input: CronCreateInput): Promise<CronJob>;
+  pauseCron(parentId: string, cronId: string, paused: boolean): Promise<CronJob>;
+  cancelCron(parentId: string, cronId: string): Promise<CronJob>;
+  runCronNow(parentId: string, cronId: string): Promise<CronJob>;
   decideApproval(project: string, context: string, id: string, request: string, allowed: boolean, remember?: boolean): Promise<void>;
   setAutonomous(project: string, context: string, id: string, enabled: boolean): Promise<void>;
   setCavemanMode(project: string, context: string, id: string, mode: CavemanMode): Promise<void>;
