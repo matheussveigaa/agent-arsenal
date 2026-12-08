@@ -1,7 +1,7 @@
 const { getWorkspaceSpecs } = require('../services/registry.cjs');
 const { importGithubSkills } = require('../services/github-skills.cjs');
 const { findOpenSpec, initializeOpenSpec } = require('../services/openspec.cjs');
-const { openConversationLink } = require('../services/conversation-links.cjs');
+const { openConversationLink, resolveWorkspaceFiles } = require('../services/conversation-links.cjs');
 const { listWorkspaceDir, searchWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, readGitOriginal } = require('../services/code-workspace.cjs');
 
 function registerWorkspaceIpc(ipcMain, ctx) {
@@ -60,6 +60,11 @@ function registerWorkspaceIpc(ipcMain, ctx) {
   ipcMain.handle('code:git-original', async (_, expected, relativePath) => {
     assertProject(expected);
     return readGitOriginal(expected, relativePath);
+  });
+
+  ipcMain.handle('code:resolve-files', async (_, expected, candidates = []) => {
+    assertProject(expected);
+    return resolveWorkspaceFiles(expected, candidates);
   });
 }
 

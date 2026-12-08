@@ -22,7 +22,10 @@ import {
 } from 'lucide-react';
 import { ARSENAL_MONACO_THEME, ensureMonacoConfigured } from './monaco-setup';
 import { ConfirmDialog, EmptyState, ErrorAlert } from '../../shared/ui/ui';
+import type { CodeFileTarget } from '../../../shared/ipc';
 import './code-viewer.css';
+
+export type CodeFileRequest = CodeFileTarget & { requestId: number };
 
 export type WorkspaceEntry = {
   name: string;
@@ -158,7 +161,7 @@ const FileTreeBranch = memo(function FileTreeBranch({
   </>;
 });
 
-export function CodeViewer({ project }: { project: string | null }) {
+export function CodeViewer({ project, openRequest }: { project: string | null; openRequest?: CodeFileRequest | null }) {
   useEffect(() => { ensureMonacoConfigured(); }, []);
 
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 900);
@@ -188,12 +191,40 @@ export function CodeViewer({ project }: { project: string | null }) {
   projectRef.current = project;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const activePathRef = useRef(activePath);
+  activePathRef.current = activePath;
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+  const pendingRevealRef = useRef<CodeFileTarget | null>(null);
+  const lastRequestIdRef = useRef(0);
   const cursorDisposableRef = useRef<{ dispose(): void } | null>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  const revealTargetInEditor = useCallback((editor: Parameters<OnMount>[0], target: CodeFileTarget) => {
+    const model = editor.getModel();
+    const maxLine = model ? model.getLineCount() : Number.MAX_SAFE_INTEGER;
+    const line = Math.min(Math.max(1, target.line ?? 1), maxLine);
+    const column = Math.max(1, target.column ?? 1);
+    editor.revealLineInCenter(line);
+    if (target.endLine && target.endLine > line) {
+      const endLine = Math.min(target.endLine, maxLine);
+      const endColumn = model ? model.getLineMaxColumn(endLine) : 1;
+      editor.setSelection({
+        startLineNumber: line,
+        startColumn: column,
+        endLineNumber: endLine,
+        endColumn,
+      });
+    } else {
+      editor.setPosition({ lineNumber: line, column });
+    }
+    setCursor({ line, column });
+    editor.focus();
+  }, []);
 
   useEffect(() => () => {
     cursorDisposableRef.current?.dispose();
     resizeCleanupRef.current?.();
+    editorRef.current = null;
   }, []);
 
   const activeTab = useMemo(() => tabs.find(tab => tab.path === activePath), [tabs, activePath]);
@@ -387,6 +418,7 @@ export function CodeViewer({ project }: { project: string | null }) {
   saveRef.current = saveActiveFile;
 
   const handleEditorMount: OnMount = useCallback((editor, monacoInstance) => {
+    editorRef.current = editor;
     editor.addCommand(monacoInstance.KeyMod.CtrlCmd | monacoInstance.KeyCode.KeyS, () => {
       void saveRef.current();
     });
@@ -398,7 +430,39 @@ export function CodeViewer({ project }: { project: string | null }) {
     cursorDisposableRef.current = editor.onDidChangeCursorPosition(event => {
       setCursor({ line: event.position.lineNumber, column: event.position.column });
     });
-  }, []);
+    const pending = pendingRevealRef.current;
+    if (pending && pending.path === activePathRef.current) {
+      pendingRevealRef.current = null;
+      revealTargetInEditor(editor, pending);
+    }
+  }, [revealTargetInEditor]);
+
+  useEffect(() => {
+    if (!project || !openRequest || openRequest.requestId === lastRequestIdRef.current) return;
+    lastRequestIdRef.current = openRequest.requestId;
+    setDiffMode(false);
+    if (openRequest.line) {
+      pendingRevealRef.current = openRequest;
+    } else {
+      pendingRevealRef.current = null;
+    }
+    void openFile(openRequest.path).then(() => {
+      const pending = pendingRevealRef.current;
+      if (pending && pending.path === openRequest.path && editorRef.current && activePathRef.current === openRequest.path) {
+        pendingRevealRef.current = null;
+        revealTargetInEditor(editorRef.current, pending);
+      }
+    });
+  }, [project, openRequest, openFile, revealTargetInEditor]);
+
+  useEffect(() => {
+    if (diffMode || !activeTab || activeTab.loading || activeTab.binary || activeTab.tooLarge) return;
+    const pending = pendingRevealRef.current;
+    if (pending && pending.path === activeTab.path && editorRef.current) {
+      pendingRevealRef.current = null;
+      revealTargetInEditor(editorRef.current, pending);
+    }
+  }, [diffMode, activeTab?.path, activeTab?.loading, activeTab?.binary, activeTab?.tooLarge, revealTargetInEditor]);
 
   const closeTab = useCallback((targetPath: string, force = false) => {
     const target = tabsRef.current.find(tab => tab.path === targetPath);

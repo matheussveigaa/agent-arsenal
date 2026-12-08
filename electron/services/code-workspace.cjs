@@ -377,6 +377,50 @@ async function writeWorkspaceFile(projectRoot, relativePath, content) {
   };
 }
 
+async function checkOpenableWorkspaceFile(projectRoot, targetPath) {
+  if (!projectRoot || typeof projectRoot !== 'string') return null;
+  if (!targetPath || typeof targetPath !== 'string' || !targetPath.trim()) return null;
+  let realRoot;
+  try {
+    realRoot = await fs.realpath(projectRoot);
+  } catch {
+    return null;
+  }
+  const candidate = path.resolve(realRoot, targetPath.trim());
+  if (!isInsideRoot(realRoot, candidate)) return null;
+  let realTarget;
+  try {
+    realTarget = await fs.realpath(candidate);
+  } catch {
+    return null;
+  }
+  if (!isInsideRoot(realRoot, realTarget)) return null;
+  let stat;
+  try {
+    stat = await fs.stat(realTarget);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size > MAX_FILE_SIZE) return null;
+  if (stat.size > 0) {
+    const sampleSize = Math.min(stat.size, 8192);
+    const buffer = Buffer.allocUnsafe(sampleSize);
+    const handle = await fs.open(realTarget, 'r');
+    try {
+      const { bytesRead } = await handle.read(buffer, 0, sampleSize, 0);
+      if (isBinaryBuffer(buffer.subarray(0, bytesRead))) return null;
+    } finally {
+      await handle.close();
+    }
+  }
+  const relative = toPosix(path.relative(realRoot, realTarget));
+  return {
+    path: relative,
+    size: stat.size,
+    language: detectLanguage(relative),
+  };
+}
+
 async function readGitOriginal(projectRoot, relativePath) {
   const { realRoot, relative } = await resolveWithinRoot(projectRoot, relativePath);
   try {
@@ -402,6 +446,7 @@ module.exports = {
   MAX_FILE_SIZE,
   IGNORED_DIRS,
   detectLanguage,
+  checkOpenableWorkspaceFile,
   listWorkspaceDir,
   searchWorkspaceFiles,
   invalidateWorkspaceFileCache,

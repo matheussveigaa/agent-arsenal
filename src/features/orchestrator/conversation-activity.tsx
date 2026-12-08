@@ -1,5 +1,6 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { Braces, ChevronRight, FileCode2, TerminalSquare } from 'lucide-react';
+import type { CodeFileTarget } from '../../../shared/ipc';
 
 type FileChange = {
   path: string;
@@ -94,7 +95,17 @@ function readCode(body: string, format: FileChange['format']): CodeLine[] {
 
 const operations: Record<string, string> = { add: 'Criação', delete: 'Exclusão', update: 'Edição', write: 'Gravação' };
 
-const FileActivity = memo(function FileActivity({ file, text }: { file: FileChange; text: string }) {
+const FileActivity = memo(function FileActivity({
+  file,
+  text,
+  project,
+  onOpenCodeFile,
+}: {
+  file: FileChange;
+  text: string;
+  project?: string;
+  onOpenCodeFile?: (target: CodeFileTarget) => void;
+}) {
   const [open, setOpen] = useState(false);
   const { lines, added, removed, numbered } = useMemo(() => {
     const parsed = readCode(text.slice(file.path.length + 1), file.format);
@@ -111,9 +122,34 @@ const FileActivity = memo(function FileActivity({ file, text }: { file: FileChan
   const label = file.status === 'failed' ? 'Falhou' : file.status === 'declined' ? 'Negada'
     : operations[file.operation ?? ''] ?? 'Alteração';
 
+  const openInEditor = useCallback(async () => {
+    if (!project || !onOpenCodeFile || !window.arsenal?.resolveWorkspaceFiles) return;
+    try {
+      const resolved = await window.arsenal.resolveWorkspaceFiles(project, [file.path]);
+      const target = resolved[file.path];
+      if (target) onOpenCodeFile(target);
+    } catch {
+      // Ignore unopenable files
+    }
+  }, [project, file.path, onOpenCodeFile]);
+
   return <details className="conversation-file" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary><ChevronRight size={13} className="activity-chevron" aria-hidden="true"/><FileCode2 size={15} aria-hidden="true"/>
       <span className="activity-path">{file.path}</span>
+      {project && onOpenCodeFile && file.operation !== 'delete' && (
+        <button
+          type="button"
+          className="activity-open-code"
+          title={`Abrir ${file.path} no editor de código`}
+          onClick={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            void openInEditor();
+          }}
+        >
+          Abrir
+        </button>
+      )}
       <span className="activity-meta">{label}</span>
       {added > 0 && <span className="activity-add" aria-label={`${added} linhas adicionadas`}>+{added}</span>}
       {removed > 0 && <span className="activity-remove" aria-label={`${removed} linhas removidas`}>−{removed}</span>}
@@ -134,7 +170,15 @@ const FileActivity = memo(function FileActivity({ file, text }: { file: FileChan
   </details>;
 });
 
-export const ActivityGroup = memo(function ActivityGroup({ entries }: { entries: ActivityEntry[] }) {
+export const ActivityGroup = memo(function ActivityGroup({
+  entries,
+  project,
+  onOpenCodeFile,
+}: {
+  entries: ActivityEntry[];
+  project?: string;
+  onOpenCodeFile?: (target: CodeFileTarget) => void;
+}) {
   const [open, setOpen] = useState(false);
   const items = useMemo(() => entries.flatMap(activityItems), [entries]);
   const changes = useMemo(() => items.filter(({ file }) => file), [items]);
@@ -149,7 +193,7 @@ export const ActivityGroup = memo(function ActivityGroup({ entries }: { entries:
       {changes.length > 0 && <span className="activity-meta activity-total">{changes.length === 1 ? '1 alteração' : `${changes.length} alterações`}</span>}
     </summary>
     {open && <ul>{items.map(({ entry, file, text }, index) => <li key={`${entry.seq}:${index}`}>
-      {file ? <FileActivity file={file} text={text}/> : <details className="conversation-tool">
+      {file ? <FileActivity file={file} text={text} project={project} onOpenCodeFile={onOpenCodeFile}/> : <details className="conversation-tool">
         <summary><ChevronRight size={13} className="activity-chevron" aria-hidden="true"/><TerminalSquare size={14} aria-hidden="true"/>
           <span className="activity-path">{entry.summary ?? entry.text.split('\n', 1)[0]?.slice(0, 120)}</span>
         </summary>

@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('arsenal', {
   readWorkspaceFile: (project, relativePath) => ipcRenderer.invoke('code:read', project, relativePath),
   writeWorkspaceFile: (project, relativePath, content) => ipcRenderer.invoke('code:write', project, relativePath, content),
   readGitOriginal: (project, relativePath) => ipcRenderer.invoke('code:git-original', project, relativePath),
+  resolveWorkspaceFiles: (project, candidates = []) => ipcRenderer.invoke('code:resolve-files', project, candidates),
   listContexts: (project) => ipcRenderer.invoke('context:list', project),
   readContext: (project, id) => ipcRenderer.invoke('context:read', project, id),
   createContext: (project, name) => ipcRenderer.invoke('context:create', project, name),

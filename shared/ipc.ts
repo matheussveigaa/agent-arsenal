@@ -432,6 +432,19 @@ export interface WorkflowRunOptions {
   replaceUnfinished?: boolean;
 }
 
+export interface CodeFileTarget {
+  path: string;
+  line?: number;
+  column?: number;
+  endLine?: number;
+}
+
+export type ConversationLinkResult =
+  | { kind: 'external' }
+  | { kind: 'folder' }
+  | { kind: 'file' }
+  | ({ kind: 'code' } & CodeFileTarget);
+
 export interface ArsenalApi {
   // Projetos e workspace
   chooseProject(): Promise<Snapshot>;
@@ -451,6 +464,7 @@ export interface ArsenalApi {
   readWorkspaceFile(project: string, relativePath: string): Promise<WorkspaceFileResult>;
   writeWorkspaceFile(project: string, relativePath: string, content: string): Promise<{ path: string; size: number; mtimeMs: number }>;
   readGitOriginal(project: string, relativePath: string): Promise<GitOriginalResult>;
+  resolveWorkspaceFiles(project: string, candidates: string[]): Promise<Record<string, CodeFileTarget>>;
 
   // Contextos e memória
   listContexts(project: string): Promise<ContextSummary[]>;
@@ -495,7 +509,7 @@ export interface ArsenalApi {
   setAutonomous(project: string, context: string, id: string, enabled: boolean): Promise<void>;
   setCavemanMode(project: string, context: string, id: string, mode: CavemanMode): Promise<void>;
   answerQuestion(project: string, context: string, id: string, request: string, answers: string[][] | null): Promise<void>;
-  openConversationLink(project: string, href: string): Promise<void>;
+  openConversationLink(project: string, href: string): Promise<ConversationLinkResult>;
   refreshSessionLimits(project: string, context: string, id: string): Promise<void>;
   harnessModels(project: string, driver: string): Promise<HarnessModel[]>;
   changeSessionModel(project: string, context: string, id: string, options: SessionModel): Promise<void>;

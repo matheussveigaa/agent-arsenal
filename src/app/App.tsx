@@ -17,11 +17,11 @@ import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryP
 import { WorkflowEditor, WorkflowRunModal, workflowFromRun, type Workflow, type WorkflowModalRunRequest } from '../features/workflows/workflows';
 import { TelegramSettings } from '../features/telegram/telegram-settings';
 import { TelemetryView } from '../features/telemetry/telemetry';
-import { CodeViewer, type GitOriginalResult, type WorkspaceDirResult, type WorkspaceEntry, type WorkspaceFileResult } from '../features/code-viewer/code-viewer';
+import { CodeViewer, type CodeFileRequest, type GitOriginalResult, type WorkspaceDirResult, type WorkspaceEntry, type WorkspaceFileResult } from '../features/code-viewer/code-viewer';
 import { SessionWorktreeBar, WorktreesManagerModal } from '../features/worktrees/worktrees';
 import { PlanReviewModal } from '../features/plan-review/plan-review';
 import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../shared/ui/ui';
-import type { ArsenalApi, ArsenalEvent as Event, Harness, PlanReview, Skill, Snapshot, WorktreeInspection } from '../../shared/ipc';
+import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, PlanReview, Skill, Snapshot, WorktreeInspection } from '../../shared/ipc';
 
 declare global {
   interface Window {
@@ -46,6 +46,8 @@ const navigation = [
 
 export function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>(empty); const [page, setPage] = useState('workspace');
+  const [codeRequest, setCodeRequest] = useState<CodeFileRequest | null>(null);
+  const codeRequestIdRef = useRef(0);
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [workflowLoadError, setWorkflowLoadError] = useState('');
   const [workflowSelections, setWorkflowSelections] = useState<Record<string, string | undefined>>({});
@@ -221,6 +223,7 @@ export function App() {
     setIsolateWorktree(false);
     setWorktreeBranch('');
     setWorktreesModal(false);
+    setCodeRequest(null);
     setSelectedSkills(previous => previous.filter(skill => skill.scope !== 'project'));
     if (!snapshot.project) {
       setWorktreeInspection(null);
@@ -237,6 +240,12 @@ export function App() {
     setSelectedSkills(previous => previous.some(item => item.id === skill.id && item.scope === skill.scope) ? previous : [...previous, skill]);
     setPage('workspace');
     requestAnimationFrame(() => taskInput.current?.focus());
+  }
+
+  function openCodeFile(target: CodeFileTarget) {
+    if (!snapshot.project || !target.path) return;
+    setCodeRequest({ ...target, requestId: ++codeRequestIdRef.current });
+    setPage('code');
   }
 
   async function updateProjects(action: () => Promise<Snapshot>) {
@@ -689,7 +698,7 @@ export function App() {
     </button>)}
   </nav><div className="side-bottom"><span className="status-dot"/> AMBIENTE LOCAL <span className="version">v0.5.14</span></div></aside>
   <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'workflows' ? 'WORKFLOWS' : page === 'telegram' ? 'TELEGRAM' : page === 'telemetry' ? 'TELEMETRIA' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
-  <div className="workspace-panes"><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : page === 'telegram' ? 'Controle remoto via Telegram' : page === 'telemetry' ? 'Telemetria e armazenamento' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : page === 'telegram' ? 'Opere suas sessões, provedores, aprovações e git status pelo celular.' : page === 'telemetry' ? 'Acompanhe o consumo de memória da máquina, uso por provedor, espaço em disco e localização das pastas do aplicativo.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions">{worktreeInspection?.available && <button className="context-action" onClick={() => setWorktreesModal(true)}><GitBranch size={15}/> Worktrees</button>}<button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
+  <div className="workspace-panes"><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project} openRequest={codeRequest}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'workflows' ? 'Workflows' : page === 'telegram' ? 'Controle remoto via Telegram' : page === 'telemetry' ? 'Telemetria e armazenamento' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : page === 'telegram' ? 'Opere suas sessões, provedores, aprovações e git status pelo celular.' : page === 'telemetry' ? 'Acompanhe o consumo de memória da máquina, uso por provedor, espaço em disco e localização das pastas do aplicativo.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions">{worktreeInspection?.available && <button className="context-action" onClick={() => setWorktreesModal(true)}><GitBranch size={15}/> Worktrees</button>}<button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
   {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
   {page === 'telegram' && <TelegramSettings harnesses={snapshot.harnesses}/>}
   {page === 'telemetry' && <TelemetryView/>}
@@ -865,6 +874,7 @@ export function App() {
         conversation={chat?.conversation} error={chat?.error} raw={rawVisible} showRaw={value => setRawConversation(value ? current.id : '')}
         panel={chatPanel?.id === current.id ? chatPanel.panel : undefined} closePanel={() => setChatPanel(undefined)}
         onOpenWorkflowVisual={() => setWorkflowModal({ sessionId: current.id })}
+        onOpenCodeFile={openCodeFile}
         onReviewMessage={text => {
           void window.arsenal.openPlanReview(current.project, current.contextId, current.id, {
             source: 'chat',
@@ -912,7 +922,8 @@ export function App() {
         skills={usableSkills}
         workflows={workflows} workflow={workflows.find(item => item.id === workflowSelections[current.id])?.id}
         selectWorkflow={id => setWorkflowSelections(previous => ({ ...previous, [current.id]: id }))}
-        onOpenWorkflowVisual={() => setWorkflowModal({ sessionId: current.id, workflowId: workflowSelections[current.id] })}/>
+        onOpenWorkflowVisual={() => setWorkflowModal({ sessionId: current.id, workflowId: workflowSelections[current.id] })}
+        onOpenCodeFile={openCodeFile}/>
       : <ContextFollowup key={current.id} sessionId={current.id}/>)}
     {!current?.integrated && <div className="terminal-footer terminal-status-footer"><span><ShieldCheck size={14}/> As permissões são controladas pelo CLI.</span><span>{current?.archived ? 'HISTÓRICO LOCAL' : current?.mode === 'background-subagent' ? 'SAÍDA DO SUBAGENTE' : 'PTY · LOCAL'}</span></div>}
     {workflowModal && current && workflowModal.sessionId === current.id && (() => {
