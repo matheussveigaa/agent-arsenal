@@ -1,6 +1,6 @@
 {
   "name": "agent-arsenal",
-  "version": "0.5.14",
+  "version": "0.5.15",
   "private": true,
   "description": "Desktop multi-harness workspace for local AI CLIs",
   "main": "electron/main.cjs",
@@ -14,7 +14,10 @@
     "test:e2e": "node tests/run-e2e.cjs",
     "dist": "npm run build && electron-builder",
     "dist:linux": "npm run build && electron-builder --linux AppImage && node scripts/build-linux-installer.cjs",
-    "dist:linux:installer": "node scripts/build-linux-installer.cjs"
+    "dist:linux:installer": "node scripts/build-linux-installer.cjs",
+    "version:bump": "node scripts/bump-version.cjs",
+    "release:checksums": "node scripts/publish-release.cjs --checksums-only",
+    "release:publish": "node scripts/publish-release.cjs"
   },
   "dependencies": {
     "@fission-ai/openspec": "2.3.0",
@@ -57,6 +60,13 @@
   "build": {
     "appId": "dev.agentarsenal.desktop",
     "productName": "Agent Arsenal",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "matheussveigaa",
+        "repo": "agent-arsenal"
+      }
+    ],
     "directories": {
       "output": "release"
     },

@@ -58,15 +58,37 @@ const cavemanOptions: { value: CavemanMode; label: string }[] = [
 export type ChatPanel = 'model' | 'status' | 'resume';
 const sameSkill = (left: ChatSkillRef, right: ChatSkillRef) => left.id === right.id && left.scope === right.scope;
 
-function McpHelp({ provider }: { provider: string }) {
+function McpHelp({ provider, project, onOpenMcpManager }: { provider: string; project: string; onOpenMcpManager?: () => void }) {
   const meta = providerMetadata[provider as keyof typeof providerMetadata] ?? providerMetadata.claude;
-  return <>
-    <p>Peça ao chat para consultar uma skill ou lançar um subagente do Agent Arsenal.</p>
-    <p>Execute o comando no terminal do projeto para conectar um servidor HTTP externo.</p>
+  const [servers, setServers] = useState<{ id: string; name: string; transport: string; enabled: boolean; state?: string }[]>([]);
+  useEffect(() => {
+    let active = true;
+    void window.arsenal.mcpState(project).then(state => {
+      if (!active) return;
+      setServers(state.servers.map(item => ({
+        id: item.id,
+        name: item.name,
+        transport: item.transport,
+        enabled: item.enabled,
+        state: item.providerStatus?.[provider]?.state,
+      })));
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [provider, project]);
+  return <div className="mcp-chat-summary">
+    <p>Gerencie e sincronize servidores MCP entre Claude Code, Codex e Antigravity sem rodar comandos manuais.</p>
+    {servers.length > 0 && <div className="mcp-chat-list">
+      {servers.map(item => <span key={item.id} className="mcp-badge">
+        {item.name} ({item.transport}) · {item.enabled ? (item.state === 'synced' ? 'sincronizado' : item.state || 'ativo') : 'desabilitado'}
+      </span>)}
+    </div>}
+    {onOpenMcpManager && <div>
+      <button type="button" className="context-action" onClick={onOpenMcpManager}>Abrir gerenciador MCP</button>
+    </div>}
+    <p>Comando manual de referência ({meta.displayName}):</p>
     <code>{meta.mcpCommand}</code>
-    <p>Verifique com <code>{meta.cli} mcp list</code> e peça ao chat para usar o servidor na próxima mensagem.</p>
-    <a href={meta.mcpDocs} target="_blank" rel="noreferrer">Configuração, servidores locais e autenticação</a>
-  </>;
+    <p>Verifique com <code>{meta.cli} mcp list</code> · <a href={meta.mcpDocs} target="_blank" rel="noreferrer">Documentação MCP</a></p>
+  </div>;
 }
 const manualModelOption = ':manual';
 
@@ -722,7 +744,7 @@ function ChatProviderIcon({ provider }: { provider: string }) {
 }
 
 export function OrchestratorComposer({ session, conversation, modelOpen, closePanel, draft, updateDraft, delegate, openPanel, entries, running, recovering,
-  autonomous, cavemanMode = 'ultra', provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow, onOpenWorkflowVisual, onOpenCodeFile }: {
+  autonomous, cavemanMode = 'ultra', provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow, onOpenWorkflowVisual, onOpenCodeFile, onOpenMcpManager }: {
   session: AgentSession; conversation?: Conversation; modelOpen: boolean; closePanel(): void;
   draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
   openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean; autonomous: boolean; cavemanMode?: CavemanMode;
@@ -730,6 +752,7 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
   skills: ChatSkill[];
   workflows: Workflow[]; workflow?: string; selectWorkflow(id?: string): void; onOpenWorkflowVisual?: () => void;
   onOpenCodeFile?: (target: CodeFileTarget) => void;
+  onOpenMcpManager?: () => void;
 }) {
   const { id, project, contextId } = session;
   const { message, images, skills: selectedSkills } = draft;
@@ -1017,7 +1040,7 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
             Remover skills indisponíveis
           </button>}
       </fieldset>}
-      {extras === 'mcp' && <section aria-label="Integração MCP" className="chat-integrations"><McpHelp provider={provider}/></section>}
+      {extras === 'mcp' && <section aria-label="Integração MCP" className="chat-integrations"><McpHelp provider={provider} project={project} onOpenMcpManager={onOpenMcpManager}/></section>}
     </div>}
     {switching && <p role="status">Troca de provedor solicitada. As mensagens na fila serão concluídas antes da transferência.</p>}
     {!!matches.length && <ul className="orchestrator-commands" id={menuId} role="listbox" aria-label="Comandos do chat">

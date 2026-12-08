@@ -334,6 +334,105 @@ export interface PlanReviewDecisionResult {
   dispatched: boolean;
 }
 
+export type McpTransport = 'http' | 'sse' | 'stdio';
+export type McpScope = 'global' | 'project';
+export type McpProviderSyncState = 'synced' | 'out_of_sync' | 'disabled' | 'error' | 'unavailable' | 'unsupported';
+
+export interface McpKeyValueEntry {
+  key: string;
+  value: string;
+  secret: boolean;
+  hasValue?: boolean;
+  preview?: string;
+  keepExisting?: boolean;
+}
+
+export interface McpProviderStatus {
+  state: McpProviderSyncState;
+  syncedAt?: string;
+  error?: string;
+  warnings?: string[];
+  commandPreview?: string;
+}
+
+export interface McpServer {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  enabled: boolean;
+  scope: McpScope;
+  projectPath: string | null;
+  url: string;
+  command: string;
+  args: string[];
+  headers: McpKeyValueEntry[];
+  env: McpKeyValueEntry[];
+  providerStatus: Record<string, McpProviderStatus>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface McpProviderInfo {
+  id: string;
+  displayName: string;
+  cli: string;
+  available: boolean;
+  path: string | null;
+}
+
+export interface McpManagerState {
+  servers: McpServer[];
+  providers: McpProviderInfo[];
+  encryptionAvailable: boolean;
+}
+
+export interface McpServerInput {
+  id?: string;
+  name: string;
+  transport: McpTransport;
+  enabled?: boolean;
+  scope: McpScope;
+  projectPath?: string | null;
+  url?: string;
+  command?: string;
+  args?: string[] | string;
+  headers?: McpKeyValueEntry[];
+  env?: McpKeyValueEntry[];
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface McpTestResult {
+  ok: boolean;
+  latencyMs: number;
+  protocolVersion?: string;
+  serverInfo?: { name: string; version: string } | null;
+  tools: McpToolInfo[];
+  error?: string;
+}
+
+export interface McpDiscoveredServer {
+  name: string;
+  transport: McpTransport;
+  url: string;
+  command: string;
+  args: string[];
+  headers: McpKeyValueEntry[];
+  env: McpKeyValueEntry[];
+  scope: McpScope;
+  sources: string[];
+  alreadyManaged: boolean;
+}
+
+export interface McpDiscoverResult {
+  discovered: McpDiscoveredServer[];
+  providerErrors: Record<string, string>;
+}
+
 export interface ArsenalEvent {
   type: string;
   id?: string;
@@ -348,6 +447,47 @@ export interface ArsenalEvent {
   provider?: Pick<AgentSession, 'driver' | 'name' | 'model' | 'effort' | 'nativeResume'>;
   status?: TelegramBotStatus;
   planReview?: PlanReview | null;
+  updater?: UpdaterState;
+}
+
+export type UpdaterStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error';
+
+export interface UpdaterReleaseAsset {
+  name: string;
+  downloadUrl: string;
+  size: number;
+  kind: 'windows-nsis' | 'linux-run' | 'linux-appimage';
+}
+
+export interface UpdaterProgress {
+  bytesTransferred: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface UpdaterState {
+  status: UpdaterStatus;
+  currentVersion: string;
+  availableVersion: string | null;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  releaseUrl: string | null;
+  publishedAt: string | null;
+  asset: UpdaterReleaseAsset | null;
+  downloadedFilePath: string | null;
+  progress: UpdaterProgress | null;
+  error: string | null;
+  lastCheckedAt: string | null;
+  supported: boolean;
+  installMode: 'windows-nsis' | 'linux-run' | 'linux-appimage' | 'unsupported';
 }
 
 export type CavemanMode = 'off' | 'lite' | 'full' | 'ultra';
@@ -546,6 +686,25 @@ export interface ArsenalApi {
   mergeWorktree(project: string, worktreePath: string, branch: string, targetBranch?: string, mode?: 'merge' | 'rebase'): Promise<{ ok: boolean; mode: string; message: string }>;
   openWorktreePr(project: string, worktreePath: string, branch: string, baseBranch?: string, push?: boolean): Promise<{ url: string; pushed: boolean }>;
   removeWorktree(project: string, worktreePath: string, branch?: string | null, force?: boolean, deleteBranch?: boolean): Promise<{ ok: boolean }>;
+
+  // MCP Visual Manager
+  mcpState(project?: string | null): Promise<McpManagerState>;
+  mcpSave(payload: McpServerInput, options?: { sync?: boolean; projectPath?: string | null }): Promise<{ server: McpServer; state: McpManagerState }>;
+  mcpToggle(id: string, enabled: boolean, project?: string | null): Promise<{ server: McpServer; state: McpManagerState }>;
+  mcpRemove(id: string, project?: string | null): Promise<{ result: { removed: boolean; id: string; name: string }; state: McpManagerState }>;
+  mcpSync(id: string, providerIds?: string[] | null, project?: string | null): Promise<{ server: McpServer; state: McpManagerState }>;
+  mcpSyncAll(project?: string | null): Promise<McpManagerState>;
+  mcpTest(idOrPayload: string | McpServerInput): Promise<McpTestResult>;
+  mcpDiscover(project?: string | null): Promise<McpDiscoverResult>;
+  mcpImport(item: McpDiscoveredServer, options?: { syncAll?: boolean; projectPath?: string | null }): Promise<{ server: McpServer; state: McpManagerState }>;
+
+  // Atualizador automático
+  updaterState(): Promise<UpdaterState>;
+  updaterCheck(): Promise<UpdaterState>;
+  updaterDownload(): Promise<UpdaterState>;
+  updaterCancel(): Promise<UpdaterState>;
+  updaterInstall(): Promise<UpdaterState>;
+  updaterOpenRelease(): Promise<void>;
 
   // Eventos do processo principal
   onEvent(fn: (event: ArsenalEvent) => void): () => void;

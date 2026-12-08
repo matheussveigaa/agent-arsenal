@@ -15,10 +15,26 @@ function loadHeight(): number {
   return 340;
 }
 
-export function TerminalLayout({ children, onError }: { children(host: Document): ReactNode; onError(message: string): void }) {
+export function TerminalLayout({
+  children,
+  onError,
+  collapsed: controlledCollapsed,
+  onCollapsedChange,
+}: {
+  children(host: Document): ReactNode;
+  onError(message: string): void;
+  collapsed?: boolean;
+  onCollapsedChange?(collapsed: boolean): void;
+}) {
   const [height, setHeight] = useState(loadHeight);
   const [popup, setPopup] = useState<Window | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [uncontrolledCollapsed, setUncontrolledCollapsed] = useState(false);
+  const collapsed = controlledCollapsed ?? uncontrolledCollapsed;
+  const setCollapsed = (next: boolean | ((value: boolean) => boolean)) => {
+    const value = typeof next === 'function' ? next(collapsed) : next;
+    if (onCollapsedChange) onCollapsedChange(value);
+    else setUncontrolledCollapsed(value);
+  };
   const [maximized, setMaximized] = useState(false);
   const [minHeight, setMinHeight] = useState(MIN_HEIGHT);
   const [limit, setLimit] = useState(() => Math.max(MIN_HEIGHT, window.innerHeight - WORKSPACE_MIN_HEIGHT - 80));

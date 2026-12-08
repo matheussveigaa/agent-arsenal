@@ -86,5 +86,20 @@ contextBridge.exposeInMainWorld('arsenal', {
     ipcRenderer.invoke('worktree:open-pr', project, worktreePath, branch, baseBranch, push),
   removeWorktree: (project, worktreePath, branch, force, deleteBranch) =>
     ipcRenderer.invoke('worktree:remove', project, worktreePath, branch, force, deleteBranch),
+  mcpState: (project) => ipcRenderer.invoke('mcp:state', project),
+  mcpSave: (payload, options) => ipcRenderer.invoke('mcp:save', payload, options),
+  mcpToggle: (id, enabled, project) => ipcRenderer.invoke('mcp:toggle', id, enabled, project),
+  mcpRemove: (id, project) => ipcRenderer.invoke('mcp:remove', id, project),
+  mcpSync: (id, providerIds, project) => ipcRenderer.invoke('mcp:sync', id, providerIds, project),
+  mcpSyncAll: (project) => ipcRenderer.invoke('mcp:sync-all', project),
+  mcpTest: (idOrPayload) => ipcRenderer.invoke('mcp:test', idOrPayload),
+  mcpDiscover: (project) => ipcRenderer.invoke('mcp:discover', project),
+  mcpImport: (item, options) => ipcRenderer.invoke('mcp:import', item, options),
+  updaterState: () => ipcRenderer.invoke('updater:state'),
+  updaterCheck: () => ipcRenderer.invoke('updater:check'),
+  updaterDownload: () => ipcRenderer.invoke('updater:download'),
+  updaterCancel: () => ipcRenderer.invoke('updater:cancel'),
+  updaterInstall: () => ipcRenderer.invoke('updater:install'),
+  updaterOpenRelease: () => ipcRenderer.invoke('updater:open-release'),
   onEvent: (callback) => { const listener = (_, event) => callback(event); ipcRenderer.on('arsenal:event', listener); return () => ipcRenderer.removeListener('arsenal:event', listener); }
 });

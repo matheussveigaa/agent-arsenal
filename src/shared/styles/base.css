@@ -150,13 +150,201 @@ nav small {
 .side-bottom {
   margin-top:auto;
   border-top:1px solid #292d30;
-  padding:22px 8px 0;
+  padding:18px 8px 0;
   font-size:9px;
   letter-spacing:1px;
   color:#8d9891;
   display:flex;
-  align-items:center;
+  flex-direction:column;
+  align-items:stretch;
   gap:8px
+}
+.side-bottom-row {
+  display:flex;
+  align-items:center;
+  gap:6px
+}
+.side-bottom-env {
+  display:inline-flex;
+  align-items:center;
+  gap:6px
+}
+.update-check-btn {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:22px;
+  height:22px;
+  padding:0;
+  border:1px solid transparent;
+  border-radius:6px;
+  background:transparent;
+  color:#8d9891;
+  cursor:pointer;
+  transition:background 140ms ease,color 140ms ease,border-color 140ms ease
+}
+.update-check-btn:hover:not(:disabled) {
+  background:#232826;
+  border-color:#343c37;
+  color:#e2ece0
+}
+.update-check-btn:disabled {
+  opacity:.5;
+  cursor:default
+}
+.update-check-btn.is-spinning svg {
+  animation:updater-spin 900ms linear infinite
+}
+.side-update-pill {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  width:100%;
+  padding:7px 10px;
+  border:1px solid #4d6b3b;
+  border-radius:8px;
+  background:#22301f;
+  color:#c8f08e;
+  font-size:11px;
+  font-weight:600;
+  letter-spacing:0;
+  cursor:pointer;
+  transition:background 140ms ease,border-color 140ms ease
+}
+.side-update-pill:hover {
+  background:#2b3d27;
+  border-color:#6e9654
+}
+.update-banner {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+  padding:10px 24px;
+  border-bottom:1px solid #3c5234;
+  background:#1f2c1d;
+  color:#dcead6;
+  font-size:12.5px;
+  flex-shrink:0
+}
+.update-banner.is-ready {
+  background:#22341e;
+  border-bottom-color:#5b8147
+}
+.update-banner.is-error {
+  background:#341f1f;
+  border-bottom-color:#6e3a3a;
+  color:#f4d3d3
+}
+.update-banner.is-uptodate {
+  background:#1b2320;
+  border-bottom-color:#2d3a34;
+  color:#b8c9bf
+}
+.update-banner-main {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  min-width:0;
+  flex:1
+}
+.update-banner-main>svg {
+  color:#b9e878;
+  flex-shrink:0
+}
+.update-banner.is-error .update-banner-main>svg {
+  color:#f28b82
+}
+.update-banner-copy {
+  display:flex;
+  align-items:baseline;
+  flex-wrap:wrap;
+  gap:4px 10px;
+  min-width:0
+}
+.update-banner-copy strong {
+  font-weight:600;
+  color:#edf6e8
+}
+.update-banner-copy span {
+  color:#a8baa6;
+  font-size:12px
+}
+.update-banner.is-error .update-banner-copy span {
+  color:#e8b4b4
+}
+.update-progress {
+  width:140px;
+  height:6px;
+  border-radius:999px;
+  background:#141b14;
+  border:1px solid #354730;
+  overflow:hidden;
+  flex-shrink:0
+}
+.update-progress-fill {
+  height:100%;
+  background:#b9e878;
+  transition:width 140ms ease
+}
+.update-banner-actions {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  flex-shrink:0
+}
+.update-banner-primary {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  padding:6px 12px;
+  border:1px solid #7fb44b;
+  border-radius:7px;
+  background:#b9e878;
+  color:#111711;
+  font-size:12px;
+  font-weight:600;
+  cursor:pointer
+}
+.update-banner-primary:hover {
+  background:#c9f191
+}
+.update-banner-secondary {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:6px 10px;
+  border:1px solid #3d4b3a;
+  border-radius:7px;
+  background:rgba(255,255,255,0.04);
+  color:#d4e2d0;
+  font-size:12px;
+  cursor:pointer
+}
+.update-banner-secondary:hover {
+  background:rgba(255,255,255,0.09)
+}
+.update-banner-close {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:26px;
+  height:26px;
+  padding:0;
+  border:0;
+  border-radius:6px;
+  background:transparent;
+  color:inherit;
+  opacity:.75;
+  cursor:pointer
+}
+.update-banner-close:hover {
+  opacity:1;
+  background:rgba(255,255,255,0.08)
+}
+@keyframes updater-spin {
+  to { transform:rotate(360deg) }
 }
 .status-dot,.live span,.eyebrow span,.tab-dot {
   width:7px;

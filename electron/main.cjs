@@ -34,6 +34,11 @@ const { registerWorkflowsIpc } = require('./ipc/workflows.ipc.cjs');
 const { registerTelegramIpc } = require('./ipc/telegram.ipc.cjs');
 const { registerTelemetryIpc } = require('./ipc/telemetry.ipc.cjs');
 const { registerWorktreesIpc } = require('./ipc/worktrees.ipc.cjs');
+const { registerMcpIpc } = require('./ipc/mcp.ipc.cjs');
+const { createMcpManager } = require('./services/mcp-manager.cjs');
+const { registerUpdaterIpc } = require('./ipc/updater.ipc.cjs');
+const { createUpdaterService } = require('./services/updater.cjs');
+const pkg = require('../package.json');
 const worktrees = require('./services/worktrees.cjs');
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.agentarsenal.desktop');
@@ -215,11 +220,13 @@ app.whenReady().then(async () => {
     } else registry.watch(null);
   } catch (error) { console.warn('Project restore:', error.message); }
   createWindow();
+  updaterService.startAutoCheck();
   void telegramBotService.start().catch(error => console.warn('Telegram bot start:', error.message));
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
 });
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
+  updaterService.stopAutoCheck();
   if (quitReady || (!sessions.size && telegramBotService.getStatus().state === 'disconnected')) return;
   event.preventDefault();
   if (shuttingDown) return;
@@ -346,6 +353,17 @@ const telegramBotService = createTelegramBotService({
   controller,
 });
 registerTelegramIpc(ipcMain, { configStore: telegramConfigStore, botService: telegramBotService, drivers });
+const mcpManager = createMcpManager(app.getPath('userData'), { safeStorage, drivers });
+registerMcpIpc(ipcMain, { mcpManager, emit });
+const updaterService = createUpdaterService({
+  currentVersion: app.getVersion() || pkg.version,
+  userDataDir: app.getPath('userData'),
+  pkg,
+  isPackaged: app.isPackaged,
+  quitApp: () => app.quit(),
+  onStateChange: updater => emit({ type: 'updater-state', updater }),
+});
+registerUpdaterIpc(ipcMain, { updaterService, shell });
 
 function createLimitsProbe(driver, command, prefix, cwd) {
   if (driver.id === 'antigravity') {
