@@ -14,7 +14,7 @@ import { emptyComposerDraft, OrchestratorComposer, OrchestratorView, useConversa
 import { CliDiagnostics, type CliDiagnostic } from '../features/orchestrator/cli-diagnostics';
 import { providerIcons, useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from '../features/orchestrator/session-models';
 import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from '../features/contexts/contexts';
-import { WorkflowEditor, type Workflow } from '../features/workflows/workflows';
+import { WorkflowEditor, WorkflowRunModal, workflowFromRun, type Workflow, type WorkflowModalRunRequest } from '../features/workflows/workflows';
 import { TelegramSettings } from '../features/telegram/telegram-settings';
 import { TelemetryView } from '../features/telemetry/telemetry';
 import { CodeViewer, type GitOriginalResult, type WorkspaceDirResult, type WorkspaceEntry, type WorkspaceFileResult } from '../features/code-viewer/code-viewer';
@@ -48,6 +48,7 @@ export function App() {
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [workflowLoadError, setWorkflowLoadError] = useState('');
   const [workflowSelections, setWorkflowSelections] = useState<Record<string, string | undefined>>({});
+  const [workflowModal, setWorkflowModal] = useState<{ sessionId: string; workflowId?: string } | null>(null);
   useEffect(() => { void window.arsenal.listWorkflows().then(setWorkflows).catch(error => setWorkflowLoadError(String(error))); }, []);
   const { driver, selectDriver: setDriver, preference, savePreference } = useSessionDefaults();
   const [sessions, setSessions] = useState<Session[]>([]); const [active, setActive] = useState(''); const [prompt, setPrompt] = useState(''); const [subagent, setSubagent] = useState(false); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notices, setNotices] = useState<Record<string, boolean>>({});
@@ -829,6 +830,7 @@ export function App() {
         prepareHandoff={text => setHandoffDraft({ id: current.id, text })}
         conversation={chat?.conversation} error={chat?.error} raw={rawVisible} showRaw={value => setRawConversation(value ? current.id : '')}
         panel={chatPanel?.id === current.id ? chatPanel.panel : undefined} closePanel={() => setChatPanel(undefined)}
+        onOpenWorkflowVisual={() => setWorkflowModal({ sessionId: current.id })}
         resumable={resumable} resume={id => {
           const session = resumable.find(item => item.id === id);
           if (!session || busy) return;
@@ -853,9 +855,55 @@ export function App() {
         changingModel={Boolean(chat?.conversation?.changingModel)} changingProvider={Boolean(chat?.conversation?.changingProvider)}
         skills={usableSkills}
         workflows={workflows} workflow={workflows.find(item => item.id === workflowSelections[current.id])?.id}
-        selectWorkflow={id => setWorkflowSelections(previous => ({ ...previous, [current.id]: id }))}/>
+        selectWorkflow={id => setWorkflowSelections(previous => ({ ...previous, [current.id]: id }))}
+        onOpenWorkflowVisual={() => setWorkflowModal({ sessionId: current.id, workflowId: workflowSelections[current.id] })}/>
       : <ContextFollowup key={current.id} sessionId={current.id}/>)}
     {!current?.integrated && <div className="terminal-footer terminal-status-footer"><span><ShieldCheck size={14}/> As permissões são controladas pelo CLI.</span><span>{current?.archived ? 'HISTÓRICO LOCAL' : current?.mode === 'background-subagent' ? 'SAÍDA DO SUBAGENTE' : 'PTY · LOCAL'}</span></div>}
+    {workflowModal && current && workflowModal.sessionId === current.id && (() => {
+      const activeRun = chat?.conversation?.workflow;
+      const modalWorkflow = workflowModal.workflowId
+        ? workflows.find(item => item.id === workflowModal.workflowId)
+        : (activeRun ? workflowFromRun(activeRun, workflows) : undefined);
+      if (!modalWorkflow) return null;
+      const canRunFromModal = Boolean(current.mode === 'interactive' && current.integrated && !current.archived && current.exitCode === undefined);
+      const editableRun = Boolean(!current.archived && current.exitCode === undefined && !(activity[current.id]?.running ?? chat?.conversation?.running));
+      async function runStepFromModal(request: WorkflowModalRunRequest) {
+        await window.arsenal.sendPrompt(
+          current!.id,
+          request.message,
+          draft.images,
+          request.workflowId,
+          draft.skills,
+          {
+            workflow: {
+              mode: request.mode,
+              startStepId: request.startStepId,
+              stepPrompt: request.stepPrompt,
+              reusePrevious: request.reusePrevious,
+              replaceUnfinished: request.replaceUnfinished,
+            },
+          },
+        );
+        setWorkflowSelections(previous => ({ ...previous, [current!.id]: undefined }));
+        updateDraft(current!.id, currentDraft => ({
+          message: currentDraft.message === draft.message ? '' : currentDraft.message,
+          images: currentDraft.images === draft.images ? [] : currentDraft.images,
+          skills: currentDraft.skills === draft.skills ? undefined : currentDraft.skills,
+        }));
+        setWorkflowModal({ sessionId: current!.id });
+      }
+      return <WorkflowRunModal
+        sessionId={current.id}
+        workflow={modalWorkflow}
+        run={activeRun}
+        skills={snapshot.skills}
+        initialPrompt={draft.message}
+        canRun={canRunFromModal}
+        editable={editableRun}
+        onClose={() => setWorkflowModal(null)}
+        onRunStep={runStepFromModal}
+      />;
+    })()}
   </section>
   )}</TerminalLayout>
   </div></main></div>;

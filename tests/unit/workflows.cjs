@@ -355,3 +355,82 @@ test('editor de workflow usa input livre numérico (type="text") para intervalo 
   assert.doesNotMatch(componentMatch[0], /type="number"/, 'LoopDelayInput não deve usar type="number"');
   assert.match(source, /raw\.replace\(\/\\D\+\/g,\s*''\)/, 'parseLoopDelayInput deve remover caracteres não numéricos');
 });
+
+test('prepareWorkflow e workflowSummary suportam etapa isolada, prompt editado, início parcial e reaproveitamento', () => {
+  const { workflowSummary, nextWorkflowStep, finishWorkflow } = require('../../electron/services/workflows.cjs');
+  const flow = {
+    id: 'visual-flow',
+    name: 'Fluxo Visual',
+    start: 'planejar',
+    steps: [
+      stage('planejar', 'instrução planejar', [link('ok', 'implementar')]),
+      { ...stage('implementar', 'instrução implementar', [link('completed', 'revisar')]), execution: 'subagent' },
+      stage('revisar', 'instrução revisar', []),
+    ],
+  };
+
+  // 1. Etapa isolada do orquestrador sem texto extra e com override de prompt
+  const single = prepareWorkflow(flow, [], {
+    request: '',
+    message: '',
+    images: [],
+    buildPrompt: text => text,
+    mode: 'single-step',
+    startStepId: 'planejar',
+    stepPromptOverride: 'PROMPT_CUSTOM_ETAPA',
+  });
+  assert.equal(single.runMode, 'single-step');
+  assert.equal(single.entryStepId, 'planejar');
+  assert.equal(single.stepId, 'planejar');
+  assert.equal(single.steps[0].transitions.length, 0);
+  assert.match(single.steps[0].prompt, /PROMPT_CUSTOM_ETAPA/);
+  assert.doesNotMatch(single.steps[0].prompt, /workflowEvent/);
+  assert.equal(single.graph.steps.length, 3);
+  assert.equal(single.graph.steps[0].transitions.length, 1);
+
+  const singleRunning = workflowSummary(single);
+  assert.deepEqual(singleRunning.activeStepIds, ['planejar']);
+  assert.equal(singleRunning.stepStates.planejar.status, 'running');
+  assert.equal(singleRunning.totalSteps, 1);
+
+  const singleFinished = nextWorkflowStep(single, { exitCode: 0, report: 'Plano finalizado' }, false, 'conv-1');
+  assert.equal(singleFinished.status, 'completed');
+  const singleDoneSummary = workflowSummary(singleFinished);
+  assert.equal(singleDoneSummary.stepStates.planejar.status, 'completed');
+  assert.equal(singleDoneSummary.stepStates.planejar.report, 'Plano finalizado');
+  assert.equal(singleDoneSummary.graph.steps.length, 3);
+
+  // 2. Etapa isolada configurada como subagente continua executando como subagente
+  const singleSub = prepareWorkflow(flow, [], {
+    request: '',
+    message: '',
+    images: [],
+    buildPrompt: text => text,
+    mode: 'single-step',
+    startStepId: 'implementar',
+  });
+  assert.equal(singleSub.runMode, 'single-step');
+  assert.deepEqual(singleSub.pending, ['implementar']);
+  assert.equal(singleSub.steps.find(s => s.id === 'implementar').execution, 'subagent');
+
+  // 3. Início a partir de etapa intermediária reaproveitando run anterior
+  const previousFinished = finishWorkflow({
+    ...singleFinished,
+    traversedEdges: ['planejar:implementar'],
+  }, 'completed');
+  const resumedFrom = prepareWorkflow(flow, [], {
+    request: 'Continuar revisão',
+    message: 'Continuar revisão',
+    images: [],
+    buildPrompt: text => text,
+    mode: 'from-step',
+    startStepId: 'revisar',
+    reuseRun: previousFinished,
+  });
+  assert.equal(resumedFrom.runMode, 'from-step');
+  assert.equal(resumedFrom.entryStepId, 'revisar');
+  assert.equal(resumedFrom.stepStates.planejar.status, 'completed');
+  assert.deepEqual(resumedFrom.traversedEdges, ['planejar:implementar']);
+  const reviewInput = workflowInput(resumedFrom, resumedFrom.steps.find(s => s.id === 'revisar'));
+  assert.match(reviewInput.prompt, /Plano finalizado/);
+});

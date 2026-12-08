@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, GitBranch, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
+import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
@@ -348,11 +348,11 @@ function ResumePicker({ sessions, resume, close }: {
   </div>;
 }
 
-export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer }: {
+export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, onOpenWorkflowVisual }: {
   session: AgentSession; conversation?: Conversation; error?: string; raw: boolean; showRaw(value: boolean): void;
   panel?: ChatPanel; closePanel(): void; resumable: AgentSession[]; resume(id: string): void;
   recover(id: string): Promise<void>; canRecover: boolean;
-  prepareHandoff(text: string): void; hasComposer: boolean;
+  prepareHandoff(text: string): void; hasComposer: boolean; onOpenWorkflowVisual?: () => void;
 }) {
   const [preview, setPreview] = useState<ConversationPreview>();
   const [following, setFollowing] = useState(true);
@@ -458,7 +458,8 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const background = session.mode === 'background-subagent';
   const content = <>
     {conversation?.workflow && <WorkflowStatus key={conversation.workflow.id} sessionId={session.id} run={conversation.workflow}
-      editable={!session.archived && session.exitCode === undefined && !conversation.running}/>}
+      editable={!session.archived && session.exitCode === undefined && !conversation.running}
+      onOpenVisual={onOpenWorkflowVisual}/>}
     {!raw && <ConversationUsage session={session} usage={conversation?.usage} limits={conversation?.limits}
       running={conversation?.running ?? false}/>}
     {raw && requests}
@@ -579,13 +580,13 @@ function ChatProviderIcon({ provider }: { provider: string }) {
 }
 
 export function OrchestratorComposer({ session, conversation, modelOpen, closePanel, draft, updateDraft, delegate, openPanel, entries, running, recovering,
-  autonomous, cavemanMode = 'ultra', provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow }: {
+  autonomous, cavemanMode = 'ultra', provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow, onOpenWorkflowVisual }: {
   session: AgentSession; conversation?: Conversation; modelOpen: boolean; closePanel(): void;
   draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
   openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean; autonomous: boolean; cavemanMode?: CavemanMode;
   provider: string; providers: { id: string; name: string }[]; changingModel: boolean; changingProvider: boolean;
   skills: ChatSkill[];
-  workflows: Workflow[]; workflow?: string; selectWorkflow(id?: string): void;
+  workflows: Workflow[]; workflow?: string; selectWorkflow(id?: string): void; onOpenWorkflowVisual?: () => void;
 }) {
   const { id, project, contextId } = session;
   const { message, images, skills: selectedSkills } = draft;
@@ -707,7 +708,7 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
   }
 
   async function send(value = message, force = false) {
-    if ((!value.trim() && !images.length) || sending || pasting || recovering || switching) return;
+    if ((!value.trim() && !images.length && !workflow) || sending || pasting || recovering || switching) return;
     const [, name, args] = value.trim().match(/^\/(\S+)(?:\s+([\s\S]*))?$/) ?? [];
     const command = commands.find(command => command.name === name?.toLowerCase());
     if (command) {
@@ -888,6 +889,11 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
           </select>
           <ChevronDown size={14} aria-hidden="true"/>
         </label>
+        {workflow && onOpenWorkflowVisual && <button type="button" className="context-action workflow-composer-open"
+          disabled={sending} title="Visualizar fluxo e escolher etapa"
+          onClick={onOpenWorkflowVisual}>
+          <GitFork size={13}/> <span>Fluxo</span>
+        </button>}
         <label className="orchestrator-picker" title="Nível de compressão de saída (Modo Caveman) para economizar tokens">
           <select aria-label="Modo Caveman" value={cavemanMode} disabled={changingCaveman || switching}
             onChange={event => void changeCavemanMode(event.target.value as CavemanMode)}>
@@ -916,7 +922,7 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
             <Zap size={14}/> <span>Forçar</span>
           </button>}
           <button type="submit" className="orchestrator-send" title={running ? 'Enviar para a fila' : 'Enviar mensagem'}
-            disabled={sending || pasting || recovering || switching || (!message.trim() && !images.length)}>
+            disabled={sending || pasting || recovering || switching || (!message.trim() && !images.length && !workflow)}>
             <ArrowUp size={16}/> <span>Enviar</span>
           </button>
         </div>

@@ -186,7 +186,9 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           continue;
         }
         if (batch) {
-          if (turn.initial) events.emit('activity', { kind: 'user', text: message, images: activeWorkflow.images });
+          if (turn.initial && (message || activeWorkflow.images?.length)) {
+            events.emit('activity', { kind: 'user', text: message, images: activeWorkflow.images });
+          }
           for (const step of batch) activity('notice', `${activeWorkflow.name} · ${step.name} · ${step.execution === 'subagent' ? 'Subagente iniciado' : 'Etapa iniciada'}`);
           childResults = batch.filter(step => step.execution === 'subagent').map(step => runWorkflowChild(activeWorkflow, step, settings));
         }
@@ -257,7 +259,9 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           worker.onLimits((windows, replace) => { if (!target) events.emit('limits', windows, replace); });
           events.emit('data', '\r\n' + (change ? '[Transferindo contexto para a nova sessão]' : label) + '\r\n');
           if (activeWorkflow && !batch) {
-            if (turn.initial) events.emit('activity', { kind: 'user', text: message, images });
+            if (turn.initial && (message || images?.length)) {
+              events.emit('activity', { kind: 'user', text: message, images });
+            }
             workflowNotice(activeWorkflow, turn.continuation ? `Início após ${activeWorkflow.event}` : 'Etapa iniciada');
           } else if (!activeWorkflow && !change) {
             events.emit('activity', { kind: handoff ? 'handoff' : 'user', text: message, source, images });
@@ -465,12 +469,13 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     });
   }
   return {
-    startWorkflow(run) {
+    getWorkflow: () => workflow,
+    startWorkflow(run, options = {}) {
       if (!canRunWorkflow()) throw new Error('Aguarde o chat ficar livre para iniciar o workflow.');
-      if (unfinishedWorkflow()) throw new Error('Retome ou cancele o workflow anterior antes de iniciar outro.');
+      if (unfinishedWorkflow() && !options?.replace) throw new Error('Retome ou cancele o workflow anterior antes de iniciar outro.');
       workflowCancelRequested = false;
       workflowStopLoopRequested = false;
-      const enriched = run.pending && !run.orchestratorContext?.length && priorTurns.length
+      const enriched = (run.pending || run.runMode !== 'full') && !run.orchestratorContext?.length && priorTurns.length
         ? { ...run, orchestratorContext: extractOrchestratorContext(priorTurns) }
         : run;
       queue.push(workflowTurn(enriched, { initial: true }));
