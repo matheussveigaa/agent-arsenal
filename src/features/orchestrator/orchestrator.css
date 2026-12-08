@@ -824,3 +824,109 @@
 .conversation-queue li { display: flex; align-items: baseline; margin-top: 4px; }
 .conversation-queue li span { flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .conversation-queue li button { flex: none; }
+
+.conversation-file-mention {
+  display: inline;
+  padding: 0 2px;
+  margin: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #cbe9a7;
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: #7ea870;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.conversation-file-mention:hover {
+  background: #243629;
+  color: #e2f5c8;
+}
+.conversation-file-mention:focus-visible {
+  outline: 2px solid #a6cd73;
+  outline-offset: 1px;
+}
+.conversation-file-mention.code-mention {
+  padding: 0;
+  text-decoration: none;
+}
+.conversation-file-mention.code-mention code {
+  border: 1px solid #3c5742;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.conversation-file-mention.code-mention:hover code {
+  background: #2d4232;
+  border-color: #84b472;
+  color: #e6f6cf;
+}
+.activity-open-code {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid #3c5442;
+  border-radius: 4px;
+  background: #1b2820;
+  color: #cbe9a7;
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.activity-open-code:hover {
+  background: #283b2e;
+  border-color: #7ea870;
+}
+.orchestrator-file-mentions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.orchestrator-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 9px;
+  border: 1px solid #3f5845;
+  border-radius: 999px;
+  background: #18231c;
+  color: #cbe9a7;
+  font-size: 11.5px;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.orchestrator-file-chip:hover {
+  background: #233328;
+  border-color: #84b472;
+  color: #e6f6cf;
+}
+.orchestrator-file-chip:focus-visible {
+  outline: 2px solid #a6cd73;
+  outline-offset: 1px;
+}
+.orchestrator-file-chip > svg {
+  flex: none;
+  color: #a6cd73;
+}
+.orchestrator-file-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orchestrator-file-suggestions li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.orchestrator-file-suggestions li > svg {
+  flex: none;
+  color: #a6cd73;
+}
+.orchestrator-file-suggestions li > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #9fb2a4;
+  font-size: 11.5px;
+}

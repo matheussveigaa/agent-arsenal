@@ -107,25 +107,54 @@ async function verifyConversationLinks(app, main, project, provider) {
   const web = 'https://example.com/arsenal?provider=' + provider + '#chat';
   await waitFor(() => app.run(`Boolean(${link(web)})`));
   const initialUrl = await app.run('location.href');
-  for (const label of [web, 'Arquivo absoluto', 'Arquivo relativo', 'Pasta local']) {
+  for (const label of [web, 'Pasta local']) {
     assert(await app.run(`Boolean(${link(label)})`), `${provider}: ${label}`);
     await app.run(`${link(label)}.click()`);
   }
   const calls = await waitFor(async () => {
     const calls = await main.run('testChatLinkCalls');
-    return calls.length >= 4 && calls;
+    return calls.length >= 2 && calls;
   });
   assert.deepEqual(calls.sort(), [
     ['openExternal', web],
     ['openPath', path.join(project, 'pasta do projeto')],
-    ['showItemInFolder', path.join(project, 'AGENTS.md')],
-    ['showItemInFolder', path.join(project, 'AGENTS.md')],
   ].sort());
+
+  for (const label of ['Arquivo absoluto', 'Arquivo relativo']) {
+    await app.run(`Array.from(document.querySelectorAll('nav button')).find(b => b.textContent.includes('Central de agentes'))?.click()`);
+    await waitFor(() => app.run(`!document.querySelector('.code-workbench')`));
+    assert(await app.run(`Boolean(${link(label)})`), `${provider}: ${label}`);
+    await app.run(`${link(label)}.click()`);
+    await waitFor(() => app.run(`document.querySelector('.code-workbench .code-tab.active')?.getAttribute('title') === 'AGENTS.md'`));
+  }
+
+  // Test mentioning a file in the composer input opens it in the embedded CodeViewer
+  await app.run(`Array.from(document.querySelectorAll('nav button')).find(b => b.textContent.includes('Central de agentes'))?.click()`);
+  await waitFor(() => app.run(`!document.querySelector('.code-workbench')`));
+  await app.run(`(() => {
+    const input = document.querySelector('.orchestrator-composer textarea');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(input, 'Confira @AGENTS.md por favor');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor(() => app.run(`Array.from(document.querySelectorAll('.orchestrator-file-chip')).some(btn => btn.textContent.includes('AGENTS.md'))`));
+  await app.run(`Array.from(document.querySelectorAll('.orchestrator-file-chip')).find(btn => btn.textContent.includes('AGENTS.md')).click()`);
+  await waitFor(() => app.run(`document.querySelector('.code-workbench .code-tab.active')?.getAttribute('title') === 'AGENTS.md'`));
+  await app.run(`(() => {
+    const input = document.querySelector('.orchestrator-composer textarea');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(input, '');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await app.run(`Array.from(document.querySelectorAll('nav button')).find(b => b.textContent.includes('Central de agentes'))?.click()`);
+  await waitFor(() => app.run(`!document.querySelector('.code-workbench')`));
+
   assert.equal(await app.run(`Boolean(${link('Protocolo não permitido')})`), false);
   await app.run(`${link('Destino ausente')}.click()`);
   await waitFor(() => app.run('Boolean(document.querySelector(".conversation-markdown [role=alert]"))'));
   assert.equal(await app.run('location.href'), initialUrl);
-  assert.equal((await main.run('testChatLinkCalls')).length, 4);
+  assert.equal((await main.run('testChatLinkCalls')).length, 2);
+  await app.run(`document.querySelector('.orchestrator-composer textarea')?.focus()`);
   await main.run('restoreTestChatLinkShell(); true');
 }
 

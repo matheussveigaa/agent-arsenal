@@ -1,15 +1,17 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
+import { Children, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
 import { subagentModelLabel, type AgentSession } from './agents';
 import { ActivityGroup, type ActivityEntry } from './conversation-activity';
 import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
+import { detectAtMention, extractFileMentionCandidates, formatCodeFileTarget, segmentFileMentions, useResolvedFileMentions } from './file-mentions';
 import { levelLabels, providerIcons, type HarnessModel, type SessionModel } from './session-models';
+import type { WorkspaceEntry } from '../code-viewer/code-viewer';
 import imageLimits from '../../../shared/limits.json';
 import providerMetadata from '../../../shared/providers.json';
-import type { CavemanMode } from '../../../shared/ipc';
+import type { CavemanMode, CodeFileTarget } from '../../../shared/ipc';
 import './orchestrator.css';
 import { WorkflowStatus, type Workflow, type WorkflowRun } from '../workflows/workflows';
 
@@ -85,14 +87,58 @@ const markdownUrlTransform = (url: string, key: string) => {
   return /^[a-z][a-z\d+.-]*:/i.test(url.replace(/:\d+(?::\d+)?$/, '')) ? '' : url;
 };
 
-const ConversationMarkdown = memo(function ConversationMarkdown({ text, project }: { text: string; project: string }) {
+function renderTextWithFileMentions(
+  children: React.ReactNode,
+  resolved: Record<string, CodeFileTarget>,
+  onOpenCodeFile?: (target: CodeFileTarget) => void,
+): React.ReactNode {
+  if (!onOpenCodeFile || !Object.keys(resolved).length) return children;
+  return Children.map(children, child => {
+    if (typeof child !== 'string') return child;
+    const segments = segmentFileMentions(child, resolved);
+    if (segments.length === 1 && segments[0].kind === 'text') return child;
+    return segments.map((segment, index) =>
+      segment.kind === 'file' ? (
+        <button
+          key={index}
+          type="button"
+          className="conversation-file-mention"
+          title={`Abrir ${formatCodeFileTarget(segment.target)} no editor de código`}
+          onClick={() => onOpenCodeFile(segment.target)}
+        >
+          {segment.value}
+        </button>
+      ) : (
+        segment.value
+      ),
+    );
+  });
+}
+
+const ConversationMarkdown = memo(function ConversationMarkdown({
+  text,
+  project,
+  onOpenCodeFile,
+}: {
+  text: string;
+  project: string;
+  onOpenCodeFile?: (target: CodeFileTarget) => void;
+}) {
   const [linkError, setLinkError] = useState(false);
+  const candidates = useMemo(() => extractFileMentionCandidates(text), [text]);
+  const resolved = useResolvedFileMentions(project, candidates);
 
   const openLink = useCallback(async (href: string) => {
     setLinkError(false);
-    try { await window.arsenal.openConversationLink(project, href); }
-    catch { setLinkError(true); }
-  }, [project]);
+    try {
+      const result = await window.arsenal.openConversationLink(project, href);
+      if (result?.kind === 'code' && onOpenCodeFile) {
+        onOpenCodeFile({ path: result.path, line: result.line, column: result.column, endLine: result.endLine });
+      }
+    } catch {
+      setLinkError(true);
+    }
+  }, [project, onOpenCodeFile]);
 
   const components = useMemo(() => ({
     a: ({ href, children, title }: { href?: string; children?: React.ReactNode; title?: string }) => href
@@ -103,7 +149,36 @@ const ConversationMarkdown = memo(function ConversationMarkdown({ text, project 
             if (event.button === 1) void openLink(href);
           }}>{children}</a>
       : <span>{children}</span>,
-  }), [openLink]);
+    code: ({ className, children }: { className?: string; children?: React.ReactNode }) => {
+      const rawText = typeof children === 'string'
+        ? children
+        : Array.isArray(children) && children.every(item => typeof item === 'string')
+          ? children.join('')
+          : '';
+      const trimmed = rawText.trim();
+      const target = !className && trimmed && !rawText.includes('\n') && onOpenCodeFile
+        ? (resolved[trimmed] ?? resolved[trimmed.replace(/^@/, '')])
+        : undefined;
+      if (target && onOpenCodeFile) {
+        return (
+          <button
+            type="button"
+            className="conversation-file-mention code-mention"
+            title={`Abrir ${formatCodeFileTarget(target)} no editor de código`}
+            onClick={() => onOpenCodeFile(target)}
+          >
+            <code>{children}</code>
+          </button>
+        );
+      }
+      return <code className={className}>{children}</code>;
+    },
+    p: ({ children }: { children?: React.ReactNode }) => <p>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</p>,
+    li: ({ children }: { children?: React.ReactNode }) => <li>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</li>,
+    td: ({ children }: { children?: React.ReactNode }) => <td>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</td>,
+    th: ({ children }: { children?: React.ReactNode }) => <th>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</th>,
+    blockquote: ({ children }: { children?: React.ReactNode }) => <blockquote>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</blockquote>,
+  }), [openLink, resolved, onOpenCodeFile]);
 
   return <div className="conversation-markdown">
     <ReactMarkdown skipHtml disallowedElements={['img']} remarkPlugins={markdownPlugins}
@@ -113,8 +188,41 @@ const ConversationMarkdown = memo(function ConversationMarkdown({ text, project 
   </div>;
 });
 
-const Message = memo(function Message({ entry, agent, project, prepareHandoff }: {
-  entry: Entry; agent: string; project: string; prepareHandoff(text: string): void;
+const UserMessageText = memo(function UserMessageText({
+  text,
+  project,
+  onOpenCodeFile,
+}: {
+  text: string;
+  project: string;
+  onOpenCodeFile?: (target: CodeFileTarget) => void;
+}) {
+  const candidates = useMemo(() => extractFileMentionCandidates(text), [text]);
+  const resolved = useResolvedFileMentions(project, candidates);
+  const segments = useMemo(() => segmentFileMentions(text, resolved), [text, resolved]);
+  return (
+    <p>
+      {segments.map((segment, index) =>
+        segment.kind === 'file' && onOpenCodeFile ? (
+          <button
+            key={index}
+            type="button"
+            className="conversation-file-mention"
+            title={`Abrir ${formatCodeFileTarget(segment.target)} no editor de código`}
+            onClick={() => onOpenCodeFile(segment.target)}
+          >
+            {segment.value}
+          </button>
+        ) : (
+          <span key={index}>{segment.value}</span>
+        ),
+      )}
+    </p>
+  );
+});
+
+const Message = memo(function Message({ entry, agent, project, prepareHandoff, onOpenCodeFile }: {
+  entry: Entry; agent: string; project: string; prepareHandoff(text: string): void; onOpenCodeFile?: (target: CodeFileTarget) => void;
 }) {
   if (entry.kind === 'error' || entry.kind === 'notice') {
     return <p className={'conversation-note ' + entry.kind}>{entry.text}</p>;
@@ -122,18 +230,18 @@ const Message = memo(function Message({ entry, agent, project, prepareHandoff }:
   if (entry.kind === 'handoff') {
     return <div className="conversation-handoff">
       <GitBranch size={15} aria-hidden="true"/>
-      <div><strong>Repasse de {entry.source ?? 'subagente'}</strong><ConversationMarkdown text={entry.text} project={project}/></div>
+      <div><strong>Repasse de {entry.source ?? 'subagente'}</strong><ConversationMarkdown text={entry.text} project={project} onOpenCodeFile={onOpenCodeFile}/></div>
     </div>;
   }
   return <article className={'conversation-message ' + entry.kind}>
     <span className="conversation-author">{entry.kind === 'user' ? 'Você' : agent}</span>
     {entry.kind === 'user' ? <>
-      {entry.text && <p>{entry.text}</p>}
+      {entry.text && <UserMessageText text={entry.text} project={project} onOpenCodeFile={onOpenCodeFile}/>}
       {entry.images?.length ? <div className="conversation-images">
         {entry.images.map((url, index) => imageLimits.types.some(type => url.startsWith(`data:${type};base64,`))
           && <img key={index} src={url} alt={`Imagem anexada ${index + 1}`}/>)}
       </div> : null}
-    </> : <ConversationMarkdown text={entry.text} project={project}/>}
+    </> : <ConversationMarkdown text={entry.text} project={project} onOpenCodeFile={onOpenCodeFile}/>}
     {entry.kind === 'assistant' && <button className="context-action" type="button" onClick={() => prepareHandoff(entry.text)}>
       Usar como repasse
     </button>}
@@ -348,11 +456,12 @@ function ResumePicker({ sessions, resume, close }: {
   </div>;
 }
 
-export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, onOpenWorkflowVisual }: {
+export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, onOpenWorkflowVisual, onOpenCodeFile }: {
   session: AgentSession; conversation?: Conversation; error?: string; raw: boolean; showRaw(value: boolean): void;
   panel?: ChatPanel; closePanel(): void; resumable: AgentSession[]; resume(id: string): void;
   recover(id: string): Promise<void>; canRecover: boolean;
   prepareHandoff(text: string): void; hasComposer: boolean; onOpenWorkflowVisual?: () => void;
+  onOpenCodeFile?: (target: CodeFileTarget) => void;
 }) {
   const [preview, setPreview] = useState<ConversationPreview>();
   const [following, setFollowing] = useState(true);
@@ -506,9 +615,9 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
           </p>
         </div>}
         {activity.map(group => group.tools
-          ? <ActivityGroup key={group.key} entries={group.items}/>
+          ? <ActivityGroup key={group.key} entries={group.items} project={session.project} onOpenCodeFile={onOpenCodeFile}/>
           : <Message key={group.key} entry={group.items[0]} agent={session.name} project={session.project}
-            prepareHandoff={prepareHandoff}/>)}
+            prepareHandoff={prepareHandoff} onOpenCodeFile={onOpenCodeFile}/>)}
         {!historyPage && live?.drafts.map(({ id, text }) => <article className="conversation-message assistant streaming" key={id}
           aria-label="Resposta em andamento"><span className="conversation-author">{session.name}</span>
           <p>{text}</p></article>)}
@@ -580,13 +689,14 @@ function ChatProviderIcon({ provider }: { provider: string }) {
 }
 
 export function OrchestratorComposer({ session, conversation, modelOpen, closePanel, draft, updateDraft, delegate, openPanel, entries, running, recovering,
-  autonomous, cavemanMode = 'ultra', provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow, onOpenWorkflowVisual }: {
+  autonomous, cavemanMode = 'ultra', provider, providers, changingModel, changingProvider, skills, workflows, workflow, selectWorkflow, onOpenWorkflowVisual, onOpenCodeFile }: {
   session: AgentSession; conversation?: Conversation; modelOpen: boolean; closePanel(): void;
   draft: ComposerDraft; updateDraft(update: (current: ComposerDraft) => ComposerDraft): void; delegate(task: string): void;
   openPanel(panel: ChatPanel): void; entries: Entry[]; running: boolean; recovering: boolean; autonomous: boolean; cavemanMode?: CavemanMode;
   provider: string; providers: { id: string; name: string }[]; changingModel: boolean; changingProvider: boolean;
   skills: ChatSkill[];
   workflows: Workflow[]; workflow?: string; selectWorkflow(id?: string): void; onOpenWorkflowVisual?: () => void;
+  onOpenCodeFile?: (target: CodeFileTarget) => void;
 }) {
   const { id, project, contextId } = session;
   const { message, images, skills: selectedSkills } = draft;
@@ -602,7 +712,12 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
   const [error, setError] = useState('');
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuDismissed, setMenuDismissed] = useState(false);
+  const [cursorPos, setCursorPos] = useState(0);
+  const [atSuggestions, setAtSuggestions] = useState<WorkspaceEntry[]>([]);
+  const [atIndex, setAtIndex] = useState(0);
+  const [atDismissed, setAtDismissed] = useState(false);
   const menuId = useId();
+  const atMenuId = useId();
   const integrationsId = useId();
   const history = useRef<{ index: number; original: string; messages: string[] }>();
   const input = useRef<HTMLTextAreaElement>(null);
@@ -610,6 +725,63 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
   const matches = /^\/\S*$/.test(message) && !menuDismissed
     ? commands.filter(command => command.name.startsWith(message.slice(1).toLowerCase())) : [];
   const selection = Math.min(menuIndex, matches.length - 1);
+  const atMention = !matches.length && !atDismissed ? detectAtMention(message, cursorPos) : null;
+  const atSelection = atSuggestions.length ? Math.min(atIndex, atSuggestions.length - 1) : -1;
+  const mentionCandidates = useMemo(() => extractFileMentionCandidates(message), [message]);
+  const resolvedMentions = useResolvedFileMentions(project, mentionCandidates, 150);
+  const openableMentions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: CodeFileTarget[] = [];
+    for (const candidate of mentionCandidates) {
+      const target = resolvedMentions[candidate];
+      if (!target) continue;
+      const key = formatCodeFileTarget(target);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push(target);
+    }
+    return list;
+  }, [mentionCandidates, resolvedMentions]);
+  useEffect(() => {
+    if (!project || !atMention || !window.arsenal?.searchWorkspaceFiles) {
+      setAtSuggestions(previous => (previous.length ? [] : previous));
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void window.arsenal.searchWorkspaceFiles(project, atMention.query)
+        .then(results => {
+          if (!cancelled) {
+            setAtSuggestions((results ?? []).slice(0, 8));
+            setAtIndex(0);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setAtSuggestions([]);
+        });
+    }, 100);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [project, atMention?.query]);
+  const insertAtSuggestion = useCallback((entry: WorkspaceEntry) => {
+    if (!atMention) return;
+    const inserted = entry.path.includes(' ') ? `@"${entry.path}" ` : `@${entry.path} `;
+    const nextMessage = message.slice(0, atMention.start) + inserted + message.slice(atMention.end);
+    const nextCursor = atMention.start + inserted.length;
+    updateDraft(current => ({ ...current, message: nextMessage }));
+    setAtSuggestions([]);
+    setAtDismissed(true);
+    setCursorPos(nextCursor);
+    requestAnimationFrame(() => {
+      const node = input.current;
+      if (node) {
+        node.focus();
+        node.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }, [atMention, message, updateDraft]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const wasRecovering = useRef(false);
   useEffect(() => {
@@ -795,6 +967,23 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
         <strong>/{name}</strong><span>{label}</span>
       </li>)}
     </ul>}
+    {!matches.length && Boolean(atMention && atSuggestions.length) && <ul className="orchestrator-commands orchestrator-file-suggestions" id={atMenuId} role="listbox" aria-label="Arquivos do projeto">
+      {atSuggestions.map((entry, index) => <li key={entry.path} role="option" id={`${atMenuId}-${index}`} aria-selected={index === atSelection}
+        onMouseDown={event => event.preventDefault()} onClick={() => insertAtSuggestion(entry)}>
+        <FileCode2 size={13} aria-hidden="true"/><strong>{entry.name}</strong><span>{entry.path}</span>
+      </li>)}
+    </ul>}
+    {!!openableMentions.length && onOpenCodeFile && <div className="orchestrator-file-mentions" aria-label="Arquivos mencionados no campo de mensagem">
+      {openableMentions.map(target => {
+        const label = formatCodeFileTarget(target);
+        return <button key={label} type="button" className="orchestrator-file-chip"
+          title={`Abrir ${label} no editor de código`}
+          onClick={() => onOpenCodeFile(target)}>
+          <FileCode2 size={13} aria-hidden="true"/>
+          <span>{label}</span>
+        </button>;
+      })}
+    </div>}
     {!!images.length && <div className="orchestrator-images" aria-label="Imagens para enviar">
       {images.map((url, index) => <div className="orchestrator-image" key={index}>
         <img src={url} alt={`Prévia da imagem ${index + 1}`}/>
@@ -815,19 +1004,31 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
           {!!selectedSkills?.length && <span>{selectedSkills.length}</span>}
         </button>
         <TextareaAutosize ref={input} aria-label="Mensagem ao orquestrador" placeholder="Mensagem ao orquestrador…" minRows={1} maxRows={4} value={message}
-          aria-controls={matches.length ? menuId : undefined} aria-activedescendant={selection >= 0 ? `${menuId}-${selection}` : undefined}
+          aria-controls={matches.length ? menuId : (atMention && atSuggestions.length ? atMenuId : undefined)}
+          aria-activedescendant={matches.length && selection >= 0 ? `${menuId}-${selection}` : (atMention && atSelection >= 0 ? `${atMenuId}-${atSelection}` : undefined)}
           maxLength={10000} readOnly={sending || recovering} onChange={event => {
             const value = event.target.value;
             history.current = undefined;
             setMenuIndex(0);
             setMenuDismissed(false);
+            setAtDismissed(false);
+            setCursorPos(event.target.selectionStart ?? value.length);
             updateDraft(current => ({ ...current, message: value }));
+          }} onClick={event => {
+            setCursorPos(event.currentTarget.selectionStart ?? 0);
+          }} onKeyUp={event => {
+            setCursorPos(event.currentTarget.selectionStart ?? 0);
+          }} onSelect={event => {
+            setCursorPos(event.currentTarget.selectionStart ?? 0);
           }} onPaste={event => void paste(event)}
           onKeyDown={event => {
             if (event.nativeEvent.isComposing) return;
             const { selectionStart, selectionEnd } = event.currentTarget;
             if (event.key === 'Escape' && matches.length) {
               event.preventDefault(); setMenuDismissed(true); return;
+            }
+            if (event.key === 'Escape' && atMention && atSuggestions.length) {
+              event.preventDefault(); setAtDismissed(true); return;
             }
             if (running && (event.key === 'Escape' || (event.key.toLowerCase() === 'c' && event.ctrlKey && !event.metaKey
               && selectionStart === selectionEnd))) {
@@ -850,6 +1051,16 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
                 updateDraft(current => ({ ...current, message: name + ' ' }));
                 setMenuDismissed(true);
               } else setMenuIndex((selection + (event.key === 'ArrowUp' ? -1 : 1) + matches.length) % matches.length);
+              return;
+            }
+            if (atMention && atSuggestions.length && ['ArrowUp', 'ArrowDown', 'Tab', 'Enter'].includes(event.key)) {
+              event.preventDefault();
+              if (event.key === 'Enter' || event.key === 'Tab') {
+                const chosen = atSuggestions[atSelection >= 0 ? atSelection : 0];
+                if (chosen) insertAtSuggestion(chosen);
+              } else {
+                setAtIndex((atSelection + (event.key === 'ArrowUp' ? -1 : 1) + atSuggestions.length) % atSuggestions.length);
+              }
               return;
             }
             if (selectionStart === selectionEnd && ((event.key === 'ArrowUp' && !message.slice(0, selectionStart).includes('\n'))
