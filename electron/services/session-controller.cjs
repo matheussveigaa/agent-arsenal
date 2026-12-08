@@ -4,7 +4,7 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const fs = require('node:fs');
 const memory = require('./contexts.cjs');
-const { resolveSkills, buildSkillRequest } = require('./session-skills.cjs');
+const { resolveSkills, buildSkillRequest, buildSkillInstructions } = require('./session-skills.cjs');
 const { readProjectInstructions } = require('./project-instructions.cjs');
 const { validateMessageImages } = require('./message-images.cjs');
 const { conversationLog } = require('./conversation-log.cjs');
@@ -13,6 +13,23 @@ const { modelCatalog, launchOptions } = require('../providers/models.cjs');
 const { prepareWorkflow, restoreWorkflow, workflowSummary } = require('./workflows.cjs');
 const { findCodexConversation } = require('../providers/codex/history.cjs');
 const { DEFAULT_CAVEMAN_MODE, parseCavemanMode } = require('./caveman.cjs');
+const {
+  createPlanReview,
+  addReviewComment,
+  removeReviewComment,
+  setTaskApproval,
+  setAllTasksApproval,
+  setGeneralNote,
+  startSkillReviewEntry,
+  completeSkillReviewEntry,
+  toggleSkillReviewInRevision,
+  removeSkillReviewEntry,
+  buildSkillReviewPrompt,
+  buildApprovalPrompt,
+  buildRevisionPrompt,
+  resolveOpenSpecChangeDocuments,
+  finalizeReview,
+} = require('./plan-review.cjs');
 
 const execFileAsync = promisify(execFile);
 
@@ -31,6 +48,7 @@ function createSessionController(deps) {
     activateProject,
     snapshot,
     withMemory,
+    runSkillReviewWorker,
     launchSession,
     stopSession,
     prepareSessionTransfer,
@@ -110,10 +128,11 @@ function createSessionController(deps) {
     const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
     if (session?.conversation && session.contextStorage === storage && session.contextId === contextId) {
       const page = { ...session.conversation.page(before), usage: session.usage, limits: session.limits };
+      const planReview = before === undefined ? await memory.readPlanReview(storage, contextId, id) : undefined;
       if (session.mode === 'background-subagent') {
-        return { ...page, running: !session.exited, queued: 0 };
+        return { ...page, running: !session.exited, queued: 0, ...(planReview !== undefined ? { planReview } : {}) };
       }
-      return { ...page, ...session.pty.state(), preview: session.pty.preview() };
+      return { ...page, ...session.pty.state(), preview: session.pty.preview(), ...(planReview !== undefined ? { planReview } : {}) };
     }
     if (session?.driver === 'antigravity' && session.contextStorage === storage && session.contextId === contextId) {
       return { ...conversationLog().page(before), usage: session.usage, running: false, queued: 0 };
@@ -128,7 +147,8 @@ function createSessionController(deps) {
       }
     }
     const workflow = agent.integrated && before === undefined ? restoreWorkflow(await memory.readWorkflow(storage, contextId, id)) : undefined;
-    return { ...log.page(before), usage: tokenSnapshot(agent.usage), workflow: workflowSummary(workflow), running: false, queued: 0 };
+    const planReview = agent.integrated && before === undefined ? await memory.readPlanReview(storage, contextId, id) : undefined;
+    return { ...log.page(before), usage: tokenSnapshot(agent.usage), workflow: workflowSummary(workflow), ...(planReview !== undefined ? { planReview } : {}), running: false, queued: 0 };
   }
 
   async function launch(options, { announce = false } = {}) {
@@ -513,6 +533,282 @@ function createSessionController(deps) {
     }
   }
 
+  async function persistPlanReview(storage, expectedProject, contextId, id, review) {
+    const session = sessions.get(id);
+    if (session?.savePlanReview && session.contextStorage === storage && session.contextId === contextId) {
+      await session.savePlanReview(review);
+    } else {
+      await withMemory(storage, () => memory.savePlanReview(storage, contextId, id, review));
+    }
+    emit({ type: 'plan-review-updated', id, project: expectedProject, contextId, planReview: review });
+    return review;
+  }
+
+  async function getPlanReview(expected, contextId, id) {
+    const storage = selectedMemory(expected);
+    return withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+  }
+
+  async function openPlanReview(expected, contextId, id, payload = {}) {
+    const storage = selectedMemory(expected);
+    const session = sessions.get(id);
+    const workingDir = session?.workingDirectory || expected;
+    const previousReview = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+    const source = payload.source || 'chat';
+    let documents = Array.isArray(payload.documents) ? payload.documents : [];
+    let openspecChange = payload.openspecChange;
+    let title = payload.title;
+
+    if (source === 'openspec') {
+      const loaded = await resolveOpenSpecChangeDocuments(workingDir, payload.changeName, { preferLatest: !payload.changeName });
+      if (!loaded) throw new Error('Nenhuma mudança OpenSpec encontrada neste projeto.');
+      documents = loaded.documents;
+      openspecChange = loaded.openspecChange;
+      title = title || `OpenSpec · ${loaded.openspecChange.changeName}`;
+    } else if (source === 'workflow') {
+      const preferOpenSpec = (payload.planSource ?? 'openspec') === 'openspec';
+      let loaded = null;
+      if (preferOpenSpec) {
+        loaded = await resolveOpenSpecChangeDocuments(workingDir, payload.changeName, { preferLatest: true });
+      }
+      if (loaded?.documents?.length) {
+        documents = loaded.documents;
+        openspecChange = loaded.openspecChange;
+        if (typeof payload.markdown === 'string' && payload.markdown.trim()) {
+          documents = [
+            ...documents,
+            { id: 'workflow:summary', name: 'resumo-agente.md', content: payload.markdown.trim() },
+          ];
+        }
+      } else if (typeof payload.markdown === 'string' && payload.markdown.trim()) {
+        documents = [{ id: 'workflow:plan', name: 'plano.md', content: payload.markdown.trim() }];
+      }
+      title = title || payload.workflowStepName || 'Planejamento do workflow';
+    } else {
+      if (typeof payload.markdown === 'string' && payload.markdown.trim()) {
+        documents = [{ id: 'chat:plan', name: 'plano.md', content: payload.markdown.trim() }];
+      }
+      if (payload.changeName) {
+        const loaded = await resolveOpenSpecChangeDocuments(workingDir, payload.changeName);
+        if (loaded?.documents?.length) {
+          documents = [...loaded.documents, ...documents];
+          openspecChange = loaded.openspecChange;
+        }
+      }
+      title = title || (openspecChange ? `OpenSpec · ${openspecChange.changeName}` : 'Plano do chat');
+    }
+
+    if (!documents.length) {
+      throw new Error('Nenhum conteúdo de plano ou OpenSpec disponível para revisão.');
+    }
+
+    const review = createPlanReview({
+      source,
+      title,
+      documents,
+      openspecChange,
+      workflowRunId: payload.workflowRunId,
+      workflowStepId: payload.workflowStepId,
+      workflowStepName: payload.workflowStepName,
+      defaultReviewSkill: payload.defaultReviewSkill,
+      previousReview,
+    });
+    const saved = await persistPlanReview(storage, expected, contextId, id, review);
+    if (payload.autoRunReviewSkill && payload.defaultReviewSkill) {
+      void runPlanSkillReview(expected, contextId, id, { skill: payload.defaultReviewSkill })
+        .catch(error => console.warn('Auto skill review:', error?.message || error));
+    }
+    return saved;
+  }
+
+  async function runPlanSkillReview(expected, contextId, id, options = {}) {
+    const storage = selectedMemory(expected);
+    const current = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+    if (!current) throw new Error('Nenhuma revisão de plano aberta nesta sessão.');
+    if (typeof runSkillReviewWorker !== 'function') {
+      throw new Error('Execução de 2º review por skill não está disponível neste ambiente.');
+    }
+    const skillRef = options.skill;
+    if (!skillRef?.id || !skillRef?.scope) {
+      throw new Error('Selecione uma skill válida para executar o 2º review.');
+    }
+    const session = sessions.get(id);
+    const workingDir = session?.workingDirectory || expected;
+    const catalog = await registry.load(expected);
+    const resolved = resolveSkills(catalog, [skillRef]);
+    const skillInstructions = buildSkillInstructions(
+      resolved,
+      'Use as instruções abaixo como critérios técnicos para executar o 2º review desta especificação.',
+    );
+    const skillName = resolved[0]?.name || skillRef.id;
+    const providerId = options.provider || session?.driver || 'claude';
+    const driver = Object.hasOwn(drivers, providerId) ? drivers[providerId] : null;
+    if (!driver) throw new Error('Provedor inválido para executar o 2º review.');
+
+    const entryId = randomUUID();
+    const withRunning = startSkillReviewEntry(current, {
+      id: entryId,
+      skillId: skillRef.id,
+      skillScope: skillRef.scope,
+      skillName,
+      provider: driver.id,
+      providerName: driver.displayName,
+    });
+    const savedRunning = await persistPlanReview(storage, expected, contextId, id, withRunning);
+    const prompt = buildSkillReviewPrompt(current, skillInstructions);
+    const configuration = session?.pty?.state?.().configuration ?? {};
+
+    const execute = async () => {
+      try {
+        const result = await runSkillReviewWorker({
+          driverId: driver.id,
+          cwd: workingDir,
+          prompt,
+          configuration,
+        });
+        const latest = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+        if (!latest || latest.id !== current.id) return;
+        const ok = result?.exitCode === 0 && typeof result?.report === 'string' && result.report.trim().length > 0;
+        const updated = completeSkillReviewEntry(latest, entryId, ok
+          ? { status: 'completed', content: result.report.trim() }
+          : { status: 'failed', content: result?.report?.trim() || '', error: result?.error || `A skill finalizou sem parecer (código ${result?.exitCode ?? 1}).` });
+        await persistPlanReview(storage, expected, contextId, id, updated);
+      } catch (error) {
+        const latest = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+        if (!latest || latest.id !== current.id) return;
+        const updated = completeSkillReviewEntry(latest, entryId, {
+          status: 'failed',
+          error: error instanceof Error ? error.message : String(error),
+        });
+        await persistPlanReview(storage, expected, contextId, id, updated);
+      }
+    };
+
+    if (options.awaitCompletion) {
+      await execute();
+      return withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+    }
+    void execute();
+    return savedRunning;
+  }
+
+  async function updatePlanReview(expected, contextId, id, action = {}) {
+    const storage = selectedMemory(expected);
+    const current = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+    if (!current) throw new Error('Nenhuma revisão de plano aberta nesta sessão.');
+    let next = current;
+    if (action.type === 'add-comment') {
+      next = addReviewComment(current, action);
+    } else if (action.type === 'remove-comment') {
+      next = removeReviewComment(current, action.commentId);
+    } else if (action.type === 'set-task') {
+      next = setTaskApproval(current, action.taskId, action.status);
+    } else if (action.type === 'set-all-tasks') {
+      next = setAllTasksApproval(current, action.status);
+    } else if (action.type === 'set-note') {
+      next = setGeneralNote(current, action.note);
+    } else if (action.type === 'toggle-skill-review') {
+      next = toggleSkillReviewInRevision(current, action.reviewId, action.include);
+    } else if (action.type === 'remove-skill-review') {
+      next = removeSkillReviewEntry(current, action.reviewId);
+    } else if (action.type === 'reload-openspec' && current.openspecChange?.changeName) {
+      const session = sessions.get(id);
+      const workingDir = session?.workingDirectory || expected;
+      const loaded = await resolveOpenSpecChangeDocuments(workingDir, current.openspecChange.changeName);
+      if (loaded?.documents?.length) {
+        next = createPlanReview({
+          source: current.source,
+          title: current.title,
+          documents: loaded.documents,
+          openspecChange: loaded.openspecChange,
+          workflowRunId: current.workflowRunId,
+          workflowStepId: current.workflowStepId,
+          workflowStepName: current.workflowStepName,
+          previousReview: current,
+        });
+        next.comments = current.comments;
+        next.generalNote = current.generalNote;
+      }
+    } else {
+      throw new Error('Ação de atualização de revisão inválida.');
+    }
+    return persistPlanReview(storage, expected, contextId, id, next);
+  }
+
+  async function decidePlanReview(expected, contextId, id, options = {}) {
+    const storage = selectedMemory(expected);
+    const current = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+    if (!current) throw new Error('Nenhuma revisão de plano aberta nesta sessão.');
+    const decision = options.decision;
+    const decidedBy = options.decidedBy === 'telegram' ? 'telegram' : 'desktop';
+    let working = current;
+    if (typeof options.note === 'string' && options.note.trim()) {
+      const mergedNote = working.generalNote?.trim()
+        ? `${working.generalNote.trim()}\n\n${options.note.trim()}`
+        : options.note.trim();
+      working = setGeneralNote(working, mergedNote);
+    }
+
+    const session = sessions.get(id);
+    const liveIntegrated = Boolean(
+      session && !session.exited && session.mode === 'interactive' && session.conversation
+      && session.contextStorage === storage && session.contextId === contextId,
+    );
+    const activeWf = liveIntegrated ? session.pty.getWorkflow?.() : undefined;
+    const isWorkflowReview = Boolean(
+      working.workflowRunId && activeWf && activeWf.id === working.workflowRunId && activeWf.status === 'awaiting-review',
+    );
+
+    if (decision === 'cancel') {
+      const finalized = finalizeReview(working, 'cancelled', decidedBy);
+      await persistPlanReview(storage, expected, contextId, id, finalized);
+      if (isWorkflowReview) {
+        await session.pty.decideWorkflowPlanReview(working.workflowRunId, { action: 'cancel' });
+      }
+      return { review: finalized, dispatched: false };
+    }
+
+    if (decision === 'revise') {
+      const hasRejected = Object.values(working.taskApprovals ?? {}).some(status => status === 'rejected');
+      const hasIncludedSkillReview = (working.skillReviews ?? []).some(
+        item => item.status === 'completed' && item.includeInRevision && item.content?.trim(),
+      );
+      if (!working.comments.length && !working.generalNote?.trim() && !hasRejected && !hasIncludedSkillReview) {
+        throw new Error('Adicione ao menos um comentário, nota geral, parecer de 2º review ou marque uma tarefa para solicitar ajustes.');
+      }
+      const finalized = finalizeReview(working, 'changes-requested', decidedBy);
+      const revisionPrompt = buildRevisionPrompt(finalized);
+      await persistPlanReview(storage, expected, contextId, id, finalized);
+      if (isWorkflowReview) {
+        await session.pty.decideWorkflowPlanReview(working.workflowRunId, { action: 'revise', revisionPrompt });
+        return { review: finalized, prompt: revisionPrompt, dispatched: true };
+      }
+      if (liveIntegrated) {
+        await sendPrompt(id, revisionPrompt);
+        return { review: finalized, prompt: revisionPrompt, dispatched: true };
+      }
+      return { review: finalized, prompt: revisionPrompt, dispatched: false };
+    }
+
+    if (decision === 'approve') {
+      const finalized = finalizeReview(working, 'approved', decidedBy);
+      await persistPlanReview(storage, expected, contextId, id, finalized);
+      if (isWorkflowReview) {
+        const report = buildApprovalPrompt(finalized, { forWorkflow: true });
+        await session.pty.decideWorkflowPlanReview(working.workflowRunId, { action: 'approve', report });
+        return { review: finalized, prompt: report, dispatched: true };
+      }
+      const prompt = buildApprovalPrompt(finalized, { forWorkflow: false });
+      if (liveIntegrated && options.execute !== false) {
+        await sendPrompt(id, prompt);
+        return { review: finalized, prompt, dispatched: true };
+      }
+      return { review: finalized, prompt, dispatched: false };
+    }
+
+    throw new Error('Decisão de revisão inválida.');
+  }
+
   return {
     emit,
     onEvent,
@@ -531,6 +827,11 @@ function createSessionController(deps) {
     deleteAgent,
     sendPrompt,
     controlWorkflow,
+    getPlanReview,
+    openPlanReview,
+    updatePlanReview,
+    runPlanSkillReview,
+    decidePlanReview,
     interrupt,
     stop,
     closeSession,

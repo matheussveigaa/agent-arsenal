@@ -1,17 +1,20 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
+import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, ClipboardCheck, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
 import { subagentModelLabel, type AgentSession } from './agents';
 import { ActivityGroup, type ActivityEntry } from './conversation-activity';
 import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
+import { applyFileMention, findFileMention, parseFileMentions } from './file-mentions';
 import { levelLabels, providerIcons, type HarnessModel, type SessionModel } from './session-models';
+import type { WorkspaceEntry } from '../code-viewer/code-viewer';
 import imageLimits from '../../../shared/limits.json';
 import providerMetadata from '../../../shared/providers.json';
-import type { CavemanMode } from '../../../shared/ipc';
+import type { CavemanMode, PlanReview } from '../../../shared/ipc';
 import './orchestrator.css';
 import { WorkflowStatus, type Workflow, type WorkflowRun } from '../workflows/workflows';
+import { looksLikePlanMarkdown, PlanReviewBanner } from '../plan-review/plan-review';
 
 export type Delivery = 'pending' | 'sending' | 'answered' | 'failed';
 type Entry = ActivityEntry & {
@@ -27,6 +30,7 @@ export type ConversationPreview = { drafts: { id: string; text: string }[]; tool
 type ConversationPage = { entries: Entry[]; before?: number };
 export type Conversation = ConversationPage & { running: boolean; queued: number; configuration?: SessionModel;
   workflow?: WorkflowRun;
+  planReview?: PlanReview | null;
   usage?: TokenUsage; limits?: ProviderLimit[];
   effective?: SessionModel; changingModel?: boolean; changingProvider?: boolean; autonomous?: boolean; cavemanMode?: CavemanMode; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
   pendingMessages?: { id: string; message: string; imageCount?: number }[] };
@@ -113,8 +117,29 @@ const ConversationMarkdown = memo(function ConversationMarkdown({ text, project 
   </div>;
 });
 
-const Message = memo(function Message({ entry, agent, project, prepareHandoff }: {
-  entry: Entry; agent: string; project: string; prepareHandoff(text: string): void;
+const UserMessageText = memo(function UserMessageText({ text, project }: { text: string; project: string }) {
+  const [linkError, setLinkError] = useState(false);
+  const segments = useMemo(() => parseFileMentions(text), [text]);
+
+  const openFile = useCallback(async (filePath: string) => {
+    setLinkError(false);
+    try { await window.arsenal.openConversationLink(project, filePath); }
+    catch { setLinkError(true); }
+  }, [project]);
+
+  return <>
+    <p>{segments.map((segment, index) => segment.type === 'mention'
+      ? <button key={index} type="button" className="conversation-file-mention" title={`Abrir ${segment.path}`}
+          onClick={() => void openFile(segment.path)}>
+          <FileCode2 size={12} aria-hidden="true"/><span>{segment.raw}</span>
+        </button>
+      : <span key={index}>{segment.value}</span>)}</p>
+    {linkError && <p className="conversation-note error" role="alert">Não foi possível abrir o arquivo referenciado.</p>}
+  </>;
+});
+
+const Message = memo(function Message({ entry, agent, project, prepareHandoff, onReviewMessage }: {
+  entry: Entry; agent: string; project: string; prepareHandoff(text: string): void; onReviewMessage?: (text: string) => void;
 }) {
   if (entry.kind === 'error' || entry.kind === 'notice') {
     return <p className={'conversation-note ' + entry.kind}>{entry.text}</p>;
@@ -125,18 +150,28 @@ const Message = memo(function Message({ entry, agent, project, prepareHandoff }:
       <div><strong>Repasse de {entry.source ?? 'subagente'}</strong><ConversationMarkdown text={entry.text} project={project}/></div>
     </div>;
   }
+  const isPlanLike = entry.kind === 'assistant' && looksLikePlanMarkdown(entry.text);
   return <article className={'conversation-message ' + entry.kind}>
     <span className="conversation-author">{entry.kind === 'user' ? 'Você' : agent}</span>
     {entry.kind === 'user' ? <>
-      {entry.text && <p>{entry.text}</p>}
+      {entry.text && <UserMessageText text={entry.text} project={project}/>}
       {entry.images?.length ? <div className="conversation-images">
         {entry.images.map((url, index) => imageLimits.types.some(type => url.startsWith(`data:${type};base64,`))
           && <img key={index} src={url} alt={`Imagem anexada ${index + 1}`}/>)}
       </div> : null}
     </> : <ConversationMarkdown text={entry.text} project={project}/>}
-    {entry.kind === 'assistant' && <button className="context-action" type="button" onClick={() => prepareHandoff(entry.text)}>
-      Usar como repasse
-    </button>}
+    {entry.kind === 'assistant' && <div className="ui-actions" style={{ marginTop: 6 }}>
+      <button className="context-action" type="button" onClick={() => prepareHandoff(entry.text)}>
+        Usar como repasse
+      </button>
+      {onReviewMessage && <button
+        className={`conversation-entry-plan-btn${isPlanLike ? ' is-highlighted' : ''}`}
+        type="button"
+        onClick={() => onReviewMessage(entry.text)}
+      >
+        <ClipboardCheck size={13}/> {isPlanLike ? 'Revisar plano' : 'Anotar / revisar'}
+      </button>}
+    </div>}
   </article>;
 });
 
@@ -263,6 +298,12 @@ export function useConversation(session?: AgentSession) {
       }
     }
     const unsubscribe = window.arsenal.onEvent(event => {
+      if (event.id === id && event.type === 'plan-review-updated') {
+        setResult(previous => previous?.key === sessionKey && previous.conversation
+          ? { ...previous, conversation: { ...previous.conversation, planReview: event.planReview ?? null } }
+          : previous);
+        return;
+      }
       if ((event.id === id && ['conversation-changed', 'exit'].includes(event.type))
         || (archived && event.type === 'context-changed')) {
         timer ??= setTimeout(() => void refresh(), 45);
@@ -348,11 +389,14 @@ function ResumePicker({ sessions, resume, close }: {
   </div>;
 }
 
-export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, onOpenWorkflowVisual }: {
+export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, onOpenWorkflowVisual, onReviewMessage, onOpenPlanReview, onQuickApprovePlanReview }: {
   session: AgentSession; conversation?: Conversation; error?: string; raw: boolean; showRaw(value: boolean): void;
   panel?: ChatPanel; closePanel(): void; resumable: AgentSession[]; resume(id: string): void;
   recover(id: string): Promise<void>; canRecover: boolean;
   prepareHandoff(text: string): void; hasComposer: boolean; onOpenWorkflowVisual?: () => void;
+  onReviewMessage?: (text: string) => void;
+  onOpenPlanReview?: () => void;
+  onQuickApprovePlanReview?: () => void;
 }) {
   const [preview, setPreview] = useState<ConversationPreview>();
   const [following, setFollowing] = useState(true);
@@ -459,7 +503,16 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const content = <>
     {conversation?.workflow && <WorkflowStatus key={conversation.workflow.id} sessionId={session.id} run={conversation.workflow}
       editable={!session.archived && session.exitCode === undefined && !conversation.running}
-      onOpenVisual={onOpenWorkflowVisual}/>}
+      onOpenVisual={onOpenWorkflowVisual}
+      onOpenPlanReview={onOpenPlanReview}/>}
+    {conversation?.planReview?.status === 'pending' && onOpenPlanReview && onQuickApprovePlanReview && (
+      <PlanReviewBanner
+        review={conversation.planReview}
+        busy={Boolean(conversation.running)}
+        onOpen={onOpenPlanReview}
+        onQuickApprove={onQuickApprovePlanReview}
+      />
+    )}
     {!raw && <ConversationUsage session={session} usage={conversation?.usage} limits={conversation?.limits}
       running={conversation?.running ?? false}/>}
     {raw && requests}
@@ -502,13 +555,13 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
           <p className="conversation-empty-subtitle">
             {session.archived ? 'A saída das sessões anteriores está disponível em Saída do CLI.'
               : background ? 'As respostas e ações executadas pelo subagente aparecerão aqui.'
-                : <>Digite abaixo para iniciar a conversa ou use <code>/</code> para comandos rápidos.</>}
+                : <>Digite abaixo para iniciar a conversa, use <code>/</code> para comandos rápidos ou <code>@</code> para referenciar arquivos.</>}
           </p>
         </div>}
         {activity.map(group => group.tools
           ? <ActivityGroup key={group.key} entries={group.items}/>
           : <Message key={group.key} entry={group.items[0]} agent={session.name} project={session.project}
-            prepareHandoff={prepareHandoff}/>)}
+            prepareHandoff={prepareHandoff} onReviewMessage={!background && !session.archived ? onReviewMessage : undefined}/>)}
         {!historyPage && live?.drafts.map(({ id, text }) => <article className="conversation-message assistant streaming" key={id}
           aria-label="Resposta em andamento"><span className="conversation-author">{session.name}</span>
           <p>{text}</p></article>)}
@@ -602,20 +655,94 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
   const [error, setError] = useState('');
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuDismissed, setMenuDismissed] = useState(false);
+  const [caret, setCaret] = useState(-1);
+  const [dismissedMentionStart, setDismissedMentionStart] = useState<number | null>(null);
+  const [fileMatches, setFileMatches] = useState<WorkspaceEntry[]>([]);
+  const [fileSearching, setFileSearching] = useState(false);
+  const [fileMenuIndex, setFileMenuIndex] = useState(0);
   const menuId = useId();
+  const fileMenuId = useId();
   const integrationsId = useId();
   const history = useRef<{ index: number; original: string; messages: string[] }>();
   const input = useRef<HTMLTextAreaElement>(null);
+  const fileList = useRef<HTMLUListElement>(null);
+  const mentionRequest = useRef(0);
   const mounted = useRef(false);
   const matches = /^\/\S*$/.test(message) && !menuDismissed
     ? commands.filter(command => command.name.startsWith(message.slice(1).toLowerCase())) : [];
   const selection = Math.min(menuIndex, matches.length - 1);
+  const rawMention = !matches.length && !sending && !recovering && caret >= 0
+    ? findFileMention(message, caret) : null;
+  const activeMention = rawMention && dismissedMentionStart !== rawMention.start ? rawMention : null;
+  const fileSelection = fileMatches.length ? Math.min(fileMenuIndex, fileMatches.length - 1) : -1;
+
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const wasRecovering = useRef(false);
   useEffect(() => {
     if (wasRecovering.current && !recovering) input.current?.focus();
     wasRecovering.current = recovering;
   }, [recovering]);
+
+  useEffect(() => {
+    if (!rawMention || (dismissedMentionStart !== null && dismissedMentionStart !== rawMention.start)) {
+      setDismissedMentionStart(null);
+    }
+  }, [rawMention?.start, dismissedMentionStart]);
+
+  useEffect(() => {
+    setFileMenuIndex(0);
+    if (!activeMention || !project) {
+      mentionRequest.current++;
+      setFileMatches([]);
+      setFileSearching(false);
+      return;
+    }
+    const requestId = ++mentionRequest.current;
+    let active = true;
+    const loadingTimer = setTimeout(() => {
+      if (active && mentionRequest.current === requestId) setFileSearching(true);
+    }, 80);
+    void window.arsenal.searchWorkspaceFiles(project, activeMention.query)
+      .then(results => {
+        if (!active || mentionRequest.current !== requestId) return;
+        clearTimeout(loadingTimer);
+        setFileMatches(results.slice(0, 40));
+        setFileSearching(false);
+      })
+      .catch(() => {
+        if (!active || mentionRequest.current !== requestId) return;
+        clearTimeout(loadingTimer);
+        setFileMatches([]);
+        setFileSearching(false);
+      });
+    return () => { active = false; clearTimeout(loadingTimer); };
+  }, [project, activeMention?.start, activeMention?.query]);
+
+  useEffect(() => {
+    if (fileSelection < 0) return;
+    fileList.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [fileSelection]);
+
+  function syncCaret(target: HTMLTextAreaElement) {
+    setCaret(target.selectionStart === target.selectionEnd ? target.selectionStart : -1);
+  }
+
+  function selectFileMention(entry: WorkspaceEntry) {
+    if (!activeMention) return;
+    const next = applyFileMention(message, activeMention, entry.path);
+    history.current = undefined;
+    setDismissedMentionStart(null);
+    setFileMatches([]);
+    setFileMenuIndex(0);
+    setCaret(next.caret);
+    updateDraft(current => ({ ...current, message: next.text }));
+    requestAnimationFrame(() => {
+      const el = input.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(next.caret, next.caret);
+    });
+  }
 
   async function paste(event: React.ClipboardEvent<HTMLTextAreaElement>) {
     const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
@@ -795,6 +922,26 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
         <strong>/{name}</strong><span>{label}</span>
       </li>)}
     </ul>}
+    {activeMention && <div className="orchestrator-commands orchestrator-file-mentions">
+      <ul ref={fileList} id={fileMenuId} role="listbox" aria-label="Arquivos do projeto">
+        {fileMatches.map((entry, index) => {
+          const slash = entry.path.lastIndexOf('/');
+          const dir = slash >= 0 ? entry.path.slice(0, slash) : '';
+          return <li key={entry.path} role="option" id={`${fileMenuId}-${index}`} aria-selected={index === fileSelection}
+            onMouseEnter={() => setFileMenuIndex(index)}
+            onMouseDown={event => event.preventDefault()}
+            onClick={() => selectFileMention(entry)}>
+            <FileCode2 size={14} className="orchestrator-file-icon" aria-hidden="true"/>
+            <span className="orchestrator-file-name">{entry.name}</span>
+            {dir && <span className="orchestrator-file-dir">{dir}</span>}
+          </li>;
+        })}
+        {!fileMatches.length && <li className="orchestrator-file-empty" role="status">
+          {fileSearching ? 'Buscando arquivos…' : activeMention.query ? `Nenhum arquivo encontrado para "${activeMention.query}"` : 'Nenhum arquivo disponível no projeto.'}
+        </li>}
+      </ul>
+      <div className="orchestrator-file-hint" aria-hidden="true">↑↓ navegar · Enter/Tab inserir · Esc fechar</div>
+    </div>}
     {!!images.length && <div className="orchestrator-images" aria-label="Imagens para enviar">
       {images.map((url, index) => <div className="orchestrator-image" key={index}>
         <img src={url} alt={`Prévia da imagem ${index + 1}`}/>
@@ -814,20 +961,30 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
           <ChevronRight size={17} aria-hidden="true"/>
           {!!selectedSkills?.length && <span>{selectedSkills.length}</span>}
         </button>
-        <TextareaAutosize ref={input} aria-label="Mensagem ao orquestrador" placeholder="Mensagem ao orquestrador…" minRows={1} maxRows={4} value={message}
-          aria-controls={matches.length ? menuId : undefined} aria-activedescendant={selection >= 0 ? `${menuId}-${selection}` : undefined}
+        <TextareaAutosize ref={input} aria-label="Mensagem ao orquestrador" placeholder="Mensagem ao orquestrador… (@ para referenciar arquivos)" minRows={1} maxRows={4} value={message}
+          aria-controls={matches.length ? menuId : activeMention ? fileMenuId : undefined}
+          aria-activedescendant={selection >= 0 ? `${menuId}-${selection}` : activeMention && fileSelection >= 0 ? `${fileMenuId}-${fileSelection}` : undefined}
           maxLength={10000} readOnly={sending || recovering} onChange={event => {
             const value = event.target.value;
             history.current = undefined;
             setMenuIndex(0);
             setMenuDismissed(false);
+            syncCaret(event.currentTarget);
             updateDraft(current => ({ ...current, message: value }));
-          }} onPaste={event => void paste(event)}
+          }} onSelect={event => syncCaret(event.currentTarget)}
+          onClick={event => syncCaret(event.currentTarget)}
+          onFocus={event => syncCaret(event.currentTarget)}
+          onBlur={() => setCaret(-1)}
+          onKeyUp={event => syncCaret(event.currentTarget)}
+          onPaste={event => void paste(event)}
           onKeyDown={event => {
             if (event.nativeEvent.isComposing) return;
             const { selectionStart, selectionEnd } = event.currentTarget;
             if (event.key === 'Escape' && matches.length) {
               event.preventDefault(); setMenuDismissed(true); return;
+            }
+            if (event.key === 'Escape' && activeMention) {
+              event.preventDefault(); setDismissedMentionStart(activeMention.start); return;
             }
             if (running && (event.key === 'Escape' || (event.key.toLowerCase() === 'c' && event.ctrlKey && !event.metaKey
               && selectionStart === selectionEnd))) {
@@ -850,6 +1007,16 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
                 updateDraft(current => ({ ...current, message: name + ' ' }));
                 setMenuDismissed(true);
               } else setMenuIndex((selection + (event.key === 'ArrowUp' ? -1 : 1) + matches.length) % matches.length);
+              return;
+            }
+            if (activeMention && fileMatches.length && ['ArrowUp', 'ArrowDown', 'Tab', 'Enter'].includes(event.key)) {
+              event.preventDefault();
+              if (event.key === 'Enter' || event.key === 'Tab') {
+                const chosen = fileMatches[fileSelection];
+                if (chosen) selectFileMention(chosen);
+              } else {
+                setFileMenuIndex((fileSelection + (event.key === 'ArrowUp' ? -1 : 1) + fileMatches.length) % fileMatches.length);
+              }
               return;
             }
             if (selectionStart === selectionEnd && ((event.key === 'ArrowUp' && !message.slice(0, selectionStart).includes('\n'))

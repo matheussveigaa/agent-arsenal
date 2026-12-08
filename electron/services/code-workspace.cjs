@@ -2,11 +2,14 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
+const fuzzysort = require('fuzzysort');
 
 const execFileAsync = promisify(execFile);
 
 const MAX_FILE_SIZE = 2 * 1024 * 1024;
-const MAX_SEARCH_VISITED = 5000;
+const MAX_SEARCH_VISITED = 20000;
+const FILE_INDEX_CACHE_TTL_MS = 3000;
+const fileIndexCache = new Map();
 const IGNORED_DIRS = new Set([
   'node_modules',
   '.git',
@@ -184,10 +187,52 @@ async function listWorkspaceDir(projectRoot, relativePath = '') {
   return { path: relative, entries };
 }
 
-async function searchWorkspaceFiles(projectRoot, query = '', limit = 80) {
-  const { realRoot } = await resolveWithinRoot(projectRoot, '');
-  const needle = String(query || '').trim().toLowerCase();
-  const matches = [];
+function hasIgnoredSegment(relativePath) {
+  const segments = relativePath.split('/');
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (IGNORED_DIRS.has(segments[i])) return true;
+  }
+  return false;
+}
+
+async function collectFilesViaGit(realRoot) {
+  try {
+    const { stdout } = await execFileAsync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], {
+      cwd: realRoot,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+    });
+    const deletedResult = await execFileAsync('git', ['ls-files', '--deleted', '-z'], {
+      cwd: realRoot,
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+    }).catch(() => ({ stdout: '' }));
+    const deleted = new Set(deletedResult.stdout ? deletedResult.stdout.split('\0').filter(Boolean) : []);
+    const seen = new Set();
+    const files = [];
+    for (const raw of stdout.split('\0')) {
+      if (!raw || deleted.has(raw) || seen.has(raw)) continue;
+      const normalized = raw.replace(/\\/g, '/');
+      if (normalized.startsWith('../') || normalized === '..' || hasIgnoredSegment(normalized)) continue;
+      seen.add(raw);
+      const name = path.posix.basename(normalized);
+      files.push({
+        name,
+        path: normalized,
+        namePrepared: fuzzysort.prepare(name),
+        pathPrepared: fuzzysort.prepare(normalized),
+      });
+    }
+    return files;
+  } catch {
+    return null;
+  }
+}
+
+async function collectFilesViaWalk(realRoot) {
+  const files = [];
   const queue = [''];
   let visited = 0;
 
@@ -210,26 +255,64 @@ async function searchWorkspaceFiles(projectRoot, query = '', limit = 80) {
       }
       if (!dirent.isFile()) continue;
       const entryRel = currentRel ? `${currentRel}/${dirent.name}` : dirent.name;
-      const lowerRel = entryRel.toLowerCase();
-      const lowerName = dirent.name.toLowerCase();
-      if (!needle) {
-        matches.push({ name: dirent.name, path: entryRel, score: 3 });
-        continue;
-      }
-      if (lowerName === needle) {
-        matches.push({ name: dirent.name, path: entryRel, score: 0 });
-      } else if (lowerName.startsWith(needle)) {
-        matches.push({ name: dirent.name, path: entryRel, score: 1 });
-      } else if (lowerName.includes(needle)) {
-        matches.push({ name: dirent.name, path: entryRel, score: 2 });
-      } else if (lowerRel.includes(needle)) {
-        matches.push({ name: dirent.name, path: entryRel, score: 3 });
-      }
+      files.push({
+        name: dirent.name,
+        path: entryRel,
+        namePrepared: fuzzysort.prepare(dirent.name),
+        pathPrepared: fuzzysort.prepare(entryRel),
+      });
     }
   }
+  return files;
+}
 
-  matches.sort((a, b) => a.score - b.score || a.path.localeCompare(b.path, undefined, { sensitivity: 'base' }));
-  return matches.slice(0, limit).map(({ name, path: filePath }) => ({ name, path: filePath, kind: 'file' }));
+async function getWorkspaceFileIndex(realRoot) {
+  const cached = fileIndexCache.get(realRoot);
+  if (cached && Date.now() - cached.createdAt < FILE_INDEX_CACHE_TTL_MS) {
+    return cached.files;
+  }
+  const files = (await collectFilesViaGit(realRoot)) ?? (await collectFilesViaWalk(realRoot));
+  files.sort((a, b) => a.path.localeCompare(b.path, undefined, { sensitivity: 'base' }));
+  fileIndexCache.set(realRoot, { createdAt: Date.now(), files });
+  return files;
+}
+
+function invalidateWorkspaceFileCache(projectRoot) {
+  if (!projectRoot) {
+    fileIndexCache.clear();
+    return;
+  }
+  fileIndexCache.delete(projectRoot);
+}
+
+async function searchWorkspaceFiles(projectRoot, query = '', limit = 80) {
+  const { realRoot } = await resolveWithinRoot(projectRoot, '');
+  const needle = String(query || '').trim().replace(/\\/g, '/');
+  const files = await getWorkspaceFileIndex(realRoot);
+
+  if (!needle) {
+    return files.slice(0, limit).map(({ name, path: filePath }) => ({ name, path: filePath, kind: 'file' }));
+  }
+
+  const results = fuzzysort.go(needle, files, /** @type {any} */ ({
+    keys: ['namePrepared', 'pathPrepared'],
+    limit,
+    threshold: 0.1,
+    /** @param {any} r */
+    scoreFn: r => {
+      const nameScore = r[0] ? r[0].score : -Infinity;
+      const pathScore = r[1] ? r[1].score : -Infinity;
+      if (nameScore === -Infinity && pathScore === -Infinity) return -Infinity;
+      const bonus = nameScore > -Infinity && !needle.includes('/') ? 0.08 : 0;
+      return Math.max(nameScore + bonus, pathScore);
+    },
+  }));
+
+  return /** @type {any[]} */ (Array.from(results)).map(result => ({
+    name: result.obj.name,
+    path: result.obj.path,
+    kind: 'file',
+  }));
 }
 
 async function readWorkspaceFile(projectRoot, relativePath) {
@@ -283,8 +366,9 @@ async function writeWorkspaceFile(projectRoot, relativePath, content) {
   if (typeof content !== 'string') {
     throw new Error('Conteúdo de arquivo inválido.');
   }
-  const { target, relative } = await resolveWithinRoot(projectRoot, relativePath, { mustExist: false });
+  const { realRoot, target, relative } = await resolveWithinRoot(projectRoot, relativePath, { mustExist: false });
   await fs.writeFile(target, content, 'utf8');
+  invalidateWorkspaceFileCache(realRoot);
   const stat = await fs.stat(target);
   return {
     path: relative,
@@ -320,6 +404,7 @@ module.exports = {
   detectLanguage,
   listWorkspaceDir,
   searchWorkspaceFiles,
+  invalidateWorkspaceFileCache,
   readWorkspaceFile,
   writeWorkspaceFile,
   readGitOriginal,

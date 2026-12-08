@@ -213,6 +213,127 @@ export interface TelemetrySnapshot {
   disk: TelemetryDisk;
 }
 
+export interface PlanBlock {
+  id: string;
+  documentId: string;
+  kind: 'heading' | 'paragraph' | 'list' | 'code' | 'blockquote' | 'table';
+  section: string;
+  label: string;
+  lineStart: number;
+  lineEnd: number;
+  content: string;
+}
+
+export interface PlanTask {
+  id: string;
+  documentId: string;
+  blockId: string;
+  section: string;
+  title: string;
+  checkedInFile: boolean;
+  line: number;
+}
+
+export interface PlanDocument {
+  id: string;
+  name: string;
+  relativePath?: string;
+  content: string;
+  blocks: PlanBlock[];
+  tasks: PlanTask[];
+}
+
+export interface PlanComment {
+  id: string;
+  documentId: string;
+  documentName: string;
+  blockId: string;
+  section: string;
+  blockLabel: string;
+  lineStart: number;
+  lineEnd: number;
+  quote: string;
+  text: string;
+  createdAt: string;
+}
+
+export type PlanTaskStatus = 'approved' | 'pending' | 'rejected';
+
+export interface PlanSkillReview {
+  id: string;
+  skillId: string;
+  skillScope: string;
+  skillName: string;
+  provider: string;
+  providerName: string;
+  status: 'running' | 'completed' | 'failed';
+  startedAt: string;
+  completedAt?: string;
+  content: string;
+  error?: string;
+  includeInRevision: boolean;
+}
+
+export interface PlanReviewHistoryEntry {
+  revision: number;
+  decision: 'approved' | 'changes-requested' | 'cancelled';
+  decidedAt: string;
+  decidedBy: 'desktop' | 'telegram';
+  commentCount: number;
+  approvedTasks: number;
+  totalTasks: number;
+}
+
+export interface PlanReview {
+  id: string;
+  status: 'pending' | 'approved' | 'changes-requested' | 'cancelled';
+  source: 'chat' | 'openspec' | 'workflow';
+  title: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  decidedAt?: string;
+  decidedBy?: 'desktop' | 'telegram';
+  openspecChange?: { projectDir: string; changeName: string; relativePath?: string; newestMtime?: number };
+  workflowRunId?: string;
+  workflowStepId?: string;
+  workflowStepName?: string;
+  defaultReviewSkill?: { id: string; scope: string };
+  documents: PlanDocument[];
+  comments: PlanComment[];
+  taskApprovals: Record<string, PlanTaskStatus>;
+  generalNote: string;
+  skillReviews?: PlanSkillReview[];
+  history: PlanReviewHistoryEntry[];
+}
+
+export type PlanReviewOpenPayload = {
+  source?: 'chat' | 'openspec' | 'workflow';
+  title?: string;
+  markdown?: string;
+  changeName?: string;
+  workflowRunId?: string;
+  workflowStepId?: string;
+  workflowStepName?: string;
+  planSource?: 'openspec' | 'markdown';
+};
+
+export type PlanReviewUpdateAction =
+  | { type: 'add-comment'; documentId: string; blockId: string; quote?: string; text: string }
+  | { type: 'remove-comment'; commentId: string }
+  | { type: 'set-task'; taskId: string; status: PlanTaskStatus }
+  | { type: 'set-all-tasks'; status: PlanTaskStatus }
+  | { type: 'set-note'; note: string }
+  | { type: 'toggle-skill-review'; reviewId: string; include: boolean }
+  | { type: 'remove-skill-review'; reviewId: string }
+  | { type: 'reload-openspec' };
+
+export interface PlanReviewDecisionResult {
+  review: PlanReview;
+  prompt?: string;
+  dispatched: boolean;
+}
+
 export interface ArsenalEvent {
   type: string;
   id?: string;
@@ -226,6 +347,7 @@ export interface ArsenalEvent {
   session?: AgentSession;
   provider?: Pick<AgentSession, 'driver' | 'name' | 'model' | 'effort' | 'nativeResume'>;
   status?: TelegramBotStatus;
+  planReview?: PlanReview | null;
 }
 
 export type CavemanMode = 'off' | 'lite' | 'full' | 'ultra';
@@ -349,6 +471,13 @@ export interface ArsenalApi {
   removeWorkflow(id: string): Promise<Workflow[]>;
   exportWorkflow(workflow: Workflow): Promise<{ canceled: true } | { canceled: false; filePath: string }>;
   controlWorkflow(id: string, run: string, action: 'resume' | 'cancel' | 'stop-loop', confirmed: boolean): Promise<void>;
+
+  // Revisão de Planos e OpenSpec
+  getPlanReview(project: string, context: string, id: string): Promise<PlanReview | null>;
+  openPlanReview(project: string, context: string, id: string, payload: PlanReviewOpenPayload): Promise<PlanReview>;
+  updatePlanReview(project: string, context: string, id: string, action: PlanReviewUpdateAction): Promise<PlanReview>;
+  runPlanSkillReview(project: string, context: string, id: string, options: { skill: { id: string; scope: string }; provider?: string }): Promise<PlanReview>;
+  decidePlanReview(project: string, context: string, id: string, options: { decision: 'approve' | 'revise' | 'cancel'; note?: string; execute?: boolean }): Promise<PlanReviewDecisionResult>;
 
   // Sessões, orquestrador e provedores
   launch(options: LaunchOptions): Promise<AgentSession>;

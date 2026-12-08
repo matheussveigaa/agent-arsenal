@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { FileText, RefreshCw } from 'lucide-react';
+import { ClipboardCheck, FileText, RefreshCw } from 'lucide-react';
 import { ErrorAlert, ProjectRequired } from '../../shared/ui/ui';
 
 type SpecFile = { name: string; content: string; truncated: boolean };
@@ -27,7 +27,17 @@ function Documents({ files }: { files: SpecFile[] }) {
   </>;
 }
 
-export function Specifications({ workspace, emptyContent }: { workspace: string | null; emptyContent: ReactNode }) {
+export function Specifications({
+  workspace,
+  emptyContent,
+  onReviewChange,
+  hasActiveSession,
+}: {
+  workspace: string | null;
+  emptyContent: ReactNode;
+  onReviewChange?: (changeName: string) => void;
+  hasActiveSession?: boolean;
+}) {
   const [groups, setGroups] = useState<SpecProject[]>();
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
@@ -76,7 +86,20 @@ export function Specifications({ workspace, emptyContent }: { workspace: string 
       {group.changes.length > 0 && <section className="spec">
         <h2><FileText size={16}/> Mudanças em andamento</h2>
         {group.changes.map(change => <details className="spec" key={change.name}>
-          <summary>{change.name}</summary>
+          <summary>
+            <span>{change.name}</span>
+          </summary>
+          {onReviewChange && <div className="ui-actions" style={{ margin: '8px 0' }}>
+            <button
+              type="button"
+              className="approval-allow"
+              disabled={!hasActiveSession}
+              title={hasActiveSession ? 'Abrir revisão interativa por blocos e cards de tarefas desta spec' : 'Abra ou selecione uma sessão integrada de orquestrador para revisar e aprovar'}
+              onClick={() => onReviewChange(change.name)}
+            >
+              <ClipboardCheck size={14}/> Revisar e aprovar cards
+            </button>
+          </div>}
           <Documents files={change.files}/>
         </details>)}
       </section>}

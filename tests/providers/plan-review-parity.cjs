@@ -1,0 +1,410 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { test } = require('node:test');
+const { ClaudeCodeDriver, CodexDriver, AntigravityDriver } = require('../../electron/providers/registry.cjs');
+const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
+const { prepareWorkflow } = require('../../electron/services/workflows.cjs');
+const {
+  createPlanReview,
+  addReviewComment,
+  setTaskApproval,
+  buildApprovalPrompt,
+  buildRevisionPrompt,
+  finalizeReview,
+} = require('../../electron/services/plan-review.cjs');
+const { createTelegramBotService } = require('../../electron/services/telegram-bot.cjs');
+const { createTelegramConfigStore } = require('../../electron/services/telegram-config.cjs');
+const { createSessionController } = require('../../electron/services/session-controller.cjs');
+const memory = require('../../electron/services/contexts.cjs');
+
+async function tempDir(t, prefix) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+function waitForIdle(terminal) {
+  return new Promise(resolve => {
+    const listener = terminal.onState(() => {
+      if (terminal.state().running) return;
+      listener.dispose();
+      resolve(terminal.state().workflow);
+    });
+  });
+}
+
+async function copyFixture(cwd, driver) {
+  const provider = path.join(cwd, driver.id);
+  const fixture = driver.id === 'antigravity' ? 'antigravity-cli.cjs' : 'provider-cli.cjs';
+  await fs.copyFile(path.join(__dirname, '..', 'fixtures', fixture), provider);
+  return provider;
+}
+
+const planWorkflow = {
+  id: 'plan-then-implement',
+  name: 'Planejar e Implementar',
+  start: 'planejar',
+  steps: [
+    {
+      id: 'planejar',
+      name: 'Planejar Spec',
+      kind: 'plan-review',
+      planSource: 'markdown',
+      text: 'workflow-test: plan-spec',
+      transitions: [{ event: 'approved', target: 'implementar' }],
+    },
+    {
+      id: 'implementar',
+      name: 'Implementar',
+      kind: 'text',
+      text: 'workflow-test: implement-approved',
+      transitions: [],
+    },
+  ],
+};
+
+for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new AntigravityDriver()]) {
+  test(`paridade entre provedores: etapa plan-review no workflow pausa, aceita ajustes e avança ao aprovar (${driver.id})`, { timeout: 30000 }, async t => {
+    const cwd = await tempDir(t, `arsenal-plan-wf-${driver.id}-`);
+    const provider = await copyFixture(cwd, driver);
+    const readyEvents = [];
+    let currentReview = null;
+
+    const terminal = startOrchestrator({
+      command: process.execPath,
+      prefix: [provider],
+      cwd,
+      driver,
+      configuration: {},
+      newIdentity: driver.id === 'claude' ? '87654321-1234-1234-1234-123456789abc' : undefined,
+      saveWorkflow: async () => {},
+      onPlanReviewReady: async ({ run, step, report }) => {
+        readyEvents.push({ runId: run.id, stepId: step.id, report });
+        currentReview = createPlanReview({
+          source: 'workflow',
+          title: `${run.name} · ${step.name}`,
+          workflowRunId: run.id,
+          workflowStepId: step.id,
+          workflowStepName: step.name,
+          documents: [{
+            id: 'workflow:plan',
+            name: 'plano.md',
+            content: `# Plano\n\n${report || 'Resumo do plano'}\n\n## Tarefas\n- [ ] Implementar API\n- [ ] Escrever testes`,
+          }],
+          previousReview: currentReview,
+        });
+      },
+    });
+    t.after(() => terminal.kill());
+
+    // 1. Inicia workflow: etapa plan-review pausa em awaiting-review
+    const prepared = prepareWorkflow(planWorkflow, [], {
+      request: 'Criar revisão interativa',
+      buildPrompt: prompt => prompt,
+    });
+    const wait1 = waitForIdle(terminal);
+    terminal.startWorkflow(prepared);
+    const paused1 = await wait1;
+
+    assert.equal(paused1.status, 'awaiting-review');
+    assert.equal(paused1.stepStates.planejar.status, 'awaiting-review');
+    assert.equal(readyEvents.length, 1);
+    assert.equal(currentReview.revision, 1);
+
+    // 2. Usuário comenta bloco e solicita ajustes -> reexecuta etapa plan-review e reabre checkpoint (Rodada 2)
+    currentReview = addReviewComment(currentReview, {
+      documentId: 'workflow:plan',
+      blockId: currentReview.documents[0].blocks[0].id,
+      text: 'Detalhar contrato de paridade.\nworkflow-test: plan-spec-revised',
+    });
+    const revPrompt = buildRevisionPrompt(currentReview);
+    currentReview = finalizeReview(currentReview, 'changes-requested', 'desktop');
+
+    const wait2 = waitForIdle(terminal);
+    await terminal.decideWorkflowPlanReview(paused1.id, { action: 'revise', revisionPrompt: revPrompt });
+    const paused2 = await wait2;
+
+    assert.equal(paused2.status, 'awaiting-review');
+    assert.equal(readyEvents.length, 2);
+    assert.equal(currentReview.revision, 2);
+
+    // 3. Usuário aprova tarefa específica e aprova o plano -> avança automaticamente para 'implementar' e conclui
+    const [task1, task2] = currentReview.documents[0].tasks;
+    currentReview = setTaskApproval(currentReview, task1.id, 'approved');
+    currentReview = setTaskApproval(currentReview, task2.id, 'pending');
+    const approvedReview = finalizeReview(currentReview, 'approved', 'desktop');
+    const approvalReport = buildApprovalPrompt(approvedReview, { forWorkflow: true });
+
+    const wait3 = waitForIdle(terminal);
+    await terminal.decideWorkflowPlanReview(paused2.id, { action: 'approve', report: approvalReport });
+    const finished = await wait3;
+
+    assert.equal(finished.status, 'completed');
+    assert.equal(finished.stepStates.planejar.status, 'completed');
+    assert.equal(finished.stepStates.planejar.event, 'Plano aprovado');
+    assert.equal(finished.stepStates.implementar.status, 'completed');
+    assert.match(finished.stepStates.planejar.report, /Implementar API/);
+  });
+
+  test(`paridade entre provedores: revisão OpenSpec standalone sincroniza com Telegram e aprova bidirecionalmente (${driver.id})`, { timeout: 30000 }, async t => {
+    const root = await tempDir(t, `arsenal-plan-tg-${driver.id}-`);
+    const profile = path.join(root, 'profile');
+    const project = path.join(root, 'project');
+    const changeDir = path.join(project, 'openspec', 'changes', 'spec-sync');
+    await fs.mkdir(profile, { recursive: true });
+    await fs.mkdir(changeDir, { recursive: true });
+    await fs.writeFile(path.join(changeDir, 'proposal.md'), '# Proposal\nMelhorar revisão.\n', 'utf8');
+    await fs.writeFile(path.join(changeDir, 'tasks.md'), '# Tasks\n- [ ] Tarefa 1\n- [ ] Tarefa 2\n', 'utf8');
+
+    const storage = await memory.openProjectStorage(profile, project);
+    const sessionId = randomUUID();
+    const sessions = new Map();
+    const promptsSent = [];
+
+    await memory.startRun(storage, 'geral', {
+      id: sessionId,
+      agent: driver.displayName,
+      driver: driver.id,
+      mode: 'interactive',
+      integrated: true,
+      task: 'Revisão OpenSpec',
+    });
+
+    sessions.set(sessionId, {
+      id: sessionId,
+      driver: driver.id,
+      name: driver.displayName,
+      mode: 'interactive',
+      exited: false,
+      contextStorage: storage,
+      contextId: 'geral',
+      directory: project,
+      workingDirectory: project,
+      handoffQueue: new Set(),
+      saveTitle: async () => {},
+      conversation: { history: () => [], page: () => ({ entries: [] }) },
+      pty: {
+        state: () => ({ running: false, queued: 0, approvals: [], questions: [], cavemanMode: 'ultra', configuration: {} }),
+        preview: () => ({ drafts: [], tools: [] }),
+        push: turn => { promptsSent.push(turn.prompt); return true; },
+        getWorkflow: () => undefined,
+      },
+    });
+
+    const controller = createSessionController({
+      sessions,
+      drivers: { [driver.id]: driver },
+      registry: { load: async () => [] },
+      workflowStore: { list: async () => [] },
+      projectStore: { list: async () => [] },
+      telemetryHistory: { record: async () => {} },
+      activeMemoryRuns: new Map(),
+      deletingSessions: new Set(),
+      getProject: () => project,
+      selectedMemory: () => storage,
+      activateProject: async () => {},
+      snapshot: async () => ({ project, projects: [{ directory: project, available: true }], harnesses: [], skills: [], selection: { contextId: 'geral' } }),
+      withMemory: async (_storage, fn) => fn(),
+      launchSession: async () => { throw new Error('unused'); },
+      stopSession: async () => {},
+      prepareSessionTransfer: async () => {},
+    });
+
+    const configStore = createTelegramConfigStore(profile);
+    await configStore.updateConfig({ enabled: true, token: '123456:TESTTOKEN' });
+    await configStore.addUser({ id: 1001, username: 'dev', name: 'Dev' });
+    await configStore.setBinding('9001', { project, contextId: 'geral', sessionId });
+
+    const sentMessages = [];
+    const editedMessages = [];
+    let callbackHandler = null;
+    const fakeApi = {
+      setMyCommands: async () => {},
+      sendMessage: async (chatId, text, extra = {}) => {
+        const msg = { message_id: sentMessages.length + 1, chatId, text, extra };
+        sentMessages.push(msg);
+        return msg;
+      },
+      editMessageText: async (chatId, messageId, text, extra = {}) => {
+        editedMessages.push({ chatId, messageId, text, extra });
+        return { message_id: messageId };
+      },
+      editMessageReplyMarkup: async () => {},
+    };
+    const fakeBot = {
+      api: fakeApi,
+      botInfo: { id: 99, username: 'arsenal_test_bot' },
+      init: async () => {},
+      start: () => Promise.resolve(),
+      stop: async () => {},
+      use: () => {},
+      command: () => {},
+      on: (filter, handler) => {
+        if (filter === 'callback_query:data') callbackHandler = handler;
+      },
+      catch: () => {},
+    };
+
+    const botService = createTelegramBotService({
+      configStore,
+      controller,
+      createBot: () => fakeBot,
+      streamThrottleMs: 0,
+    });
+    await botService.start({ polling: false });
+    t.after(() => botService.stop());
+
+    // Abre revisão OpenSpec pelo desktop -> Telegram recebe resumo + botões inline
+    const opened = await controller.openPlanReview(project, 'geral', sessionId, {
+      source: 'openspec',
+      changeName: 'spec-sync',
+    });
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    assert.equal(opened.source, 'openspec');
+    assert.equal(opened.documents.length, 2);
+    assert.equal(sentMessages.length, 1);
+    assert.match(sentMessages[0].text, /spec-sync/);
+    const inlineRows = sentMessages[0].extra.reply_markup.inline_keyboard;
+    const approveBtn = inlineRows[0][0];
+    assert.match(approveBtn.text, /Aprovar/);
+
+    // Usuário clica "Aprovar" no Telegram -> estado atualiza, prompt é enviado e mensagem Telegram é editada
+    let callbackAnswered = '';
+    await callbackHandler({
+      chat: { id: 9001 },
+      from: { id: 1001, username: 'dev' },
+      callbackQuery: { data: approveBtn.callback_data, message: { message_id: sentMessages[0].message_id } },
+      api: fakeApi,
+      answerCallbackQuery: async ({ text }) => { callbackAnswered = text; },
+      editMessageReplyMarkup: async () => {},
+    });
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    assert.match(callbackAnswered, /aprovado/i);
+    const persisted = await controller.getPlanReview(project, 'geral', sessionId);
+    assert.equal(persisted.status, 'approved');
+    assert.equal(persisted.decidedBy, 'telegram');
+    assert.equal(promptsSent.length, 1);
+    assert.match(promptsSent[0], /Plano aprovado/);
+    assert.ok(editedMessages.some(msg => /Plano aprovado/.test(msg.text)));
+  });
+
+  test(`paridade entre provedores: 2º review por skill roda isolado e entra como insumo ao solicitar ajustes (${driver.id})`, { timeout: 30000 }, async t => {
+    const root = await tempDir(t, `arsenal-skill-review-${driver.id}-`);
+    const profile = path.join(root, 'profile');
+    const project = path.join(root, 'project');
+    const changeDir = path.join(project, 'openspec', 'changes', 'audit-spec');
+    const skillDir = path.join(project, '.agents', 'skills', 'spec-auditor');
+    await fs.mkdir(profile, { recursive: true });
+    await fs.mkdir(changeDir, { recursive: true });
+    await fs.mkdir(skillDir, { recursive: true });
+    await fs.writeFile(path.join(changeDir, 'proposal.md'), '# Proposal\nNovo cache distribuído.\n', 'utf8');
+    await fs.writeFile(path.join(changeDir, 'tasks.md'), '# Tasks\n- [ ] Implementar cache\n', 'utf8');
+    const skillPath = path.join(skillDir, 'SKILL.md');
+    await fs.writeFile(skillPath, '# Spec Auditor\nVerifique invalidação de cache e fallback.\n', 'utf8');
+
+    const storage = await memory.openProjectStorage(profile, project);
+    const sessionId = randomUUID();
+    const sessions = new Map();
+    const promptsSent = [];
+    const workerCalls = [];
+
+    await memory.startRun(storage, 'geral', {
+      id: sessionId,
+      agent: driver.displayName,
+      driver: driver.id,
+      mode: 'interactive',
+      integrated: true,
+      task: 'Auditar spec',
+    });
+
+    sessions.set(sessionId, {
+      id: sessionId,
+      driver: driver.id,
+      name: driver.displayName,
+      mode: 'interactive',
+      exited: false,
+      contextStorage: storage,
+      contextId: 'geral',
+      directory: project,
+      workingDirectory: project,
+      handoffQueue: new Set(),
+      saveTitle: async () => {},
+      conversation: { history: () => [], page: () => ({ entries: [] }) },
+      pty: {
+        state: () => ({ running: false, queued: 0, approvals: [], questions: [], cavemanMode: 'ultra', configuration: {} }),
+        preview: () => ({ drafts: [], tools: [] }),
+        push: turn => { promptsSent.push(turn.prompt); return true; },
+        getWorkflow: () => undefined,
+      },
+    });
+
+    const controller = createSessionController({
+      sessions,
+      drivers: { [driver.id]: driver },
+      registry: {
+        load: async () => [{
+          id: 'spec-auditor',
+          scope: 'project',
+          name: 'Spec Auditor',
+          usable: true,
+          instructions: '# Spec Auditor\nVerifique invalidação de cache e fallback.',
+        }],
+      },
+      workflowStore: { list: async () => [] },
+      projectStore: { list: async () => [] },
+      telemetryHistory: { record: async () => {} },
+      activeMemoryRuns: new Map(),
+      deletingSessions: new Set(),
+      getProject: () => project,
+      selectedMemory: () => storage,
+      activateProject: async () => {},
+      snapshot: async () => ({ project, projects: [{ directory: project, available: true }], harnesses: [], skills: [], selection: { contextId: 'geral' } }),
+      withMemory: async (_storage, fn) => fn(),
+      launchSession: async () => { throw new Error('unused'); },
+      stopSession: async () => {},
+      prepareSessionTransfer: async () => {},
+      runSkillReviewWorker: async payload => {
+        workerCalls.push(payload);
+        return {
+          exitCode: 0,
+          report: `### Parecer (${payload.driverId})\n- Definir TTL máximo e estratégia de fallback em design.md.`,
+        };
+      },
+    });
+
+    await controller.openPlanReview(project, 'geral', sessionId, {
+      source: 'openspec',
+      changeName: 'audit-spec',
+    });
+
+    const afterSkill = await controller.runPlanSkillReview(project, 'geral', sessionId, {
+      skill: { id: 'spec-auditor', scope: 'project' },
+      awaitCompletion: true,
+    });
+
+    assert.equal(workerCalls.length, 1);
+    assert.equal(workerCalls[0].driverId, driver.id);
+    assert.match(workerCalls[0].prompt, /invalidação de cache/);
+    assert.equal(afterSkill.skillReviews.length, 1);
+    assert.equal(afterSkill.skillReviews[0].status, 'completed');
+    assert.match(afterSkill.skillReviews[0].content, /TTL máximo/);
+
+    const toggled = await controller.updatePlanReview(project, 'geral', sessionId, {
+      type: 'toggle-skill-review',
+      reviewId: afterSkill.skillReviews[0].id,
+      include: true,
+    });
+    assert.equal(toggled.skillReviews[0].includeInRevision, true);
+
+    const decision = await controller.decidePlanReview(project, 'geral', sessionId, { decision: 'revise' });
+    assert.equal(decision.dispatched, true);
+    assert.equal(promptsSent.length, 1);
+    assert.match(promptsSent[0], /Insumos do 2º Review por Skill/);
+    assert.match(promptsSent[0], /TTL máximo/);
+  });
+}
