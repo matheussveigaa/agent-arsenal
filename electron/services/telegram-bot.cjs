@@ -8,6 +8,7 @@ const {
   formatStreamingPreviewHtml,
   formatPreviewText,
   formatApprovalMessage,
+  formatPlanReviewMessage,
   parseAutoApprovalNotice,
   formatAutoApprovalSummary,
   normalizeQuestionPrompts,
@@ -44,6 +45,7 @@ const BOT_COMMANDS = [
   { command: 'caveman', description: 'Alterar modo Caveman (off|lite|full|ultra)' },
   { command: 'skills', description: 'Selecionar skills para a próxima mensagem' },
   { command: 'workflow', description: 'Executar ou controlar workflow' },
+  { command: 'review', description: 'Ver ou decidir a revisão de plano/OpenSpec pendente' },
   { command: 'queue', description: 'Gerenciar fila de mensagens' },
   { command: 'usage', description: 'Ver uso de tokens e limites' },
   { command: 'memory', description: 'Ler ou salvar notas do contexto/projeto' },
@@ -154,6 +156,7 @@ function createTelegramBotService({
   const pendingSkills = new Map(); // key -> Array<{ id, scope, name }>
   const pendingWorkflows = new Map(); // key -> { id, name }
   const awaitingQuestionText = new Map(); // key -> { sessionId, project, contextId, requestId }
+  const awaitingReviewFeedback = new Map(); // key -> { sessionId, project, contextId, reviewId, mapKey }
 
   // Short-lived callback registry to stay well within Telegram's 64-byte callback_data limit
   const callbacks = new Map(); // token -> payload
@@ -176,6 +179,7 @@ function createTelegramBotService({
   const sessionEventQueues = new Map(); // sessionId -> Promise<void>
   const postedApprovals = new Map(); // `${key}|${sessionId}|${requestId}` -> { chatId, threadId, messageId }
   const postedQuestions = new Map(); // `${key}|${sessionId}|${requestId}` -> { chatId, threadId, messageId, selected: Set<string>, multi: boolean, question }
+  const postedPlanReviews = new Map(); // `${key}|${sessionId}|${reviewId}` -> { chatId, threadId, messageId, bindingKey, status }
   const syncingSessions = new Set(); // sessionId currently being auto-synced to forum
   const telegramStoppingSessions = new Map(); // sessionId -> bindingKey initiating /stop
   const telegramDeletingSessions = new Set(); // sessionId currently being deleted from Telegram
@@ -921,9 +925,71 @@ function createTelegramBotService({
     }
   }
 
+  function buildPlanReviewKeyboard({ project, contextId, sessionId, reviewId, bindingKey: key, mapKey }) {
+    const kb = new InlineKeyboard();
+    kb.text('✅ Aprovar e executar', registerCallback({
+      action: 'plan-review-approve', project, contextId, sessionId, reviewId, bindingKey: key, mapKey,
+    }))
+      .text('✏️ Solicitar ajustes', registerCallback({
+        action: 'plan-review-revise', project, contextId, sessionId, reviewId, bindingKey: key, mapKey,
+      }))
+      .row()
+      .text('❌ Cancelar revisão', registerCallback({
+        action: 'plan-review-cancel', project, contextId, sessionId, reviewId, bindingKey: key, mapKey,
+      }));
+    return kb;
+  }
+
+  async function syncPlanReviewToBinding(api, binding, { project, contextId, sessionId, review }) {
+    if (!review) return;
+    const { chatId, threadId } = parseBindingKey(binding.key);
+    const mapKey = `${binding.key}|${sessionId}|${review.id}`;
+    const existing = postedPlanReviews.get(mapKey);
+    const html = formatPlanReviewMessage(review);
+
+    if (review.status === 'pending') {
+      const kb = buildPlanReviewKeyboard({ project, contextId, sessionId, reviewId: review.id, bindingKey: binding.key, mapKey });
+      if (existing) {
+        await safeEditHtml(api, existing.chatId, existing.messageId, html, { reply_markup: kb }).catch(() => {});
+        existing.status = review.status;
+      } else {
+        const sent = await safeSendHtml(api, chatId, threadId, html, { reply_markup: kb });
+        if (sent?.message_id) {
+          postedPlanReviews.set(mapKey, { chatId, threadId, messageId: sent.message_id, bindingKey: binding.key, status: review.status });
+        }
+      }
+      return;
+    }
+
+    const pendingFeedback = awaitingReviewFeedback.get(binding.key);
+    if (pendingFeedback && pendingFeedback.reviewId === review.id) {
+      awaitingReviewFeedback.delete(binding.key);
+    }
+    if (existing) {
+      await safeEditHtml(api, existing.chatId, existing.messageId, html, { reply_markup: undefined }).catch(() => {});
+      postedPlanReviews.delete(mapKey);
+    }
+  }
+
   async function handleControllerEvent(event) {
     if (!bot) return;
     const api = bot.api;
+
+    if (event.type === 'plan-review-updated' && event.id) {
+      await enqueueSessionEvent(event.id, async () => {
+        const bindings = await configStore.findBindingsBySession(event.id);
+        if (!bindings.length) return;
+        for (const binding of bindings) {
+          await syncPlanReviewToBinding(api, binding, {
+            project: event.project || binding.project,
+            contextId: event.contextId || binding.contextId || 'geral',
+            sessionId: event.id,
+            review: event.planReview,
+          });
+        }
+      });
+      return;
+    }
 
     if (event.type === 'session-opened' && event.session) {
       if (telegramLaunchDepth > 0) return;
@@ -2069,6 +2135,39 @@ function createTelegramBotService({
       await safeSendHtml(ctx.api, ctx.chat.id, threadId, '🧩 <b>Skills para a próxima mensagem:</b>', { reply_markup: kb });
     });
 
+    instance.command('review', async ctx => {
+      const threadId = ctx.message?.message_thread_id;
+      const key = bindingKey(ctx.chat.id, threadId);
+      const resolved = await resolveBinding(key);
+      if (!resolved.sessionId || !resolved.project) {
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, 'Nenhuma sessão vinculada. Use /sessions ou /new.');
+        return;
+      }
+      const review = await controller.getPlanReview?.(resolved.project, resolved.contextId, resolved.sessionId);
+      if (!review) {
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, '📋 Nenhuma revisão de plano ou OpenSpec ativa nesta sessão.');
+        return;
+      }
+      const html = formatPlanReviewMessage(review);
+      if (review.status === 'pending') {
+        const mapKey = `${key}|${resolved.sessionId}|${review.id}`;
+        const kb = buildPlanReviewKeyboard({
+          project: resolved.project,
+          contextId: resolved.contextId,
+          sessionId: resolved.sessionId,
+          reviewId: review.id,
+          bindingKey: key,
+          mapKey,
+        });
+        const sent = await safeSendHtml(ctx.api, ctx.chat.id, threadId, html, { reply_markup: kb });
+        if (sent?.message_id) {
+          postedPlanReviews.set(mapKey, { chatId: ctx.chat.id, threadId, messageId: sent.message_id, bindingKey: key, status: review.status });
+        }
+      } else {
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, html);
+      }
+    });
+
     instance.command('workflow', async ctx => {
       const threadId = ctx.message?.message_thread_id;
       const key = bindingKey(ctx.chat.id, threadId);
@@ -2653,6 +2752,46 @@ function createTelegramBotService({
             break;
           }
 
+          case 'plan-review-approve': {
+            if (payload.bindingKey) awaitingReviewFeedback.delete(payload.bindingKey);
+            await controller.decidePlanReview(payload.project, payload.contextId, payload.sessionId, {
+              decision: 'approve',
+              decidedBy: 'telegram',
+            });
+            await ctx.answerCallbackQuery({ text: 'Plano aprovado!' });
+            break;
+          }
+
+          case 'plan-review-revise': {
+            if (payload.bindingKey) {
+              awaitingReviewFeedback.set(payload.bindingKey, {
+                sessionId: payload.sessionId,
+                project: payload.project,
+                contextId: payload.contextId,
+                reviewId: payload.reviewId,
+                mapKey: payload.mapKey,
+              });
+            }
+            await ctx.answerCallbackQuery({ text: 'Envie os ajustes desejados em uma mensagem.' });
+            await safeSendHtml(
+              ctx.api,
+              ctx.chat.id,
+              ctx.callbackQuery?.message?.message_thread_id,
+              '✏️ Envie na próxima mensagem os ajustes que deseja solicitar neste plano/especificação (ou /cancel para desistir).',
+            );
+            break;
+          }
+
+          case 'plan-review-cancel': {
+            if (payload.bindingKey) awaitingReviewFeedback.delete(payload.bindingKey);
+            await controller.decidePlanReview(payload.project, payload.contextId, payload.sessionId, {
+              decision: 'cancel',
+              decidedBy: 'telegram',
+            });
+            await ctx.answerCallbackQuery({ text: 'Revisão cancelada.' });
+            break;
+          }
+
           default:
             await ctx.answerCallbackQuery().catch(() => {});
         }
@@ -2730,6 +2869,27 @@ function createTelegramBotService({
       if (!text || text.startsWith('/')) return;
       const threadId = normalizeThreadId(ctx.message?.message_thread_id);
       const key = bindingKey(ctx.chat.id, threadId);
+
+      // Check if replying with feedback to an open plan review
+      const pendingReview = awaitingReviewFeedback.get(key);
+      if (pendingReview) {
+        awaitingReviewFeedback.delete(key);
+        if (/^\/cancel\b/i.test(text)) {
+          await safeSendHtml(ctx.api, ctx.chat.id, threadId, 'Solicitação de ajustes cancelada.');
+          return;
+        }
+        try {
+          await controller.decidePlanReview(pendingReview.project, pendingReview.contextId, pendingReview.sessionId, {
+            decision: 'revise',
+            note: text,
+            decidedBy: 'telegram',
+          });
+          await safeSendHtml(ctx.api, ctx.chat.id, threadId, '✏️ Ajustes enviados ao agente para revisar o plano.');
+        } catch (error) {
+          await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error?.message || String(error))}`);
+        }
+        return;
+      }
 
       // Check if replying to an open custom-text question
       const pendingQ = awaitingQuestionText.get(key);
@@ -2841,6 +3001,8 @@ function createTelegramBotService({
     }
     streamingState.clear();
     autoApprovalNotices.clear();
+    postedPlanReviews.clear();
+    awaitingReviewFeedback.clear();
     sessionEventQueues.clear();
     const current = bot;
     bot = null;

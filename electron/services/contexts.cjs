@@ -435,6 +435,7 @@ async function startRun(project, id, run) {
   const log = path.join(base(project, id), 'sessions', run.id + '.log');
   const conversation = path.join(base(project, id), 'sessions', run.id + '.chat.json');
   const workflow = path.join(base(project, id), 'sessions', run.id + '.workflow.json');
+  const planReview = path.join(base(project, id), 'sessions', run.id + '.plan-review.json');
   let pending = Promise.resolve();
   function serialize(action) {
     const job = pending.then(action);
@@ -446,6 +447,9 @@ async function startRun(project, id, run) {
     log: text => serialize(() => write(log, text.slice(-LOG_LIMIT))),
     conversation: entries => serialize(() => write(conversation, JSON.stringify(entries))),
     workflow: state => serialize(() => write(workflow, JSON.stringify(state))),
+    planReview: state => serialize(() => (state
+      ? write(planReview, JSON.stringify(state))
+      : withFileAccess(planReview, () => fs.rm(planReview, { force: true })))),
     title: title => serialize(async () => {
       entry.title = title;
       await write(file, JSON.stringify(entry, null, 2));
@@ -499,6 +503,29 @@ async function readWorkflow(project, id, agentId) {
   return raw ? JSON.parse(raw) : undefined;
 }
 
+async function readPlanReview(project, id, agentId) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(directory)) return null;
+  const raw = await read(path.join(directory, agentId + '.plan-review.json'), Infinity);
+  return raw ? JSON.parse(raw) : null;
+}
+
+async function savePlanReview(project, id, agentId, state) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(directory)) await ensureDirectory(directory);
+  const file = path.join(directory, agentId + '.plan-review.json');
+  if (!state) {
+    await withFileAccess(file, () => fs.rm(file, { force: true }));
+    return null;
+  }
+  await write(file, JSON.stringify(state));
+  return state;
+}
+
 async function saveDelivery(project, id, agentId, state) {
   if (!runId.test(agentId)) throw new Error('Repasse inválido.');
   await contextInfo(project, id);
@@ -524,7 +551,7 @@ async function deleteAgent(project, id, agentId) {
   }
   if (!hasSessions) return;
   // Remove the record last so a partial failure leaves the session available for retry.
-  for (const extension of ['.log', '.chat.json', '.workflow.json', '.json']) {
+  for (const extension of ['.log', '.chat.json', '.workflow.json', '.plan-review.json', '.json']) {
     const file = path.join(sessions, agentId + extension);
     await withFileAccess(file, () => fs.rm(file, { force: true }));
   }
@@ -660,4 +687,4 @@ function buildContextPrompt(context, id, task, options = {}) {
   return prompt;
 }
 
-module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, readAgent, readAgentRecord, readConversation, readWorkflow, archiveOutput, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };
+module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, readAgent, readAgentRecord, readConversation, readWorkflow, readPlanReview, savePlanReview, archiveOutput, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };

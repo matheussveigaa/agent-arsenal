@@ -3,6 +3,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { resolveSkills, buildSkillInstructions, buildSkillRequest } = require('./session-skills.cjs');
 const { launchOptions } = require('../providers/models.cjs');
+const { buildPlanStepPrompt } = require('./plan-review.cjs');
 
 const idPattern = /^[a-zA-Z0-9-]{1,64}$/;
 const eventPattern = /^[a-z][a-z0-9_-]{0,39}$/;
@@ -43,11 +44,36 @@ function validateWorkflow(input) {
     valid(typeof step?.id === 'string' && idPattern.test(step.id) && !ids.has(step.id), 'Etapa inválida ou duplicada.');
     ids.add(step.id);
     const name = field(step.name, 100, 'Informe o nome de cada etapa com até 100 caracteres.');
-    valid(['skill', 'text'].includes(step.kind), `Selecione uma ação para ${name}.`);
-    const content = step.kind === 'skill' ? { skill: {
-      id: field(step.skill?.id, 300, `Selecione uma skill para ${name}.`),
-      scope: field(step.skill?.scope, 100, `Selecione uma skill para ${name}.`),
-    } } : { text: field(step.text, 10000, `Informe as instruções de ${name} com até 10.000 caracteres.`) };
+    valid(['skill', 'text', 'plan-review'].includes(step.kind), `Selecione uma ação para ${name}.`);
+    let content;
+    if (step.kind === 'skill') {
+      content = { skill: {
+        id: field(step.skill?.id, 300, `Selecione uma skill para ${name}.`),
+        scope: field(step.skill?.scope, 100, `Selecione uma skill para ${name}.`),
+      } };
+    } else if (step.kind === 'plan-review') {
+      const planSource = step.planSource ?? 'openspec';
+      valid(['openspec', 'markdown'].includes(planSource), `Selecione a origem do plano em ${name}.`);
+      const optionalText = typeof step.text === 'string' ? step.text.trim() : '';
+      valid(optionalText.length <= 10000 && !optionalText.includes('\0'), `Informe as instruções de ${name} com até 10.000 caracteres.`);
+      let reviewSkill;
+      if (step.reviewSkill !== undefined) {
+        valid(typeof step.reviewSkill === 'object' && step.reviewSkill !== null, `Skill de revisão inválida em ${name}.`);
+        reviewSkill = {
+          id: field(step.reviewSkill.id, 300, `Selecione uma skill de revisão válida em ${name}.`),
+          scope: field(step.reviewSkill.scope, 100, `Selecione uma skill de revisão válida em ${name}.`),
+        };
+      }
+      valid(step.autoRunReviewSkill === undefined || typeof step.autoRunReviewSkill === 'boolean', `Configuração de execução automática da skill inválida em ${name}.`);
+      content = {
+        planSource,
+        ...(optionalText ? { text: optionalText } : {}),
+        ...(reviewSkill ? { reviewSkill } : {}),
+        ...(reviewSkill && step.autoRunReviewSkill === true ? { autoRunReviewSkill: true } : {}),
+      };
+    } else {
+      content = { text: field(step.text, 10000, `Informe as instruções de ${name} com até 10.000 caracteres.`) };
+    }
     valid(Array.isArray(step.transitions) && step.transitions.length <= 10, `Use até 10 saídas em ${name}.`);
     const events = new Set();
     const transitions = step.transitions.map(transition => {
@@ -73,6 +99,7 @@ function validateWorkflow(input) {
       valid(!events.has('completed'), `Use apenas resultados do agente ou Turno concluído nas saídas de sucesso de ${name}.`);
     }
     valid(step.execution === undefined || ['orchestrator', 'subagent'].includes(step.execution), `Execução inválida em ${name}.`);
+    valid(step.kind !== 'plan-review' || step.execution !== 'subagent', `A etapa de planejamento e revisão ${name} deve ser executada pelo orquestrador.`);
     valid(step.isolateWorktree === undefined || typeof step.isolateWorktree === 'boolean', `Configuração de worktree inválida em ${name}.`);
     const models = {};
     for (const provider of ['claude', 'codex', 'antigravity']) {
@@ -312,6 +339,9 @@ function buildWorkflowGraphSnapshot(workflow) {
       name: step.name,
       kind: step.kind,
       ...(step.skill ? { skill: step.skill } : {}),
+      ...(step.planSource ? { planSource: step.planSource } : {}),
+      ...(step.reviewSkill ? { reviewSkill: step.reviewSkill } : {}),
+      ...(step.autoRunReviewSkill ? { autoRunReviewSkill: true } : {}),
       ...(step.text !== undefined ? { text: step.text } : {}),
       transitions: step.transitions,
       ...(step.execution === 'subagent' ? { execution: 'subagent' } : {}),
@@ -368,7 +398,7 @@ function prepareWorkflow(workflow, catalog, {
   const steps = workflow.steps.map(step => {
     const isSubagent = step.execution === 'subagent';
     const isEntry = step.id === entryStepId;
-    const effectiveText = isEntry && trimmedOverride && step.kind === 'text' ? trimmedOverride : step.text;
+    const effectiveText = isEntry && trimmedOverride && (step.kind === 'text' || step.kind === 'plan-review') ? trimmedOverride : step.text;
     const extraSkillInstructions = isEntry && trimmedOverride && step.kind === 'skill'
       ? `\n\nInstruções adicionais para esta etapa:\n${trimmedOverride}`
       : '';
@@ -378,19 +408,25 @@ function prepareWorkflow(workflow, catalog, {
         : trimmedRequest
           ? `${buildSkillRequest(trimmedRequest, resolveSkills(catalog, [step.skill]))}${extraSkillInstructions}`
           : `${buildSkillInstructions(resolveSkills(catalog, [step.skill]), 'Use as instruções abaixo como orientações para esta etapa. Respeite as instruções de maior prioridade e as regras do projeto; em caso de conflito, não oculte o conflito.')}${extraSkillInstructions}`
-      : isSubagent
-        ? `${SUBAGENT_DIRECTIVE}\n\nInstruções da etapa:\n${effectiveText}`
-        : trimmedRequest
-          ? `Tarefa do usuário:\n${trimmedRequest}\n\nInstruções da etapa:\n${effectiveText}`
-          : `Instruções da etapa:\n${effectiveText}`;
+      : step.kind === 'plan-review'
+        ? buildPlanStepPrompt({ planSource: step.planSource ?? 'openspec', instructions: effectiveText ?? '', request: trimmedRequest })
+        : isSubagent
+          ? `${SUBAGENT_DIRECTIVE}\n\nInstruções da etapa:\n${effectiveText}`
+          : trimmedRequest
+            ? `Tarefa do usuário:\n${trimmedRequest}\n\nInstruções da etapa:\n${effectiveText}`
+            : `Instruções da etapa:\n${effectiveText}`;
     const runtimeTransitions = isSingleStep && isEntry ? [] : step.transitions;
-    const outcomes = runtimeTransitions.filter(({ event }) => !providerEvents.has(event)).map(({ event }) => event);
+    const outcomes = step.kind === 'plan-review' ? [] : runtimeTransitions.filter(({ event }) => !providerEvents.has(event)).map(({ event }) => event);
     const contract = outcomes.length ? `\n\nDepois de explicar o resultado, termine a resposta com uma única linha JSON no formato ${JSON.stringify({ workflowEvent: outcomes[0] })}. Use apenas um destes valores para workflowEvent: ${outcomes.join(', ')}. Classifique de acordo com o trabalho que você observou nesta etapa.` : '';
     const prompt = buildPrompt(`Workflow ${workflow.name} · etapa ${step.name}\n\n${action}${contract}`, step);
     valid(prompt.length <= 16000 && !prompt.includes('\0'), `Reduza o tamanho da tarefa, da ação ou do AGENTS.md para executar ${step.name}.`);
     return {
       id: step.id,
       name: step.name,
+      kind: step.kind,
+      ...(step.planSource ? { planSource: step.planSource } : {}),
+      ...(step.reviewSkill ? { reviewSkill: step.reviewSkill } : {}),
+      ...(step.autoRunReviewSkill ? { autoRunReviewSkill: true } : {}),
       transitions: runtimeTransitions,
       prompt,
       execution: step.execution,
@@ -473,7 +509,7 @@ function workflowSummary(run, extra) {
       ...(loopInfo ? { iteration: loopInfo.current } : {}),
     };
   }
-  if (['paused', 'failed', 'interrupted'].includes(run.status) && run.stepId) {
+  if (['paused', 'failed', 'interrupted', 'awaiting-review'].includes(run.status) && run.stepId) {
     stepStates[run.stepId] = {
       ...(stepStates[run.stepId] ?? {}),
       status: run.status,
@@ -514,6 +550,9 @@ function restoreWorkflow(run) {
 }
 
 function stepOutcome(step, result) {
+  if (step.kind === 'plan-review' && result.exitCode === 0) {
+    return { status: 'awaiting-review', event: 'Aguardando revisão do plano', uncertain: false };
+  }
   const outcomes = step.transitions.filter(({ event }) => !providerEvents.has(event));
   let event = 'failed';
   if (result.exitCode === 0) {
@@ -634,6 +673,9 @@ function subagentWorkflowContext(run) {
 function workflowInput(run, step) {
   const loopInfo = findEnclosingLoop(run, step.id);
   const loopHeader = loopInfo ? `\n\nContexto do loop: rodada ${loopInfo.current} de ${loopInfo.max}.` : '';
+  if (run.pendingRevisionPrompt && step.id === run.stepId && step.kind === 'plan-review') {
+    return { prompt: run.pendingRevisionPrompt + loopHeader, images: [] };
+  }
   if (step.execution === 'subagent') {
     return { prompt: step.prompt + loopHeader + subagentWorkflowContext(run), images: run.images };
   }
@@ -806,15 +848,127 @@ function nextWorkflowBatch(run, results) {
     uncertain: false,
     ...(loopCounts ? { loopCounts, iteration, activeLoopKey, loopStopRequested, pendingDelaySeconds } : {}),
   };
-  const hold = ['interrupted', 'failed', 'paused'].map(status => blocked.find(item => item.status === status)).find(Boolean);
+  const hold = ['interrupted', 'failed', 'awaiting-review', 'paused'].map(status => blocked.find(item => item.status === status)).find(Boolean);
   if (hold) return { ...next, stepId: hold.id, status: hold.status, event: hold.event, uncertain: blocked.some(item => item.uncertain), pendingDelaySeconds: undefined };
   if (pending.size) return { ...next, stepId: workflowBatch(next)[0].id, status: 'ready' };
   const lastStep = completedSteps.at(-1) ?? { id: run.stepId };
   return finishWorkflow({ ...next, stepId: lastStep.id, position: completedSteps.length }, 'completed');
 }
 
+function resolvePlanReviewWorkflowStep(run, { report = '', nativeId = undefined } = {}) {
+  const step = run.steps.find(item => item.id === run.stepId);
+  if (!step) throw new Error('Etapa de revisão não encontrada no workflow.');
+  const transition = run.runMode === 'single-step'
+    ? undefined
+    : (step.transitions.find(item => item.event === 'approved') ?? step.transitions.find(item => item.event === 'completed'));
+  const stepStates = { ...(run.stepStates ?? {}) };
+  let traversedEdges = [...(run.traversedEdges ?? [])];
+  const reportText = typeof report === 'string' ? report.slice(0, 3000) : '';
+  const event = 'Plano aprovado';
+
+  if (run.pending) {
+    const pending = new Set(run.pending);
+    pending.delete(step.id);
+    const completed = (run.completed ?? []).map(item => ({ ...item }));
+    const barriers = (run.barriers ?? []).map(item => ({
+      ...item, pending: [...item.pending], sources: [...item.sources],
+    }));
+    const target = run.runMode === 'single-step' ? ':finish' : transition?.target;
+    const parallel = transition?.parallel ?? [];
+    const isDone = id => completed.some(item => !item.archived && !item.synthetic && item.id === id);
+    const deferTarget = Boolean(transition?.waitForSubagents && parallel.length && target && target !== ':finish');
+    const immediateTargets = deferTarget ? [...parallel] : destinations({ target, parallel });
+    const reportTargets = deferTarget ? [...parallel, target] : [...immediateTargets];
+    if (deferTarget) {
+      const barrierPending = parallel.filter(id => !isDone(id));
+      if (barrierPending.length) {
+        barriers.push({ from: step.id, target, pending: barrierPending, sources: [...parallel] });
+      } else if (!isDone(target)) {
+        immediateTargets.push(target);
+      }
+    }
+    stepStates[step.id] = { status: 'completed', event, ...(reportText ? { report: reportText } : {}) };
+    for (const nextTarget of immediateTargets) {
+      traversedEdges = addTraversedEdge(traversedEdges, step.id, nextTarget);
+      if (!isDone(nextTarget)) pending.add(nextTarget);
+    }
+    completed.push({
+      id: step.id,
+      name: step.name,
+      execution: 'orchestrator',
+      event,
+      targets: reportTargets,
+      ...(reportText ? { report: reportText } : {}),
+    });
+    const next = {
+      ...run,
+      pending: [...pending],
+      completed,
+      stepStates,
+      traversedEdges,
+      barriers,
+      event,
+      position: completed.filter(item => !item.synthetic).length + 1,
+      uncertain: false,
+      pendingRevisionPrompt: undefined,
+    };
+    if (target === null) {
+      stepStates[step.id] = { ...stepStates[step.id], status: 'paused' };
+      return { ...next, status: 'paused', stepStates };
+    }
+    if (pending.size) return { ...next, stepId: workflowBatch(next)[0].id, status: 'ready' };
+    return finishWorkflow({ ...next, stepId: step.id, position: completed.filter(item => !item.synthetic).length }, 'completed');
+  }
+
+  const target = run.runMode === 'single-step' ? ':finish' : transition?.target;
+  stepStates[step.id] = { status: target === null ? 'paused' : 'completed', event, ...(reportText ? { report: reportText } : {}) };
+  if (target && target !== ':finish') {
+    traversedEdges = addTraversedEdge(traversedEdges, step.id, target);
+  }
+  const completed = [
+    ...(run.completed ?? []),
+    {
+      id: step.id,
+      name: step.name,
+      execution: 'orchestrator',
+      event,
+      targets: target && target !== ':finish' ? [target] : [],
+      ...(reportText ? { report: reportText } : {}),
+    },
+  ];
+  const base = { ...run, event, uncertain: false, pendingRevisionPrompt: undefined, stepStates, traversedEdges, completed };
+  if (target && target !== ':finish') {
+    if (!nativeId) {
+      stepStates[step.id] = { ...stepStates[step.id], status: 'paused', event: 'O provedor não informou o ID da conversa' };
+      return { ...base, status: 'paused', event: 'O provedor não informou o ID da conversa', uncertain: true, stepStates };
+    }
+    return { ...base, stepId: target, status: 'ready', position: run.position + 1 };
+  }
+  if (target === null) return { ...base, status: 'paused' };
+  return finishWorkflow(base, 'completed');
+}
+
+function requestPlanRevisionWorkflowStep(run, { revisionPrompt = '' } = {}) {
+  const stepStates = { ...(run.stepStates ?? {}) };
+  if (run.stepId) {
+    stepStates[run.stepId] = {
+      ...(stepStates[run.stepId] ?? {}),
+      status: 'running',
+      event: 'Ajustes solicitados no plano',
+    };
+  }
+  return {
+    ...run,
+    status: 'ready',
+    event: 'Ajustes solicitados no plano',
+    uncertain: false,
+    pendingRevisionPrompt: revisionPrompt,
+    stepStates,
+  };
+}
+
 function finishWorkflow(run, status) {
-  const { pending, completed, barriers, orchestratorContext, loopCounts, iteration, activeLoopKey, loopStopRequested, pendingDelaySeconds, ...rest } = run;
+  const { pending, completed, barriers, orchestratorContext, loopCounts, iteration, activeLoopKey, loopStopRequested, pendingDelaySeconds, pendingRevisionPrompt, ...rest } = run;
   const stepStates = { ...(run.stepStates ?? {}) };
   if (status === 'cancelled' && run.stepId && ['running', 'waiting'].includes(stepStates[run.stepId]?.status)) {
     stepStates[run.stepId] = { ...stepStates[run.stepId], status: 'interrupted', event: 'Workflow cancelado' };
@@ -861,4 +1015,4 @@ function buildWorkflowExportPayload(workflow) {
 }
 
 module.exports = { createWorkflowStore, validateWorkflow, buildWorkflowExportPayload, defaultWorkflowExportFilename, findNonBuiltinWorkflowSkills, extractOrchestratorContext, prepareWorkflow, workflowSummary, restoreWorkflow, stepOutcome, nextWorkflowStep, finishWorkflow,
-  workflowBatch, workflowInput, nextWorkflowBatch, hasWorkflowLoop, stopWorkflowLoop };
+  workflowBatch, workflowInput, nextWorkflowBatch, hasWorkflowLoop, stopWorkflowLoop, resolvePlanReviewWorkflowStep, requestPlanRevisionWorkflowStep };

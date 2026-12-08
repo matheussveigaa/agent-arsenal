@@ -547,6 +547,79 @@
 .orchestrator-commands li { display: flex; gap: 12px; padding: 6px 8px; cursor: pointer; border-radius: 4px; }
 .orchestrator-commands li:is([aria-selected=true], :hover) { background: #304632; color: #e5f6d3; }
 .orchestrator-commands strong { min-width: 10ch; }
+.orchestrator-file-mentions {
+  display: flex;
+  flex-direction: column;
+  max-height: none;
+  overflow: hidden;
+  padding: 0;
+  margin-bottom: 6px;
+}
+.orchestrator-file-mentions ul {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: 232px;
+  overflow-y: auto;
+}
+.orchestrator-file-mentions li {
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.orchestrator-file-icon {
+  flex-shrink: 0;
+  color: #93b887;
+}
+.orchestrator-file-name {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: #e6efe8;
+}
+.orchestrator-file-dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #8ca393;
+  font-size: 11px;
+}
+.orchestrator-file-mentions li:is([aria-selected=true], :hover) .orchestrator-file-name { color: #f0fae5; }
+.orchestrator-file-mentions li:is([aria-selected=true], :hover) .orchestrator-file-dir { color: #bdd6be; }
+.orchestrator-file-mentions li.orchestrator-file-empty {
+  cursor: default;
+  color: #97ab9d;
+  background: transparent;
+}
+.orchestrator-file-hint {
+  padding: 4px 10px;
+  border-top: 1px solid #2b3a2e;
+  background: #141d17;
+  color: #829788;
+  font-size: 11px;
+}
+.conversation-file-mention {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px;
+  margin: 0 1px;
+  border: 1px solid #446048;
+  border-radius: 5px;
+  background: #233326;
+  color: #c7e8b3;
+  font: inherit;
+  font-size: 0.92em;
+  line-height: 1.45;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+.conversation-file-mention:hover {
+  border-color: #7ca875;
+  background: #2d4230;
+  color: #e6f7da;
+}
+.conversation-file-mention svg { flex-shrink: 0; }
 .orchestrator-composer p { margin-top: 4px; color: #b5c5ba; }
 .orchestrator-composer .orchestrator-error { color: #f7c8b9; }
 .conversation-images, .orchestrator-images { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -825,30 +898,14 @@
 .conversation-queue li span { flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .conversation-queue li button { flex: none; }
 
-.conversation-file-mention {
-  display: inline;
-  padding: 0 2px;
-  margin: 0;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: #cbe9a7;
-  font: inherit;
-  text-decoration: underline;
-  text-decoration-color: #7ea870;
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-.conversation-file-mention:hover {
-  background: #243629;
-  color: #e2f5c8;
-}
 .conversation-file-mention:focus-visible {
   outline: 2px solid #a6cd73;
   outline-offset: 1px;
 }
 .conversation-file-mention.code-mention {
   padding: 0;
+  border: 0;
+  background: transparent;
   text-decoration: none;
 }
 .conversation-file-mention.code-mention code {
@@ -875,7 +932,7 @@
   background: #283b2e;
   border-color: #7ea870;
 }
-.orchestrator-file-mentions {
+.orchestrator-file-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -913,20 +970,4 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.orchestrator-file-suggestions li {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-.orchestrator-file-suggestions li > svg {
-  flex: none;
-  color: #a6cd73;
-}
-.orchestrator-file-suggestions li > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: #9fb2a4;
-  font-size: 11.5px;
 }

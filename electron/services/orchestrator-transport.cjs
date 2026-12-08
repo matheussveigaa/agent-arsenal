@@ -5,12 +5,12 @@ const { accumulateProviderUsage } = require('../providers/usage.cjs');
 const { startWorker } = require('./worker-transport.cjs');
 const { approvalAdapter } = require('../providers/registry.cjs');
 const { openChatMcp, toolText } = require('./chat-mcp.cjs');
-const { extractOrchestratorContext, workflowSummary, stepOutcome, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch, hasWorkflowLoop, stopWorkflowLoop } = require('./workflows.cjs');
+const { extractOrchestratorContext, workflowSummary, stepOutcome, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch, hasWorkflowLoop, stopWorkflowLoop, resolvePlanReviewWorkflowStep, requestPlanRevisionWorkflowStep } = require('./workflows.cjs');
 const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode, parseCavemanMode } = require('./caveman.cjs');
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
-  cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
+  onPlanReviewReady, cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
   const events = new EventEmitter();
   const queue = [];
   let worker;
@@ -160,6 +160,24 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           }
           continue;
         }
+        if (workflowControl === 'plan-review') {
+          const { planReviewAction, report = '', revisionPrompt = '' } = turn;
+          if (planReviewAction === 'approve') {
+            const next = resolvePlanReviewWorkflowStep(workflow, { report, nativeId });
+            await checkpoint(next);
+            workflowNotice(workflow, 'Plano aprovado');
+            if (next.status === 'ready') queue.unshift(workflowTurn(next, { continuation: true }));
+          } else if (planReviewAction === 'revise') {
+            const next = requestPlanRevisionWorkflowStep(workflow, { revisionPrompt });
+            await checkpoint(next);
+            workflowNotice(workflow, 'Ajustes solicitados no plano');
+            queue.unshift(workflowTurn(next, { continuation: true }));
+          } else if (planReviewAction === 'cancel') {
+            await checkpoint(finishWorkflow(workflow, 'cancelled'));
+            workflowNotice(workflow, 'Workflow cancelado');
+          }
+          continue;
+        }
         const settings = change?.configuration ?? configuration;
         const target = change?.target;
         const turnDriver = target?.driver ?? driver;
@@ -176,7 +194,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         const { prompt, images } = change && (target || turnDriver.id !== 'antigravity') ? await change.prepare()
           : mainStep ? workflowInput(activeWorkflow, mainStep) : input;
         if (activeWorkflow) {
-          await checkpoint({ ...activeWorkflow, status: 'running', uncertain: true });
+          await checkpoint({ ...activeWorkflow, status: 'running', uncertain: true, pendingRevisionPrompt: undefined });
         }
         if (closing || interrupted) {
           if (activeWorkflow) await checkpoint({ ...activeWorkflow, status: 'interrupted' });
@@ -396,6 +414,11 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             workflowStopLoopRequested = Boolean(next.loopStopRequested);
             await checkpoint(next);
             workflowNotice(activeWorkflow, next.status === 'interrupted' ? 'Etapa interrompida' : next.event);
+            if (next.status === 'awaiting-review' && typeof onPlanReviewReady === 'function') {
+              const reviewStep = activeWorkflow.steps.find(item => item.id === next.stepId);
+              await Promise.resolve(onPlanReviewReady({ run: next, step: reviewStep, report: result.report ?? '' }))
+                .catch(error => activity('error', 'Falha ao preparar a revisão do plano. ' + error.message));
+            }
             if (next.status === 'ready') {
               if (closing || interrupted) {
                 if (workflowCancelRequested) {
@@ -451,7 +474,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     return { dispose: () => events.off(event, callback) };
   }
   const canRunWorkflow = () => !running && !closing && !queue.length;
-  const unfinishedWorkflow = () => workflow && ['paused', 'failed', 'interrupted'].includes(workflow.status);
+  const unfinishedWorkflow = () => workflow && ['paused', 'failed', 'interrupted', 'awaiting-review'].includes(workflow.status);
   function workflowTurn(run, flags = {}) {
     const step = run.steps.find(item => item.id === run.stepId);
     const { prompt } = run.pending ? { prompt: step.prompt } : workflowInput(run, step);
@@ -520,6 +543,22 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         queue.push({ workflowControl: 'stop-loop' });
         void drain();
       } else throw new Error('Ação inválida para o workflow.');
+    },
+    decideWorkflowPlanReview(runId, { action = '', report = '', revisionPrompt = '' } = {}) {
+      if (closing || !workflow || workflow.id !== runId || workflow.status !== 'awaiting-review') {
+        throw new Error('Este workflow não está aguardando revisão de plano.');
+      }
+      if (!canRunWorkflow()) {
+        throw new Error('Aguarde o chat ficar livre para decidir a revisão do plano.');
+      }
+      if (!['approve', 'revise', 'cancel'].includes(action)) {
+        throw new Error('Ação inválida para a revisão do plano.');
+      }
+      if (action === 'revise' && !revisionPrompt.trim()) {
+        throw new Error('Informe os ajustes desejados para revisar o plano.');
+      }
+      queue.push({ workflowControl: 'plan-review', planReviewAction: action, report, revisionPrompt });
+      void drain();
     },
     push(turn, options) {
       const force = options === true || options?.force === true;

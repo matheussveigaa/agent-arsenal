@@ -1,15 +1,124 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CodeFileTarget } from '../../../shared/ipc';
+
+export interface ActiveFileMention {
+  start: number;
+  end: number;
+  query: string;
+}
+
+export type MessageSegment =
+  | { type: 'text'; value: string }
+  | { type: 'mention'; raw: string; path: string };
 
 export type FileMentionSegment =
   | { kind: 'text'; value: string }
   | { kind: 'file'; value: string; candidate: string; target: CodeFileTarget };
 
-export type AtMentionMatch = {
-  start: number;
-  end: number;
-  query: string;
-};
+const BOUNDARY_BEFORE_AT = /[\s(\[{"',;:]/;
+const TOKEN_TERMINATOR = /[\s)\]}",;:]/;
+const CLOSING_PUNCTUATION = /^[)\]}.,;:!?]/;
+const TRAILING_SENTENCE_PUNCTUATION = /[.,;:!?]+$/;
+
+export function findFileMention(text: string, caret: number): ActiveFileMention | null {
+  if (!text || caret < 0 || caret > text.length) return null;
+
+  let index = caret - 1;
+  while (index >= 0) {
+    const ch = text[index];
+    if (ch === '@') {
+      if (index > 0 && !BOUNDARY_BEFORE_AT.test(text[index - 1])) {
+        return null;
+      }
+      const query = text.slice(index + 1, caret);
+      if (/\s/.test(query) || query.includes('@')) return null;
+
+      let end = caret;
+      while (end < text.length && !TOKEN_TERMINATOR.test(text[end])) {
+        end++;
+      }
+      return { start: index, end, query };
+    }
+    if (/\s/.test(ch)) return null;
+    index--;
+  }
+  return null;
+}
+
+export function formatFileMention(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/');
+  return /\s/.test(normalized) ? `@"${normalized}"` : `@${normalized}`;
+}
+
+export function applyFileMention(
+  text: string,
+  mention: ActiveFileMention,
+  filePath: string,
+): { text: string; caret: number } {
+  const formatted = formatFileMention(filePath);
+  const before = text.slice(0, mention.start);
+  const after = text.slice(mention.end);
+  const nextChar = after[0] ?? '';
+
+  if (nextChar === ' ' || nextChar === '\t') {
+    return {
+      text: `${before}${formatted}${after}`,
+      caret: before.length + formatted.length + 1,
+    };
+  }
+  if (CLOSING_PUNCTUATION.test(nextChar)) {
+    return {
+      text: `${before}${formatted}${after}`,
+      caret: before.length + formatted.length,
+    };
+  }
+  return {
+    text: `${before}${formatted} ${after}`,
+    caret: before.length + formatted.length + 1,
+  };
+}
+
+const FILE_MENTION_PATTERN = /@"([^"\r\n]+)"|@((?:[^\s@)\]}",;:]*\/[^\s@)\]}",;:]+)|(?:[^\s@)\]}",;:]+\.[A-Za-z0-9]{1,10}))/g;
+
+export function parseFileMentions(text: string): MessageSegment[] {
+  if (!text || !text.includes('@')) return [{ type: 'text', value: text }];
+
+  const segments: MessageSegment[] = [];
+  let lastIndex = 0;
+  FILE_MENTION_PATTERN.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = FILE_MENTION_PATTERN.exec(text)) !== null) {
+    const start = match.index;
+    if (start > 0 && !BOUNDARY_BEFORE_AT.test(text[start - 1])) {
+      continue;
+    }
+
+    const quotedPath = match[1];
+    const unquotedRaw = match[2];
+    let raw = match[0];
+    let filePath = quotedPath ?? unquotedRaw ?? '';
+
+    if (!quotedPath && unquotedRaw) {
+      const stripped = unquotedRaw.replace(TRAILING_SENTENCE_PUNCTUATION, '');
+      if (!stripped || (!stripped.includes('/') && !/\.[A-Za-z0-9]{1,10}$/.test(stripped))) {
+        continue;
+      }
+      filePath = stripped;
+      raw = `@${stripped}`;
+    }
+
+    if (start > lastIndex) {
+      segments.push({ type: 'text', value: text.slice(lastIndex, start) });
+    }
+    segments.push({ type: 'mention', raw, path: filePath });
+    lastIndex = start + raw.length;
+  }
+
+  if (lastIndex < text.length) {
+    segments.push({ type: 'text', value: text.slice(lastIndex) });
+  }
+  return segments.length ? segments : [{ type: 'text', value: text }];
+}
 
 const URL_PATTERN = /https?:\/\/[^\s<>"'`)\]]+/gi;
 const QUOTED_AT_PATTERN = /(^|[\s([{"'`])(@(?:"[^"\r\n]+"|'[^'\r\n]+'))/g;
@@ -76,7 +185,6 @@ function findCandidateMatches(text: string): RawMatch[] {
     const start = match.index + prefix.length;
     const end = start + token.length;
     if (overlapsRange(start, end, occupied)) continue;
-    // Skip pure version-like numbers such as 1.2 or 0.5.14 unless prefixed with @ or containing slash
     if (!token.startsWith('@') && !token.includes('/') && !token.includes('\\') && /^v?\d+(?:\.\d+)+$/i.test(token)) {
       continue;
     }
@@ -128,16 +236,6 @@ export function segmentFileMentions(
   return segments;
 }
 
-export function detectAtMention(text: string, cursorPos: number): AtMentionMatch | null {
-  if (!text || cursorPos <= 0 || cursorPos > text.length) return null;
-  const before = text.slice(0, cursorPos);
-  const match = before.match(/(?:^|[\s([{"'`])@([^\s@"'`<>()[\]{}]*)$/);
-  if (!match) return null;
-  const query = match[1];
-  const atIndex = cursorPos - query.length - 1;
-  return { start: atIndex, end: cursorPos, query };
-}
-
 export function formatCodeFileTarget(target: CodeFileTarget): string {
   if (!target.line) return target.path;
   if (target.endLine && target.endLine > target.line) {
@@ -147,50 +245,4 @@ export function formatCodeFileTarget(target: CodeFileTarget): string {
     return `${target.path}:${target.line}:${target.column}`;
   }
   return `${target.path}:${target.line}`;
-}
-
-export function useResolvedFileMentions(
-  project: string | null | undefined,
-  candidates: string[],
-  debounceMs = 0,
-): Record<string, CodeFileTarget> {
-  const key = useMemo(() => candidates.join('\0'), [candidates]);
-  const [resolved, setResolved] = useState<Record<string, CodeFileTarget>>({});
-  const requestIdRef = useRef(0);
-
-  useEffect(() => {
-    if (!project || !candidates.length) {
-      setResolved(previous => (Object.keys(previous).length ? {} : previous));
-      return;
-    }
-    const requestId = ++requestIdRef.current;
-    let cancelled = false;
-    const run = () => {
-      if (!window.arsenal?.resolveWorkspaceFiles) return;
-      void window.arsenal.resolveWorkspaceFiles(project, candidates)
-        .then(result => {
-          if (!cancelled && requestId === requestIdRef.current) {
-            setResolved(result || {});
-          }
-        })
-        .catch(() => {
-          if (!cancelled && requestId === requestIdRef.current) {
-            setResolved({});
-          }
-        });
-    };
-    if (debounceMs > 0) {
-      const timer = window.setTimeout(run, debounceMs);
-      return () => {
-        cancelled = true;
-        window.clearTimeout(timer);
-      };
-    }
-    run();
-    return () => {
-      cancelled = true;
-    };
-  }, [project, key, debounceMs]);
-
-  return resolved;
 }

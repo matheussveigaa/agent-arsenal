@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, ArrowRight, Blocks, Bot, CheckCircle2, Clock, Copy, Download,
+  AlertTriangle, ArrowRight, Blocks, Bot, CheckCircle2, ClipboardCheck, Clock, Copy, Download,
   FileText, Flag, GitBranch, GitFork, LoaderCircle, PauseCircle, Play, Plus, Repeat, Save, Search, SkipForward, Trash2, User, X,
 } from 'lucide-react';
 import { levelLabels, useHarnessModelCatalog, type SessionModel } from '../orchestrator/session-models';
@@ -21,10 +21,10 @@ type Provider = 'claude' | 'codex' | 'antigravity';
 type WorkflowHarness = { id: string; name: string; path: string | null };
 type LoopConfig = { maxIterations: number; onLimit: string | null; delaySeconds?: number };
 type Transition = { event: string; target: string | null; parallel?: string[]; waitForSubagents?: boolean; loop?: LoopConfig };
-type Step = { id: string; name: string; kind: 'skill' | 'text'; skill?: SkillRef; text?: string; transitions: Transition[];
+type Step = { id: string; name: string; kind: 'skill' | 'text' | 'plan-review'; skill?: SkillRef; planSource?: 'openspec' | 'markdown'; reviewSkill?: SkillRef; autoRunReviewSkill?: boolean; text?: string; transitions: Transition[];
   execution?: 'orchestrator' | 'subagent'; isolateWorktree?: boolean; models?: Partial<Record<Provider, SessionModel>> };
 export type Workflow = { id: string; name: string; start: string; steps: Step[] };
-export type WorkflowStepRunStatus = 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'paused' | 'interrupted' | 'skipped';
+export type WorkflowStepRunStatus = 'pending' | 'running' | 'waiting' | 'awaiting-review' | 'completed' | 'failed' | 'paused' | 'interrupted' | 'skipped';
 export type WorkflowStepRunState = {
   status: WorkflowStepRunStatus;
   event?: string;
@@ -49,7 +49,7 @@ export type WorkflowRun = {
   activeSteps?: string[];
   activeStepIds?: string[];
   loop?: { current: number; max: number; stopRequested?: boolean; waitingDelaySeconds?: number };
-  status: 'running' | 'paused' | 'interrupted' | 'completed' | 'failed' | 'cancelled';
+  status: 'running' | 'paused' | 'interrupted' | 'awaiting-review' | 'completed' | 'failed' | 'cancelled';
   graph?: WorkflowGraphSnapshot;
   stepStates?: Record<string, WorkflowStepRunState>;
   traversedEdges?: string[];
@@ -145,13 +145,18 @@ function LoopDelayInput({ value, onChange }: { value: number | undefined; onChan
 }
 
 const statusLabels: Record<WorkflowRun['status'], string> = {
-  running: 'Em execução', paused: 'Pausado', interrupted: 'Interrompido', completed: 'Concluído', failed: 'Falhou', cancelled: 'Cancelado',
+  running: 'Em execução', paused: 'Pausado', interrupted: 'Interrompido', 'awaiting-review': 'Aguardando revisão', completed: 'Concluído', failed: 'Falhou', cancelled: 'Cancelado',
 };
-const eventLabels = new Map([['completed', 'Turno concluído'], ['failed', 'Falha no turno']]);
+const eventLabels = new Map([['completed', 'Turno concluído'], ['failed', 'Falha no turno'], ['approved', 'Plano aprovado']]);
 const skillValue = (skill?: SkillRef) => skill ? JSON.stringify([skill.id, skill.scope]) : '';
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
   .replace(/^Error invoking remote method '[^']+': Error: /, '');
-const nextTransitionEvent = (transitions: Transition[]) => {
+const nextTransitionEvent = (transitions: Transition[], kind?: Step['kind']) => {
+  if (kind === 'plan-review') {
+    if (!transitions.some(item => item.event === 'approved')) return 'approved';
+    if (!transitions.some(item => item.event === 'failed')) return 'failed';
+    return '';
+  }
   const hasCompleted = transitions.some(item => item.event === 'completed');
   const hasFailed = transitions.some(item => item.event === 'failed');
   const hasCustom = transitions.some(item => !eventLabels.has(item.event));
@@ -221,6 +226,7 @@ const stepRunStatusLabels: Record<WorkflowStepRunStatus, string> = {
   pending: 'Pendente',
   running: 'Executando',
   waiting: 'Aguardando',
+  'awaiting-review': 'Revisão de plano',
   completed: 'Concluída',
   failed: 'Falhou',
   paused: 'Pausada',
@@ -309,6 +315,11 @@ function WorkflowGraph({ workflow, skills, selected, select, onQuickAdd, canAdd,
   }, [workflow, selected, layout]);
 
   function stepPreview(step: Step): string {
+    if (step.kind === 'plan-review') {
+      return step.planSource === 'markdown'
+        ? 'Plano Markdown · checkpoint de revisão'
+        : 'OpenSpec · checkpoint de revisão';
+    }
     if (step.kind === 'skill') {
       if (!step.skill) return 'Nenhuma skill selecionada';
       const match = skillsByKey.get(skillValue(step.skill));
@@ -320,7 +331,7 @@ function WorkflowGraph({ workflow, skills, selected, select, onQuickAdd, canAdd,
   }
 
   function card(step: Step) {
-    const Icon = step.kind === 'skill' ? Blocks : FileText;
+    const Icon = step.kind === 'plan-review' ? ClipboardCheck : step.kind === 'skill' ? Blocks : FileText;
     const isStart = step.id === workflow.start;
     const isSelected = selected === step.id;
     const isSubagent = step.execution === 'subagent';
@@ -343,6 +354,7 @@ function WorkflowGraph({ workflow, skills, selected, select, onQuickAdd, canAdd,
           {runStatus && runStatus !== 'pending' && <span className={`wf-badge wf-badge-run wf-badge-run-${runStatus}`}>
             {runStatus === 'running' && <LoaderCircle size={10} className="wf-spin"/>}
             {runStatus === 'waiting' && <Clock size={10}/>}
+            {runStatus === 'awaiting-review' && <ClipboardCheck size={10}/>}
             {runStatus === 'completed' && <CheckCircle2 size={10}/>}
             {['failed', 'paused', 'interrupted'].includes(runStatus) && <AlertTriangle size={10}/>}
             {stepRunStatusLabels[runStatus]}
@@ -827,6 +839,8 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                       </button>
                       <button type="button"
                         className={step.execution === 'subagent' ? 'active' : ''}
+                        disabled={step.kind === 'plan-review'}
+                        title={step.kind === 'plan-review' ? 'Etapas de planejamento e revisão executam no orquestrador' : undefined}
                         onClick={() => updateStep({ execution: 'subagent' })}>
                         <Bot size={13}/> Subagente
                       </button>
@@ -838,13 +852,26 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                     <div className="workflow-segmented" role="group" aria-label="Tipo de ação">
                       <button type="button"
                         className={step.kind === 'text' ? 'active' : ''}
-                        onClick={() => updateStep({ kind: 'text' })}>
+                        onClick={() => updateStep({ kind: 'text', planSource: undefined, reviewSkill: undefined, autoRunReviewSkill: undefined })}>
                         <FileText size={13}/> Texto
                       </button>
                       <button type="button"
                         className={step.kind === 'skill' ? 'active' : ''}
-                        onClick={() => updateStep({ kind: 'skill' })}>
+                        onClick={() => updateStep({ kind: 'skill', planSource: undefined, reviewSkill: undefined, autoRunReviewSkill: undefined })}>
                         <Blocks size={13}/> Skill
+                      </button>
+                      <button type="button"
+                        className={step.kind === 'plan-review' ? 'active' : ''}
+                        disabled={isReferencedAsParallel}
+                        title={isReferencedAsParallel ? 'Etapas em paralelo precisam executar como Subagente' : 'Gera plano/OpenSpec e pausa no checkpoint interativo de revisão'}
+                        onClick={() => updateStep({
+                          kind: 'plan-review',
+                          planSource: step.planSource ?? 'openspec',
+                          execution: 'orchestrator',
+                          isolateWorktree: undefined,
+                          transitions: step.transitions.map(t => (t.event === 'completed' ? { ...t, event: 'approved' } : t)),
+                        })}>
+                        <ClipboardCheck size={13}/> Plano / Spec
                       </button>
                     </div>
                   </div>
@@ -862,7 +889,57 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
               </div>
 
               <div className="workflow-section">
-                {step.kind === 'text' ? <label>
+                {step.kind === 'plan-review' ? <div className="workflow-skill-picker">
+                  <label>Formato do planejamento
+                    <select value={step.planSource ?? 'openspec'} onChange={event => updateStep({ planSource: event.target.value as 'openspec' | 'markdown' })}>
+                      <option value="openspec">OpenSpec (proposal.md, design.md, tasks.md)</option>
+                      <option value="markdown">Plano estruturado em Markdown no chat</option>
+                    </select>
+                  </label>
+                  <label style={{ marginTop: 8 }}>Skill padrão de 2º review (opcional)
+                    <select value={skillValue(step.reviewSkill)} onChange={event => {
+                      const picked = usableSkills.find(skill => skillValue(skill) === event.target.value);
+                      updateStep({
+                        reviewSkill: picked ? { id: picked.id, scope: picked.scope } : undefined,
+                        autoRunReviewSkill: picked ? step.autoRunReviewSkill : undefined,
+                      });
+                    }}>
+                      <option value="">Nenhuma (escolher na hora da revisão)</option>
+                      {step.reviewSkill && !usableSkills.some(skill => skillValue(skill) === skillValue(step.reviewSkill)) && (
+                        <option value={skillValue(step.reviewSkill)}>{step.reviewSkill.id} · indisponível neste projeto</option>
+                      )}
+                      {builtinSkills.length > 0 && <optgroup label="Padrão do Agent Arsenal">
+                        {builtinSkills.map(skill => <option value={skillValue(skill)} key={skillValue(skill)}>{skill.name}</option>)}
+                      </optgroup>}
+                      {globalSkills.length > 0 && <optgroup label="Globais / GitHub (externas)">
+                        {globalSkills.map(skill => <option value={skillValue(skill)} key={skillValue(skill)}>{skill.name} · global</option>)}
+                      </optgroup>}
+                      {projectSkills.length > 0 && <optgroup label="Projeto atual (externas)">
+                        {projectSkills.map(skill => <option value={skillValue(skill)} key={skillValue(skill)}>{skill.name} · projeto</option>)}
+                      </optgroup>}
+                      {otherSkills.length > 0 && <optgroup label="Outras skills">
+                        {otherSkills.map(skill => <option value={skillValue(skill)} key={skillValue(skill)}>{skill.name} · {skill.scope}</option>)}
+                      </optgroup>}
+                    </select>
+                  </label>
+                  {step.reviewSkill && <label className="orchestrator-mode" style={{ marginTop: 6 }}>
+                    <span className="orchestrator-mode-label">Executar 2º review automaticamente ao entrar em revisão</span>
+                    <input type="checkbox" checked={Boolean(step.autoRunReviewSkill)}
+                      onChange={event => updateStep({ autoRunReviewSkill: event.target.checked || undefined })}/>
+                  </label>}
+                  <label style={{ marginTop: 8 }}>
+                    <span className="workflow-label-row">
+                      <span>Instruções adicionais (opcional)</span>
+                      <span className="workflow-char-count">{(step.text ?? '').length.toLocaleString('pt-BR')} / 10.000</span>
+                    </span>
+                    <textarea rows={4} maxLength={10000} placeholder="Opcional: critérios de arquitetura, restrições ou foco da especificação…"
+                      value={step.text ?? ''} onChange={event => updateStep({ text: event.target.value })}/>
+                  </label>
+                  <p className="hint" style={{ marginTop: 6 }}>
+                    Ao concluir o planejamento, o workflow pausa automaticamente no checkpoint interativo de revisão (Desktop e Telegram).
+                    Se você solicitar ajustes, o agente revisa o plano na mesma etapa; ao aprovar, o workflow avança levando as tarefas aprovadas para as próximas etapas.
+                  </p>
+                </div> : step.kind === 'text' ? <label>
                   <span className="workflow-label-row">
                     <span>Instruções da etapa</span>
                     <span className="workflow-char-count">{(step.text ?? '').length.toLocaleString('pt-BR')} / 10.000</span>
@@ -905,7 +982,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                     title={step.transitions.some(item => item.event === 'completed') && step.transitions.some(item => item.event === 'failed')
                       ? 'Esta etapa já possui conexões para Turno concluído e Falha no turno. Para vários destinos no mesmo gatilho, use Subagentes em paralelo.' : undefined}
                     onClick={() => updateStep({ transitions: [...step.transitions, {
-                      event: nextTransitionEvent(step.transitions), target: null,
+                      event: nextTransitionEvent(step.transitions, step.kind), target: null,
                     }] })}><Plus size={14}/> Adicionar conexão</button>
                 </div>
 
@@ -925,9 +1002,18 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                       <div className="workflow-transition-main">
                         <label>Quando<select value={eventLabels.has(transition.event) ? transition.event : 'custom'}
                           onChange={event => updateTransition(index, { event: event.target.value === 'custom' ? '' : event.target.value })}>
-                          <option value="completed" disabled={hasOtherCompleted || hasOtherCustom}>Turno concluído</option>
-                          <option value="failed" disabled={hasOtherFailed}>Falha no turno</option>
-                          <option value="custom" disabled={hasOtherCompleted}>Resultado do agente</option>
+                          {step.kind === 'plan-review' ? (
+                            <>
+                              <option value="approved" disabled={others.some(item => item.event === 'approved')}>Plano aprovado</option>
+                              <option value="failed" disabled={hasOtherFailed}>Falha no turno</option>
+                            </>
+                          ) : (
+                            <>
+                              <option value="completed" disabled={hasOtherCompleted || hasOtherCustom}>Turno concluído</option>
+                              <option value="failed" disabled={hasOtherFailed}>Falha no turno</option>
+                              <option value="custom" disabled={hasOtherCompleted}>Resultado do agente</option>
+                            </>
+                          )}
                         </select></label>
                         {!eventLabels.has(transition.event) && <label>Resultado<input maxLength={40} placeholder="revisao-aprovada"
                           value={transition.event} onChange={event => updateTransition(index, { event: event.target.value })}/></label>}
@@ -1300,16 +1386,18 @@ export function WorkflowRunModal({
   </div>;
 }
 
-export function WorkflowStatus({ sessionId, run, editable, onOpenVisual }: {
+export function WorkflowStatus({ sessionId, run, editable, onOpenVisual, onOpenPlanReview }: {
   sessionId: string;
   run: WorkflowRun;
   editable: boolean;
   onOpenVisual?: () => void;
+  onOpenPlanReview?: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const resumable = ['paused', 'failed', 'interrupted'].includes(run.status);
+  const awaitingReview = run.status === 'awaiting-review';
   const runningLoop = run.status === 'running' && Boolean(run.loop);
   async function control(action: 'resume' | 'cancel' | 'stop-loop') {
     if (action === 'resume' && run.uncertain && !confirming) { setConfirming(true); return; }
@@ -1337,8 +1425,9 @@ export function WorkflowStatus({ sessionId, run, editable, onOpenVisual }: {
       </button>}
     </div>
     {run.event && <p>{run.event}</p>}
-    {editable && (resumable || runningLoop) && <div className="workflow-chat-controls">
+    {editable && (resumable || awaitingReview || runningLoop) && <div className="workflow-chat-controls">
       {confirming && <p>O resultado da etapa ficou incerto. Verifique os efeitos da tentativa anterior antes de repeti-la.</p>}
+      {awaitingReview && onOpenPlanReview && <button type="button" className="approval-allow" disabled={working} onClick={onOpenPlanReview}><ClipboardCheck size={13}/> Revisar plano</button>}
       {resumable && <button type="button" className="context-action" disabled={working} onClick={() => void control('resume')}>{confirming ? 'Confirmar repetição' : 'Retomar etapa'}</button>}
       {run.loop && !confirming && <button type="button" className="context-action" disabled={working || Boolean(run.loop.stopRequested)} onClick={() => void control('stop-loop')}>{run.loop.stopRequested ? 'Encerrando loop…' : 'Encerrar loop'}</button>}
       <button type="button" className="context-action" disabled={working} onClick={() => confirming ? setConfirming(false) : void control('cancel')}>{confirming ? 'Voltar' : 'Cancelar workflow'}</button>

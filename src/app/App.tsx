@@ -19,8 +19,9 @@ import { TelegramSettings } from '../features/telegram/telegram-settings';
 import { TelemetryView } from '../features/telemetry/telemetry';
 import { CodeViewer, type CodeFileRequest, type GitOriginalResult, type WorkspaceDirResult, type WorkspaceEntry, type WorkspaceFileResult } from '../features/code-viewer/code-viewer';
 import { SessionWorktreeBar, WorktreesManagerModal } from '../features/worktrees/worktrees';
+import { PlanReviewModal } from '../features/plan-review/plan-review';
 import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../shared/ui/ui';
-import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, Skill, Snapshot, WorktreeInspection } from '../../shared/ipc';
+import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, PlanReview, Skill, Snapshot, WorktreeInspection } from '../../shared/ipc';
 
 declare global {
   interface Window {
@@ -51,6 +52,25 @@ export function App() {
   const [workflowLoadError, setWorkflowLoadError] = useState('');
   const [workflowSelections, setWorkflowSelections] = useState<Record<string, string | undefined>>({});
   const [workflowModal, setWorkflowModal] = useState<{ sessionId: string; workflowId?: string } | null>(null);
+  const [planReviewModal, setPlanReviewModal] = useState<{ sessionId: string; project: string; contextId: string; review: PlanReview } | null>(null);
+  const autoOpenedReviewIds = useRef<Set<string>>(new Set());
+  useEffect(() => window.arsenal.onEvent(event => {
+    if (event.type !== 'plan-review-updated' || !event.id) return;
+    const review = event.planReview ?? null;
+    setPlanReviewModal(previous => {
+      if (previous && previous.sessionId === event.id) {
+        if (!review || review.status !== 'pending') return null;
+        return { ...previous, review };
+      }
+      return previous;
+    });
+    if (review && review.source === 'workflow' && review.status === 'pending' && !autoOpenedReviewIds.current.has(review.id)) {
+      autoOpenedReviewIds.current.add(review.id);
+      if (event.project && event.contextId) {
+        setPlanReviewModal({ sessionId: event.id, project: event.project, contextId: event.contextId, review });
+      }
+    }
+  }), []);
   useEffect(() => { void window.arsenal.listWorkflows().then(setWorkflows).catch(error => setWorkflowLoadError(String(error))); }, []);
   const { driver, selectDriver: setDriver, preference, savePreference } = useSessionDefaults();
   const [sessions, setSessions] = useState<Session[]>([]); const [active, setActive] = useState(''); const [prompt, setPrompt] = useState(''); const [subagent, setSubagent] = useState(false); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notices, setNotices] = useState<Record<string, boolean>>({});
@@ -684,7 +704,21 @@ export function App() {
   {page === 'telemetry' && <TelemetryView/>}
   {page === 'workflows' && <WorkflowEditor workflows={workflows} skills={snapshot.skills} setWorkflows={setWorkflows}
     loadError={workflowLoadError} workspace={snapshot.project} harnesses={snapshot.harnesses}/>}
-  {page === 'specs' && <Specifications key={snapshot.project ?? ''} workspace={snapshot.project} emptyContent={
+  {page === 'specs' && <Specifications key={snapshot.project ?? ''} workspace={snapshot.project}
+    hasActiveSession={Boolean((current?.integrated && !current.archived && current.exitCode === undefined) ? current : orchestrators.find(s => s.integrated && !s.archived && s.exitCode === undefined))}
+    onReviewChange={changeName => {
+      const targetSession = (current?.integrated && !current.archived && current.exitCode === undefined)
+        ? current
+        : orchestrators.find(s => s.integrated && !s.archived && s.exitCode === undefined);
+      if (!targetSession) return;
+      void window.arsenal.openPlanReview(targetSession.project, targetSession.contextId, targetSession.id, {
+        source: 'openspec',
+        changeName,
+      }).then(review => {
+        setPlanReviewModal({ sessionId: targetSession.id, project: targetSession.project, contextId: targetSession.contextId, review });
+      }).catch(failure => setError(failure instanceof Error ? failure.message : String(failure)));
+    }}
+    emptyContent={
     <EmptyState title="OpenSpec Brownfield" action={!snapshot.openspecPath && <button type="button"
       className="primary ui-compact" disabled={initializing} aria-busy={initializing} onClick={() => void initializeOpenSpec()}>
       {initializing ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {initializing ? 'Inicializando…' : 'Inicializar OpenSpec'}
@@ -841,6 +875,28 @@ export function App() {
         panel={chatPanel?.id === current.id ? chatPanel.panel : undefined} closePanel={() => setChatPanel(undefined)}
         onOpenWorkflowVisual={() => setWorkflowModal({ sessionId: current.id })}
         onOpenCodeFile={openCodeFile}
+        onReviewMessage={text => {
+          void window.arsenal.openPlanReview(current.project, current.contextId, current.id, {
+            source: 'chat',
+            markdown: text,
+          }).then(review => {
+            setPlanReviewModal({ sessionId: current.id, project: current.project, contextId: current.contextId, review });
+          }).catch(failure => setError(failure instanceof Error ? failure.message : String(failure)));
+        }}
+        onOpenPlanReview={() => {
+          const review = chat?.conversation?.planReview;
+          if (review) {
+            setPlanReviewModal({ sessionId: current.id, project: current.project, contextId: current.contextId, review });
+          } else {
+            void window.arsenal.getPlanReview(current.project, current.contextId, current.id).then(loaded => {
+              if (loaded) setPlanReviewModal({ sessionId: current.id, project: current.project, contextId: current.contextId, review: loaded });
+            }).catch(failure => setError(failure instanceof Error ? failure.message : String(failure)));
+          }
+        }}
+        onQuickApprovePlanReview={() => {
+          void window.arsenal.decidePlanReview(current.project, current.contextId, current.id, { decision: 'approve' })
+            .catch(failure => setError(failure instanceof Error ? failure.message : String(failure)));
+        }}
         resumable={resumable} resume={id => {
           const session = resumable.find(item => item.id === id);
           if (!session || busy) return;
@@ -917,5 +973,16 @@ export function App() {
     })()}
   </section>
   )}</TerminalLayout>
+  {planReviewModal && (
+    <PlanReviewModal
+      review={planReviewModal.review}
+      project={planReviewModal.project}
+      contextId={planReviewModal.contextId}
+      sessionId={planReviewModal.sessionId}
+      skills={snapshot.skills}
+      onClose={() => setPlanReviewModal(null)}
+      onUpdated={next => setPlanReviewModal(previous => (previous ? { ...previous, review: next } : null))}
+    />
+  )}
   </div></main></div>;
 }

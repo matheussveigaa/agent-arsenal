@@ -576,6 +576,53 @@ function formatApprovalMessage(approval) {
   return lines.join('\n\n');
 }
 
+function formatPlanReviewMessage(review) {
+  if (!review) return '📋 <b>Revisão de plano</b>';
+  const statusLabels = {
+    pending: '⏳ Aguardando revisão',
+    approved: '✅ Plano aprovado',
+    'changes-requested': '✏️ Ajustes solicitados',
+    cancelled: '❌ Revisão cancelada',
+  };
+  const sourceLabels = {
+    workflow: 'Workflow',
+    openspec: 'OpenSpec',
+    chat: 'Chat',
+  };
+  const docs = Array.isArray(review.documents) ? review.documents : [];
+  let totalTasks = 0;
+  let approvedTasks = 0;
+  let rejectedTasks = 0;
+  for (const doc of docs) {
+    for (const task of doc.tasks ?? []) {
+      totalTasks += 1;
+      const st = review.taskApprovals?.[task.id] ?? 'pending';
+      if (st === 'approved') approvedTasks += 1;
+      else if (st === 'rejected') rejectedTasks += 1;
+    }
+  }
+  const lines = [
+    `📋 <b>${escapeHtml(review.title || 'Revisão de plano')}</b> (Rodada ${review.revision || 1})`,
+    `Status: <b>${statusLabels[review.status] || escapeHtml(review.status)}</b>${review.decidedBy ? ` (${review.decidedBy === 'telegram' ? 'Telegram' : 'Desktop'})` : ''}`,
+    `Origem: ${sourceLabels[review.source] || escapeHtml(review.source || 'Chat')}${review.openspecChange?.changeName ? ` · <code>${escapeHtml(review.openspecChange.changeName)}</code>` : ''}`,
+  ];
+  if (docs.length) {
+    lines.push(`Documentos: ${docs.map(doc => `<code>${escapeHtml(doc.name)}</code>`).join(', ')}`);
+  }
+  if (totalTasks > 0) {
+    lines.push(`Tarefas: <b>${approvedTasks}/${totalTasks}</b> aprovadas${rejectedTasks ? ` · ${rejectedTasks} rejeitadas` : ''}`);
+  }
+  if (review.comments?.length) {
+    lines.push(`Anotações: <b>${review.comments.length}</b> comentário(s)`);
+  }
+  const previewSource = docs[0]?.content ? String(docs[0].content).trim() : '';
+  if (previewSource) {
+    const snippet = previewSource.length > 900 ? `${previewSource.slice(0, 900)}…` : previewSource;
+    lines.push(`<pre><code>${escapeHtml(snippet)}</code></pre>`);
+  }
+  return lines.join('\n\n');
+}
+
 function parseAutoApprovalNotice(text) {
   const source = String(text ?? '').trim();
   if (!source) return null;
@@ -872,6 +919,7 @@ module.exports = {
   formatStreamingPreviewHtml,
   formatPreviewText,
   formatApprovalMessage,
+  formatPlanReviewMessage,
   parseAutoApprovalNotice,
   formatAutoApprovalSummary,
   normalizeQuestionPrompts,

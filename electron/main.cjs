@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const pty = require('node-pty');
 const chokidar = require('chokidar');
-const { createDrivers, antigravityQuotaArgs, claudeQuotaArgs } = require('./providers/registry.cjs');
+const { createDrivers, approvalAdapter, antigravityQuotaArgs, claudeQuotaArgs } = require('./providers/registry.cjs');
 const { trackAntigravityTerminal } = require('./providers/antigravity/terminal.cjs');
 const { SkillRegistry } = require('./services/registry.cjs');
 const { resolveSkills, buildSkillRequest } = require('./services/session-skills.cjs');
@@ -283,6 +283,40 @@ registerContextsIpc(ipcMain, {
 
 registerWorkflowsIpc(ipcMain, { workflowStore, dialog, getWindow: () => window });
 
+async function runSkillReviewWorker({ driverId, cwd, prompt, configuration = /** @type {any} */ ({}) }) {
+  const driver = Object.hasOwn(drivers, driverId) ? drivers[driverId] : null;
+  if (!driver) throw new Error('Provedor não encontrado para o 2º review.');
+  const binary = await driver.detectBinaryPath().catch(() => null);
+  if (!binary) throw new Error(`${driver.displayName} não está instalado neste ambiente.`);
+  let command = binary;
+  let prefix = [];
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
+    const shim = await driver.getNpmShimInvocation(binary, []);
+    command = shim.command;
+    prefix = shim.commandArgs;
+  }
+  const freshId = driver.id === 'claude' ? crypto.randomUUID() : undefined;
+  const baseArgs = driver.reportOnlyArgs(driver.getPromptArgs(prompt, freshId));
+  const modelOptions = { model: configuration?.model, effort: configuration?.effort };
+  const configured = configuredArgs(baseArgs, driver.id, modelOptions);
+  const adapter = approvalAdapter(driver.id, {
+    args: configured,
+    cwd,
+    configuration,
+    prompt,
+    reportOnlyArgs: args => driver.reportOnlyArgs(args),
+  });
+  const providerArgs = adapter?.args ?? configured;
+  return new Promise(resolve => {
+    const worker = startWorker(command, [...prefix, ...providerArgs], cwd, driver, adapter, commandApprovals, undefined, () => false);
+    const timeout = setTimeout(() => { worker.kill(); }, 180000);
+    worker.onExit(result => {
+      clearTimeout(timeout);
+      resolve(result);
+    });
+  });
+}
+
 controller = createSessionController({
   sessions,
   drivers,
@@ -292,6 +326,7 @@ controller = createSessionController({
   telemetryHistory,
   activeMemoryRuns,
   deletingSessions,
+  runSkillReviewWorker,
   getProject: () => project,
   selectedMemory,
   activateProject,
@@ -425,6 +460,11 @@ ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId, se
   await controller.sendPrompt(id, text, attachments, workflowId, selections, options);
 });
 ipcMain.handle('session:workflow', (_, id, runId, action, confirmed) => controller.controlWorkflow(id, runId, action, confirmed));
+ipcMain.handle('plan-review:get', (_, expected, contextId, id) => controller.getPlanReview(expected, contextId, id));
+ipcMain.handle('plan-review:open', (_, expected, contextId, id, payload) => controller.openPlanReview(expected, contextId, id, payload));
+ipcMain.handle('plan-review:update', (_, expected, contextId, id, action) => controller.updatePlanReview(expected, contextId, id, action));
+ipcMain.handle('plan-review:run-skill', (_, expected, contextId, id, options) => controller.runPlanSkillReview(expected, contextId, id, options));
+ipcMain.handle('plan-review:decide', (_, expected, contextId, id, options) => controller.decidePlanReview(expected, contextId, id, options));
 ipcMain.handle('session:interrupt', (_, id) => controller.interrupt(id));
 async function prepareSessionTransfer(session, id) {
   const { contextStorage: storage, contextId } = session;
@@ -629,6 +669,17 @@ async function launchSession(options, directory, contextStorage, restore, workfl
         ? startOrchestrator({ command, prefix: commandArgs, cwd: workingDirectory, driver,
           configuration, nativeId: nativeResume ? savedIdentity : undefined, newIdentity, commandApprovals, usage,
           workflow, saveWorkflow: run.workflow, cavemanMode,
+          onPlanReviewReady: ({ run: wfRun, step, report }) => controller.openPlanReview(directory, contextId, id, {
+            source: 'workflow',
+            title: `${wfRun.name} · ${step?.name || 'Planejamento'}`,
+            workflowRunId: wfRun.id,
+            workflowStepId: step?.id ?? wfRun.stepId,
+            workflowStepName: step?.name,
+            planSource: step?.planSource ?? 'openspec',
+            defaultReviewSkill: step?.reviewSkill,
+            autoRunReviewSkill: Boolean(step?.autoRunReviewSkill),
+            markdown: report,
+          }),
           loadSkills: () => registry.load(directory),
           launchChatChild: child => withMemory(contextStorage, async () => {
             const session = await launchSession({ ...child.configuration, driver: child.driver, mode: 'background-subagent',
@@ -679,7 +730,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
     handoffQueue: integrated ? new Set() : undefined,
     conversation: integrated || background ? conversationLog(previousConversation) : undefined,
     name: driver.displayName, driver: driver.id, task: (task || previousTask || '').slice(0, 500), finished: new Promise(resolve => { resolveFinished = resolve; }),
-    title, saveTitle: run.title,
+    title, saveTitle: run.title, savePlanReview: run.planReview,
     saveModel: (settings, nativeId) => run.model(settings, nativeId, record.conversation.history().slice()),
     invocation: { command, prefix: isShim ? commandArgs.slice(0, 1) : [] },
     async saveProvider(target, settings, nativeId, usage, effective) {
