@@ -386,8 +386,9 @@ async function checkOpenableWorkspaceFile(projectRoot, targetPath) {
   } catch {
     return null;
   }
-  const candidate = path.resolve(realRoot, targetPath.trim());
-  if (!isInsideRoot(realRoot, candidate)) return null;
+  const trimmed = targetPath.trim();
+  const candidate = path.resolve(realRoot, trimmed);
+  if (!path.isAbsolute(trimmed) && !isInsideRoot(realRoot, candidate)) return null;
   let realTarget;
   try {
     realTarget = await fs.realpath(candidate);
