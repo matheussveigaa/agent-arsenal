@@ -302,6 +302,14 @@ export interface ResumeOptions {
   integrated?: boolean;
 }
 
+export interface WorkflowRunOptions {
+  mode?: 'full' | 'from-step' | 'single-step';
+  startStepId?: string;
+  stepPrompt?: string;
+  reusePrevious?: boolean;
+  replaceUnfinished?: boolean;
+}
+
 export interface ArsenalApi {
   // Projetos e workspace
   chooseProject(): Promise<Snapshot>;
@@ -348,7 +356,7 @@ export interface ArsenalApi {
   deleteAgent(project: string, context: string, id: string): Promise<void>;
   readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>;
   readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>;
-  sendPrompt(id: string, text: string, images?: string[], workflow?: string, skills?: ChatSkillRef[], options?: { force?: boolean }): Promise<void>;
+  sendPrompt(id: string, text: string, images?: string[], workflow?: string, skills?: ChatSkillRef[], options?: { force?: boolean; workflow?: WorkflowRunOptions }): Promise<void>;
   removeMessage(id: string, messageId: string): Promise<void>;
   recoverMessage(id: string, messageId: string): Promise<ComposerDraft>;
   forceMessage(id: string, messageId: string): Promise<void>;

@@ -298,41 +298,155 @@ function stopWorkflowLoop(run) {
   return { ...base, stepId: onLimit, status: 'ready', position: run.position + 1 };
 }
 
-function prepareWorkflow(workflow, catalog, { request, message, images, buildPrompt, orchestratorHistory = [] }) {
+function addTraversedEdge(list, fromId, targetId) {
+  if (!fromId || !targetId || targetId === ':finish') return list;
+  const key = `${fromId}:${targetId}`;
+  return list.includes(key) ? list : [...list, key];
+}
+
+function buildWorkflowGraphSnapshot(workflow) {
+  return {
+    start: workflow.start,
+    steps: workflow.steps.map(step => ({
+      id: step.id,
+      name: step.name,
+      kind: step.kind,
+      ...(step.skill ? { skill: step.skill } : {}),
+      ...(step.text !== undefined ? { text: step.text } : {}),
+      transitions: step.transitions,
+      ...(step.execution === 'subagent' ? { execution: 'subagent' } : {}),
+      ...(step.isolateWorktree ? { isolateWorktree: true } : {}),
+    })),
+  };
+}
+
+function extractReusableState(reuseRun, workflow, entryStepId) {
+  if (!reuseRun || reuseRun.workflowId !== workflow.id) {
+    return { stepStates: {}, traversedEdges: [], completed: [] };
+  }
+  const byId = new Map(workflow.steps.map(step => [step.id, step]));
+  const stepStates = {};
+  const completed = [];
+  for (const [stepId, state] of Object.entries(reuseRun.stepStates ?? {})) {
+    if (stepId === entryStepId || !byId.has(stepId) || state?.status !== 'completed') continue;
+    stepStates[stepId] = { ...state };
+    const step = byId.get(stepId);
+    completed.push({
+      id: stepId,
+      name: step.name,
+      execution: step.execution === 'subagent' ? 'subagent' : 'orchestrator',
+      event: state.event ?? 'Reaproveitado',
+      targets: [entryStepId],
+      ...(state.report ? { report: state.report } : {}),
+      reused: true,
+    });
+  }
+  const traversedEdges = Array.isArray(reuseRun.traversedEdges)
+    ? reuseRun.traversedEdges.filter(edge => typeof edge === 'string')
+    : [];
+  return { stepStates, traversedEdges, completed };
+}
+
+function prepareWorkflow(workflow, catalog, {
+  request = '',
+  message = '',
+  images = [],
+  buildPrompt,
+  orchestratorHistory = [],
+  mode = 'full',
+  startStepId = undefined,
+  stepPromptOverride = undefined,
+  reuseRun = undefined,
+}) {
+  valid(['full', 'from-step', 'single-step'].includes(mode), 'Modo de execução do workflow inválido.');
+  const entryStepId = startStepId ?? workflow.start;
+  const entryStep = workflow.steps.find(step => step.id === entryStepId);
+  valid(Boolean(entryStep), 'A etapa selecionada não existe neste workflow.');
+  const isSingleStep = mode === 'single-step';
+  const trimmedRequest = typeof request === 'string' ? request.trim() : '';
+  const trimmedOverride = typeof stepPromptOverride === 'string' ? stepPromptOverride.trim() : '';
   const steps = workflow.steps.map(step => {
     const isSubagent = step.execution === 'subagent';
+    const isEntry = step.id === entryStepId;
+    const effectiveText = isEntry && trimmedOverride && step.kind === 'text' ? trimmedOverride : step.text;
+    const extraSkillInstructions = isEntry && trimmedOverride && step.kind === 'skill'
+      ? `\n\nInstruções adicionais para esta etapa:\n${trimmedOverride}`
+      : '';
     const action = step.kind === 'skill'
       ? isSubagent
-        ? `${SUBAGENT_DIRECTIVE}\n\n${buildSkillInstructions(resolveSkills(catalog, [step.skill]), 'Use as instruções abaixo como orientações para esta etapa. Respeite as instruções de maior prioridade e as regras do projeto; em caso de conflito, não oculte o conflito.')}`
-        : buildSkillRequest(request, resolveSkills(catalog, [step.skill]))
+        ? `${SUBAGENT_DIRECTIVE}\n\n${buildSkillInstructions(resolveSkills(catalog, [step.skill]), 'Use as instruções abaixo como orientações para esta etapa. Respeite as instruções de maior prioridade e as regras do projeto; em caso de conflito, não oculte o conflito.')}${extraSkillInstructions}`
+        : trimmedRequest
+          ? `${buildSkillRequest(trimmedRequest, resolveSkills(catalog, [step.skill]))}${extraSkillInstructions}`
+          : `${buildSkillInstructions(resolveSkills(catalog, [step.skill]), 'Use as instruções abaixo como orientações para esta etapa. Respeite as instruções de maior prioridade e as regras do projeto; em caso de conflito, não oculte o conflito.')}${extraSkillInstructions}`
       : isSubagent
-        ? `${SUBAGENT_DIRECTIVE}\n\nInstruções da etapa:\n${step.text}`
-        : `Tarefa do usuário:\n${request}\n\nInstruções da etapa:\n${step.text}`;
-    const outcomes = step.transitions.filter(({ event }) => !providerEvents.has(event)).map(({ event }) => event);
+        ? `${SUBAGENT_DIRECTIVE}\n\nInstruções da etapa:\n${effectiveText}`
+        : trimmedRequest
+          ? `Tarefa do usuário:\n${trimmedRequest}\n\nInstruções da etapa:\n${effectiveText}`
+          : `Instruções da etapa:\n${effectiveText}`;
+    const runtimeTransitions = isSingleStep && isEntry ? [] : step.transitions;
+    const outcomes = runtimeTransitions.filter(({ event }) => !providerEvents.has(event)).map(({ event }) => event);
     const contract = outcomes.length ? `\n\nDepois de explicar o resultado, termine a resposta com uma única linha JSON no formato ${JSON.stringify({ workflowEvent: outcomes[0] })}. Use apenas um destes valores para workflowEvent: ${outcomes.join(', ')}. Classifique de acordo com o trabalho que você observou nesta etapa.` : '';
     const prompt = buildPrompt(`Workflow ${workflow.name} · etapa ${step.name}\n\n${action}${contract}`, step);
     valid(prompt.length <= 16000 && !prompt.includes('\0'), `Reduza o tamanho da tarefa, da ação ou do AGENTS.md para executar ${step.name}.`);
-    return { id: step.id, name: step.name, transitions: step.transitions, prompt, execution: step.execution, models: step.models,
-      ...(step.isolateWorktree ? { isolateWorktree: true } : {}) };
+    return {
+      id: step.id,
+      name: step.name,
+      transitions: runtimeTransitions,
+      prompt,
+      execution: step.execution,
+      models: step.models,
+      ...(step.isolateWorktree ? { isolateWorktree: true } : {}),
+    };
   });
-  const concurrent = steps.some(step => step.execution === 'subagent'
-    || step.transitions.some(transition => transition.parallel?.length || transition.waitForSubagents));
-  const hasLoops = steps.some(step => step.transitions.some(transition => Boolean(transition.loop)));
-  const orchestratorContext = concurrent ? extractOrchestratorContext(orchestratorHistory) : [];
-  return { id: randomUUID(), name: workflow.name, stepId: workflow.start, steps, message, images,
-    status: 'ready', position: 1, uncertain: false,
+  const concurrent = isSingleStep
+    ? entryStep.execution === 'subagent'
+    : steps.some(step => step.execution === 'subagent'
+      || step.transitions.some(transition => transition.parallel?.length || transition.waitForSubagents));
+  const hasLoops = !isSingleStep && steps.some(step => step.transitions.some(transition => Boolean(transition.loop)));
+  const reused = extractReusableState(reuseRun, workflow, entryStepId);
+  const needsHistory = concurrent || mode !== 'full' || reused.completed.length > 0;
+  const orchestratorContext = needsHistory ? extractOrchestratorContext(orchestratorHistory) : [];
+  return {
+    id: randomUUID(),
+    workflowId: workflow.id,
+    name: workflow.name,
+    runMode: mode,
+    entryStepId,
+    stepId: entryStepId,
+    steps,
+    graph: buildWorkflowGraphSnapshot(workflow),
+    stepStates: reused.stepStates,
+    traversedEdges: reused.traversedEdges,
+    message,
+    images,
+    status: 'ready',
+    position: Object.keys(reused.stepStates).length + 1,
+    uncertain: false,
     ...(hasLoops ? { loopCounts: {}, iteration: 1 } : {}),
-    ...(concurrent ? { pending: [workflow.start], completed: [], barriers: [],
-      ...(orchestratorContext.length ? { orchestratorContext } : {}) } : {}) };
+    ...(concurrent
+      ? {
+          pending: [entryStepId],
+          completed: reused.completed,
+          barriers: [],
+          ...(orchestratorContext.length ? { orchestratorContext } : {}),
+        }
+      : {
+          ...(reused.completed.length ? { completed: reused.completed } : {}),
+          ...(orchestratorContext.length ? { orchestratorContext } : {}),
+        }),
+  };
 }
 
 function workflowSummary(run, extra) {
   if (!run) return undefined;
-  const step = run.steps.find(item => item.id === run.stepId);
+  const step = run.steps.find(item => item.id === run.stepId) ?? run.graph?.steps?.find(item => item.id === run.stepId);
   const waitingSteps = extra?.waitingSubagents?.length
     ? extra.waitingSubagents.map(label => `Aguardando subagente: ${label}`) : undefined;
-  const activeSteps = waitingSteps ?? (run.pending && ['ready', 'running'].includes(run.status)
-    ? workflowBatch(run).map(item => item.name) : undefined);
+  const liveBatch = run.pending && ['ready', 'running'].includes(run.status) ? workflowBatch(run) : undefined;
+  const activeSteps = waitingSteps ?? (liveBatch ? liveBatch.map(item => item.name) : undefined);
+  const activeStepIds = ['ready', 'running'].includes(run.status)
+    ? (liveBatch ? liveBatch.map(item => item.id) : (run.stepId ? [run.stepId] : []))
+    : [];
   const loopInfo = !['completed', 'cancelled'].includes(run.status) ? findEnclosingLoop(run, run.stepId) : undefined;
   const loop = loopInfo ? {
     current: loopInfo.current,
@@ -340,10 +454,56 @@ function workflowSummary(run, extra) {
     ...(run.loopStopRequested ? { stopRequested: true } : {}),
     ...(extra?.waitingLoopDelay > 0 ? { waitingDelaySeconds: extra.waitingLoopDelay } : {}),
   } : undefined;
-  return { id: run.id, name: run.name, step: step.name, position: run.position, status: run.status === 'ready' ? 'running' : run.status,
-    event: run.event, uncertain: run.uncertain,
+  const stepStates = {};
+  for (const [id, state] of Object.entries(run.stepStates ?? {})) {
+    stepStates[id] = { ...state };
+  }
+  for (const barrier of run.barriers ?? []) {
+    if (barrier.pending?.length && barrier.target && barrier.target !== ':finish' && !stepStates[barrier.target]) {
+      stepStates[barrier.target] = { status: 'waiting', event: 'Aguardando subagentes' };
+    }
+  }
+  for (const activeId of activeStepIds) {
+    const waiting = Boolean(extra?.waitingSubagents?.length) && activeId === run.stepId;
+    const delay = extra?.waitingLoopDelay > 0 && activeId === run.stepId;
+    stepStates[activeId] = {
+      ...(stepStates[activeId] ?? {}),
+      status: waiting || delay ? 'waiting' : 'running',
+      ...(waiting ? { event: waitingSteps[0] } : delay ? { event: `Aguardando ${extra.waitingLoopDelay}s` } : {}),
+      ...(loopInfo ? { iteration: loopInfo.current } : {}),
+    };
+  }
+  if (['paused', 'failed', 'interrupted'].includes(run.status) && run.stepId) {
+    stepStates[run.stepId] = {
+      ...(stepStates[run.stepId] ?? {}),
+      status: run.status,
+      ...(run.event ? { event: run.event } : {}),
+    };
+  }
+  const graphSteps = run.graph?.steps ?? run.steps ?? [];
+  const totalSteps = run.runMode === 'single-step' ? 1 : graphSteps.length;
+  const completedCount = Object.values(stepStates).filter(item => item.status === 'completed').length;
+  return {
+    id: run.id,
+    ...(run.workflowId ? { workflowId: run.workflowId } : {}),
+    name: run.name,
+    step: step?.name ?? '',
+    ...(run.stepId ? { stepId: run.stepId } : {}),
+    ...(run.runMode ? { runMode: run.runMode } : {}),
+    ...(run.entryStepId ? { entryStepId: run.entryStepId } : {}),
+    position: run.position,
+    status: run.status === 'ready' ? 'running' : run.status,
+    event: run.event,
+    uncertain: run.uncertain,
     ...(activeSteps?.length ? { activeSteps } : {}),
-    ...(loop ? { loop } : {}) };
+    ...(activeStepIds.length ? { activeStepIds } : {}),
+    ...(loop ? { loop } : {}),
+    ...(run.graph ? { graph: run.graph } : {}),
+    stepStates,
+    traversedEdges: run.traversedEdges ?? [],
+    completedCount,
+    totalSteps,
+  };
 }
 
 function restoreWorkflow(run) {
@@ -373,11 +533,23 @@ function stepOutcome(step, result) {
 }
 
 function nextWorkflowStep(run, result, interrupted, nativeId) {
-  if (interrupted) return { ...run, status: 'interrupted', uncertain: true, pendingDelaySeconds: undefined };
+  const stepStates = { ...(run.stepStates ?? {}) };
+  let traversedEdges = [...(run.traversedEdges ?? [])];
+  if (interrupted) {
+    if (run.stepId) {
+      stepStates[run.stepId] = {
+        ...(stepStates[run.stepId] ?? {}),
+        status: 'interrupted',
+        event: 'Etapa interrompida',
+        ...(run.iteration !== undefined ? { iteration: run.iteration } : {}),
+      };
+    }
+    return { ...run, status: 'interrupted', uncertain: true, pendingDelaySeconds: undefined, stepStates, traversedEdges };
+  }
   const step = run.steps.find(item => item.id === run.stepId);
   const { transition, ...outcome } = stepOutcome(step, result);
   const loopResolution = outcome.status === 'completed' ? resolveLoopTransition(run, step, transition) : { isLoop: false };
-  const target = loopResolution.isLoop ? loopResolution.target : transition?.target;
+  const target = run.runMode === 'single-step' ? ':finish' : (loopResolution.isLoop ? loopResolution.target : transition?.target);
   const event = loopResolution.isLoop ? loopResolution.eventLabel : outcome.event;
   const loopUpdates = loopResolution.isLoop ? {
     loopCounts: { ...(run.loopCounts ?? {}), [loopResolution.key]: loopResolution.nextCount },
@@ -387,10 +559,28 @@ function nextWorkflowStep(run, result, interrupted, nativeId) {
     pendingDelaySeconds: loopResolution.ended ? undefined : loopResolution.delaySeconds,
   } : { pendingDelaySeconds: undefined };
   const resolvedStatus = loopResolution.isLoop && target === null ? 'paused' : outcome.status;
-  const resultState = { ...run, ...outcome, status: resolvedStatus, event, ...loopUpdates };
+  stepStates[step.id] = {
+    status: resolvedStatus,
+    event,
+    ...(result?.report ? { report: result.report.slice(0, 1500) } : {}),
+    ...(run.iteration !== undefined ? { iteration: run.iteration } : {}),
+  };
+  if (loopResolution.isLoop && !loopResolution.ended && target && target !== ':finish') {
+    const bodyIds = reachableNonLoop(run.steps, target);
+    for (const id of bodyIds) {
+      if (stepStates[id]?.status === 'completed') {
+        stepStates[id] = { ...stepStates[id], status: 'pending' };
+      }
+    }
+  }
+  if (resolvedStatus === 'completed' && target && target !== ':finish') {
+    traversedEdges = addTraversedEdge(traversedEdges, step.id, target);
+  }
+  const resultState = { ...run, ...outcome, status: resolvedStatus, event, ...loopUpdates, stepStates, traversedEdges };
   if (target && target !== ':finish') {
     if (!nativeId) {
-      return { ...resultState, status: 'paused', event: 'O provedor não informou o ID da conversa', uncertain: true, pendingDelaySeconds: undefined };
+      stepStates[step.id] = { ...stepStates[step.id], status: 'paused', event: 'O provedor não informou o ID da conversa' };
+      return { ...resultState, status: 'paused', event: 'O provedor não informou o ID da conversa', uncertain: true, pendingDelaySeconds: undefined, stepStates };
     }
     return { ...resultState, stepId: target, status: 'ready', position: run.position + 1, uncertain: false };
   }
@@ -461,6 +651,8 @@ function workflowInput(run, step) {
 function nextWorkflowBatch(run, results) {
   const pending = new Set(run.pending);
   const completed = run.completed.map(item => ({ ...item }));
+  const stepStates = { ...(run.stepStates ?? {}) };
+  let traversedEdges = [...(run.traversedEdges ?? [])];
   const barriers = (run.barriers ?? []).map(item => ({
     ...item, pending: [...item.pending], sources: [...item.sources],
   }));
@@ -481,20 +673,32 @@ function nextWorkflowBatch(run, results) {
       outcome = { status: 'paused', event: 'Subagente finalizou sem deixar feedback', uncertain: true };
     }
     if (outcome.status !== 'completed') {
+      stepStates[step.id] = {
+        ...(stepStates[step.id] ?? {}),
+        status: outcome.status,
+        event: outcome.event,
+        ...(hasLoops ? { iteration } : {}),
+      };
       blocked.push({ id: step.id, ...outcome });
       continue;
     }
     pending.delete(step.id);
-    const transition = outcome.transition;
+    const transition = run.runMode === 'single-step' ? undefined : outcome.transition;
     const loopResolution = resolveLoopTransition({ ...run, loopCounts, iteration, loopStopRequested }, step, transition);
     const parallel = transition?.parallel ?? [];
-    const target = loopResolution.isLoop ? loopResolution.target : transition?.target;
+    const target = run.runMode === 'single-step' ? ':finish' : (loopResolution.isLoop ? loopResolution.target : transition?.target);
     if (loopResolution.isLoop) {
       if (loopCounts) loopCounts[loopResolution.key] = loopResolution.nextCount;
       if (loopResolution.ended) {
         activeLoopKey = undefined;
         loopStopRequested = false;
         if (target === null) {
+          stepStates[step.id] = {
+            status: 'paused',
+            event: loopResolution.eventLabel,
+            ...(result.report ? { report: result.report.slice(0, 1500) } : {}),
+            ...(hasLoops ? { iteration } : {}),
+          };
           completed.push({
             id: step.id, name: step.name, execution: step.execution === 'subagent' ? 'subagent' : 'orchestrator',
             event: loopResolution.eventLabel, targets: [], report: result.report?.slice(0, 1500),
@@ -509,6 +713,11 @@ function nextWorkflowBatch(run, results) {
         const bodyIds = reachableNonLoop(run.steps, target);
         for (const entry of completed) {
           if (!entry.synthetic && bodyIds.has(entry.id)) entry.archived = true;
+        }
+        for (const id of bodyIds) {
+          if (stepStates[id]?.status === 'completed') {
+            stepStates[id] = { ...stepStates[id], status: 'pending' };
+          }
         }
         iteration += 1;
       }
@@ -539,6 +748,15 @@ function nextWorkflowBatch(run, results) {
     }
     const stepIteration = loopResolution.isLoop && !loopResolution.ended ? iteration - 1 : iteration;
     const entryEvent = loopResolution.isLoop ? loopResolution.eventLabel : outcome.event;
+    stepStates[step.id] = {
+      status: 'completed',
+      event: entryEvent,
+      ...(result.report ? { report: result.report.slice(0, 1500) } : {}),
+      ...(hasLoops ? { iteration: stepIteration } : {}),
+    };
+    for (const nextTarget of immediateTargets) {
+      traversedEdges = addTraversedEdge(traversedEdges, step.id, nextTarget);
+    }
     completed.push({
       id: step.id,
       name: step.name,
@@ -571,6 +789,7 @@ function nextWorkflowBatch(run, results) {
       continue;
     }
     if (barrier.target && barrier.target !== ':finish' && !isDone(barrier.target)) {
+      traversedEdges = addTraversedEdge(traversedEdges, barrier.from, barrier.target);
       pending.add(barrier.target);
     }
   }
@@ -579,6 +798,8 @@ function nextWorkflowBatch(run, results) {
     ...run,
     pending: [...pending],
     completed,
+    stepStates,
+    traversedEdges,
     barriers: activeBarriers,
     event,
     position: completedSteps.length + 1,
@@ -594,7 +815,11 @@ function nextWorkflowBatch(run, results) {
 
 function finishWorkflow(run, status) {
   const { pending, completed, barriers, orchestratorContext, loopCounts, iteration, activeLoopKey, loopStopRequested, pendingDelaySeconds, ...rest } = run;
-  return { ...rest, status, uncertain: false, steps: run.steps.map(({ id, name }) => ({ id, name })), images: [], message: '' };
+  const stepStates = { ...(run.stepStates ?? {}) };
+  if (status === 'cancelled' && run.stepId && ['running', 'waiting'].includes(stepStates[run.stepId]?.status)) {
+    stepStates[run.stepId] = { ...stepStates[run.stepId], status: 'interrupted', event: 'Workflow cancelado' };
+  }
+  return { ...rest, stepStates, status, uncertain: false, steps: run.steps.map(({ id, name }) => ({ id, name })), images: [], message: '' };
 }
 
 function defaultWorkflowExportFilename(name) {

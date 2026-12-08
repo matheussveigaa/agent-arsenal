@@ -225,6 +225,7 @@ function createSessionController(deps) {
 
   async function sendPrompt(id, text, attachments, workflowId, selections = [], options = undefined) {
     const force = options === true || options?.force === true;
+    const workflowOptions = options && typeof options === 'object' ? options.workflow : undefined;
     const session = sessions.get(id);
     if (!session?.handoffQueue || session.exited || session.stopping) {
       throw new Error('O orquestrador integrado foi encerrado.');
@@ -233,7 +234,8 @@ function createSessionController(deps) {
       throw new Error('Não é possível forçar o envio junto com um workflow.');
     }
     const images = validateMessageImages(attachments);
-    if (typeof text !== 'string' || (!text.trim() && !images.length) || text.length > 10000 || text.includes('\0')) {
+    const hasWorkflow = workflowId !== undefined;
+    if (typeof text !== 'string' || (!hasWorkflow && !text.trim() && !images.length) || text.length > 10000 || text.includes('\0')) {
       throw new Error('Informe uma mensagem com até 10.000 caracteres ou anexe uma imagem.');
     }
     const context = await memory.getContext(session.contextStorage, session.contextId, { sessionId: id });
@@ -242,7 +244,8 @@ function createSessionController(deps) {
     }
     const instructions = await readProjectInstructions(session.workingDirectory || session.directory);
     const selectedSkills = resolveSkills(Array.isArray(selections) && selections.length ? await registry.load(session.directory) : [], selections);
-    const request = buildSkillRequest(text.trim() || 'Considere as imagens anexadas.', selectedSkills);
+    const requestText = text.trim() || (images.length ? 'Considere as imagens anexadas.' : '');
+    const request = requestText ? buildSkillRequest(requestText, selectedSkills) : '';
     const cavemanMode = session.pty.state().cavemanMode ?? session.cavemanMode ?? DEFAULT_CAVEMAN_MODE;
     const buildPrompt = (task, step) => memory.buildContextPrompt(context, id, task, {
       instructions, limit: 16000, chatTools: step?.execution !== 'subagent', cavemanMode,
@@ -257,13 +260,26 @@ function createSessionController(deps) {
       if (!definition) throw new Error('O workflow selecionado não existe mais.');
       const catalog = definition.steps.some(step => step.kind === 'skill') ? await registry.load(session.directory) : [];
       const orchestratorHistory = session.conversation ? session.conversation.history() : [];
-      workflow = prepareWorkflow(definition, catalog, { request, message, images, buildPrompt, orchestratorHistory });
+      const previousRun = workflowOptions?.reusePrevious
+        ? (session.pty.getWorkflow?.() ?? await memory.readWorkflow(session.contextStorage, session.contextId, id))
+        : undefined;
+      workflow = prepareWorkflow(definition, catalog, {
+        request,
+        message,
+        images,
+        buildPrompt,
+        orchestratorHistory,
+        mode: workflowOptions?.mode ?? 'full',
+        startStepId: workflowOptions?.startStepId,
+        stepPromptOverride: workflowOptions?.stepPrompt,
+        reuseRun: previousRun,
+      });
     }
     if (sessions.get(id) !== session || session.stopping || session.exited) {
       throw new Error('O orquestrador integrado foi encerrado.');
     }
     let messageId;
-    if (workflow) session.pty.startWorkflow(workflow);
+    if (workflow) session.pty.startWorkflow(workflow, { replace: Boolean(workflowOptions?.replaceUnfinished) });
     else {
       const { prompt, commit } = memory.buildContextPromptWithMeta(context, id, request, {
         instructions, limit: 16000, chatTools: true, cavemanMode, syncState: session.promptSync,

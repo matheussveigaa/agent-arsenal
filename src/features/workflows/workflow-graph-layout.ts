@@ -21,6 +21,8 @@ export type GraphRect = {
 
 export type GraphEdge = {
   key: string;
+  sourceId: string;
+  targetId: string;
   d: string;
   arrow: string;
   active: boolean;
@@ -232,6 +234,8 @@ export function computeWorkflowEdges(
 
       edges.push({
         key: edge.key,
+        sourceId: edge.sourceId,
+        targetId: edge.targetId,
         d,
         arrow: arrowPath(toX, toY),
         active: edge.active,
@@ -270,6 +274,8 @@ export function computeWorkflowEdges(
 
         edges.push({
           key: edge.key,
+          sourceId: edge.sourceId,
+          targetId: edge.targetId,
           d: roundedOrthogonalDetour(x, y, toX, toY, laneY, 22),
           arrow: arrowPath(toX, toY),
           active: edge.active,
@@ -283,6 +289,8 @@ export function computeWorkflowEdges(
     const bend = x + (toX - x) * 0.5;
     edges.push({
       key: edge.key,
+      sourceId: edge.sourceId,
+      targetId: edge.targetId,
       d: `M ${x} ${y} C ${bend} ${y}, ${bend} ${toY}, ${toX} ${toY}`,
       arrow: arrowPath(toX, toY),
       active: edge.active,
