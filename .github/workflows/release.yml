@@ -87,12 +87,21 @@ jobs:
       - name: Run unit tests
         run: npm test
 
+      - name: Rebuild node-pty for Electron
+        run: |
+          ELECTRON_VER="$(node -p "require('./node_modules/electron/package.json').version")"
+          mkdir -p "$HOME/.electron-headers"
+          curl -fsSL "https://electronjs.org/headers/v${ELECTRON_VER}/node-v${ELECTRON_VER}-headers.tar.gz" \
+            | tar -xz -C "$HOME/.electron-headers" --strip-components=1
+          (cd node_modules/node-pty && npx --no-install node-gyp rebuild --nodedir="$HOME/.electron-headers" --runtime=electron --target="${ELECTRON_VER}")
+
       - name: Build Linux installers
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: |
           npm run build
           npx electron-builder --linux AppImage --publish never
+          ELECTRON_RUN_AS_NODE=1 release/linux-unpacked/agent-arsenal -e "require('./release/linux-unpacked/resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node'); console.log('PTY_LOAD_OK')"
           node scripts/build-linux-installer.cjs
 
       - name: Upload Linux artifacts

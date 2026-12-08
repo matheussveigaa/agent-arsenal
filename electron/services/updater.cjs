@@ -147,15 +147,20 @@ function selectReleaseAsset(assets, { platform = process.platform, mode = null }
   return null;
 }
 
+function normalizeAssetNameForMatch(name) {
+  return path.basename(String(name || '')).replace(/[\s.]+/g, '.').toLowerCase();
+}
+
 function parseSha256Sums(content, targetFileName) {
   const base = path.basename(targetFileName);
+  const normalizedTarget = normalizeAssetNameForMatch(base);
   for (const rawLine of String(content || '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     const match = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line);
     if (!match) continue;
     const file = path.basename(match[2].trim());
-    if (file === base) {
+    if (file === base || normalizeAssetNameForMatch(file) === normalizedTarget) {
       return { algorithm: 'sha256', encoding: 'hex', expected: match[1].toLowerCase() };
     }
   }
@@ -165,10 +170,14 @@ function parseSha256Sums(content, targetFileName) {
 function parseElectronBuilderYmlChecksum(content, targetFileName) {
   const text = String(content || '');
   const base = path.basename(targetFileName);
+  const normalizedTarget = normalizeAssetNameForMatch(base);
   const pathMatch = /^path:\s*['"]?(.+?)['"]?\s*$/m.exec(text);
   const sha512Match = /^sha512:\s*['"]?([A-Za-z0-9+/=]+)['"]?\s*$/m.exec(text);
-  if (pathMatch && sha512Match && path.basename(pathMatch[1].trim()) === base) {
-    return { algorithm: 'sha512', encoding: 'base64', expected: sha512Match[1].trim() };
+  if (pathMatch && sha512Match) {
+    const ymlFile = path.basename(pathMatch[1].trim());
+    if (ymlFile === base || normalizeAssetNameForMatch(ymlFile) === normalizedTarget) {
+      return { algorithm: 'sha512', encoding: 'base64', expected: sha512Match[1].trim() };
+    }
   }
   return null;
 }

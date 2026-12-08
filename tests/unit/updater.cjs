@@ -90,6 +90,10 @@ test('parseSha256Sums, parseElectronBuilderYmlChecksum e verifyDownloadedChecksu
   assert.deepEqual(parsed256, { algorithm: 'sha256', encoding: 'hex', expected: sha256 });
   assert.deepEqual(await verifyDownloadedChecksum(filePath, parsed256), { verified: true, skipped: false });
 
+  // GitHub Releases substitui espaços por pontos no asset.name
+  const parsed256GithubName = parseSha256Sums(`${sha256}  Agent Arsenal Setup 0.6.0.exe\n`, 'Agent.Arsenal.Setup.0.6.0.exe');
+  assert.deepEqual(parsed256GithubName, { algorithm: 'sha256', encoding: 'hex', expected: sha256 });
+
   const parsed512 = parseElectronBuilderYmlChecksum(
     `version: 0.6.0\npath: Agent Arsenal Setup 0.6.0.exe\nsha512: ${sha512}\n`,
     'Agent Arsenal Setup 0.6.0.exe',
