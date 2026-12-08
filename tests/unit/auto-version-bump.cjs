@@ -13,6 +13,7 @@ const {
   shouldSkipCommit,
   resolveBumpKind,
   planAutoBump,
+  pushRefsWithRetry,
   runAutoBump,
 } = require('../../scripts/ci-auto-bump.cjs');
 
@@ -162,6 +163,67 @@ test('planAutoBump planeja patch, diretivas, bump manual prévio e evita colisõ
     commitMessage: 'fix: anything',
   });
   assert.equal(skipped.action, 'skip');
+
+  const recoverMissingTag = planAutoBump({
+    pkgVersion: '0.5.18',
+    allTags: ['v0.5.17'],
+    headTags: [],
+    commitMessage: `${RELEASE_COMMIT_PREFIX}0.5.18 [skip ci]`,
+  });
+  assert.deepEqual(recoverMissingTag, {
+    action: 'tag-existing',
+    kind: 'recover',
+    previous: '0.5.17',
+    version: '0.5.18',
+    tag: 'v0.5.18',
+  });
+
+  const skipExistingBumpTag = planAutoBump({
+    pkgVersion: '0.5.18',
+    allTags: ['v0.5.17', 'v0.5.18'],
+    headTags: [],
+    commitMessage: `${RELEASE_COMMIT_PREFIX}0.5.18 [skip ci]`,
+  });
+  assert.equal(skipExistingBumpTag.action, 'skip');
+  assert.equal(skipExistingBumpTag.reason, 'commit-already-release-bump');
+});
+
+test('pushRefsWithRetry usa --atomic e faz retry em falha transitória', () => {
+  const calls = [];
+  const sleeps = [];
+
+  const ok = pushRefsWithRetry({
+    refs: ['HEAD:main', 'refs/tags/v0.5.18'],
+    remote: 'origin',
+    rootDir: '.',
+    atomic: true,
+    maxAttempts: 3,
+    retryDelayMs: 1000,
+    execGit: args => {
+      calls.push(args);
+      if (calls.length === 1) throw new Error('remote rejected (failed)');
+      return '';
+    },
+    sleepFn: ms => sleeps.push(ms),
+  });
+
+  assert.equal(ok.attemptsUsed, 2);
+  assert.deepEqual(calls[0], ['push', '--atomic', 'origin', 'HEAD:main', 'refs/tags/v0.5.18']);
+  assert.deepEqual(sleeps, [1000]);
+
+  assert.throws(
+    () => pushRefsWithRetry({
+      refs: ['refs/tags/v0.5.18'],
+      remote: 'origin',
+      rootDir: '.',
+      atomic: false,
+      maxAttempts: 2,
+      retryDelayMs: 500,
+      execGit: () => { throw new Error('persistent error'); },
+      sleepFn: () => {},
+    }),
+    /persistent error/,
+  );
 });
 
 test('runAutoBump faz bump, commit, tag e push no remote e ignora re-execução (anti-loop)', t => {
@@ -244,6 +306,54 @@ test('runAutoBump respeita bump manual no PR e sincroniza arquivos faltantes sem
   assert.match(installSh, /INSTALLER_VERSION="0\.6\.0"/);
   const remoteTags = git(['tag', '--list'], remoteDir).split(/\r?\n/);
   assert.ok(remoteTags.includes('v0.6.0'));
+});
+
+test('runAutoBump recupera tag pendente quando HEAD já é commit de bump sem tag no remote', t => {
+  const { remoteDir, workDir } = createFixtureRepo(t, '0.5.17');
+
+  // Simula estado onde o commit de bump v0.5.18 entrou na main mas o push da tag falhou
+  fs.writeFileSync(
+    path.join(workDir, 'package.json'),
+    `${JSON.stringify({ name: 'agent-arsenal', version: '0.5.18' }, null, 2)}\n`,
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(workDir, 'package-lock.json'),
+    `${JSON.stringify({
+      name: 'agent-arsenal',
+      version: '0.5.18',
+      packages: { '': { name: 'agent-arsenal', version: '0.5.18' } },
+    }, null, 2)}\n`,
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(workDir, 'scripts', 'install-linux.sh'),
+    '#!/usr/bin/env bash\nINSTALLER_VERSION="0.5.18"\n',
+    'utf8',
+  );
+  git(['add', '.'], workDir);
+  git(['commit', '-m', `${RELEASE_COMMIT_PREFIX}0.5.18 [skip ci]`], workDir);
+  git(['push', 'origin', 'main'], workDir);
+
+  const headBefore = git(['rev-parse', 'HEAD'], workDir);
+  const result = runAutoBump({ rootDir: workDir, push: true, branch: 'main' });
+
+  assert.equal(result.skipped, false);
+  assert.equal(result.action, 'tag-existing');
+  assert.equal(result.kind, 'recover');
+  assert.equal(result.version, '0.5.18');
+  assert.equal(result.tag, 'v0.5.18');
+  assert.equal(result.committed, false);
+  assert.equal(result.pushed, true);
+  assert.equal(git(['rev-parse', 'HEAD'], workDir), headBefore);
+
+  const remoteTags = git(['tag', '--list'], remoteDir).split(/\r?\n/);
+  assert.ok(remoteTags.includes('v0.5.18'));
+
+  // Re-execução após a tag existir volta a fazer skip
+  const afterRecovery = runAutoBump({ rootDir: workDir, push: true, branch: 'main' });
+  assert.equal(afterRecovery.skipped, true);
+  assert.equal(afterRecovery.bumped, false);
 });
 
 test('workflows GitHub Actions (auto-version-bump.yml e release.yml) têm sintaxe e contrato válidos', () => {

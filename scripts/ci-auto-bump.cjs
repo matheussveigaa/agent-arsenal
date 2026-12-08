@@ -111,8 +111,22 @@ function planAutoBump({
   explicitKind = null,
 }) {
   const safePkgVersion = String(pkgVersion || '').replace(/[\r\n]+/g, '').trim();
+  const tagSet = new Set(allTags.map(t => String(t || '').trim()));
   const skipCheck = shouldSkipCommit(commitMessage, headTags);
   if (skipCheck.skip) {
+    if (skipCheck.reason === 'commit-already-release-bump') {
+      const normalizedPkg = nextVersion(safePkgVersion, 'patch', safePkgVersion);
+      if (!tagSet.has(`v${normalizedPkg}`)) {
+        const highestTag = findHighestVersionTag(allTags);
+        return {
+          action: 'tag-existing',
+          kind: 'recover',
+          previous: highestTag || normalizedPkg,
+          version: normalizedPkg,
+          tag: `v${normalizedPkg}`,
+        };
+      }
+    }
     return {
       action: 'skip',
       reason: skipCheck.reason,
@@ -124,7 +138,6 @@ function planAutoBump({
 
   const normalizedPkg = nextVersion(pkgVersion, 'patch', pkgVersion);
   const highestTag = findHighestVersionTag(allTags);
-  const tagSet = new Set(allTags.map(t => String(t || '').trim()));
   const explicitOverride = explicitKind && explicitKind !== 'auto';
 
   if (!explicitOverride && highestTag && compareSemver(normalizedPkg, highestTag) > 0 && !tagSet.has(`v${normalizedPkg}`)) {
@@ -162,6 +175,39 @@ function runGit(args, cwd) {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
+}
+
+function sleepSync(ms) {
+  if (!ms || ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function pushRefsWithRetry({
+  refs,
+  remote = 'origin',
+  rootDir,
+  atomic = false,
+  maxAttempts = 3,
+  retryDelayMs = 3000,
+  execGit = runGit,
+  sleepFn = sleepSync,
+}) {
+  const args = ['push', ...(atomic ? ['--atomic'] : []), remote, ...refs];
+  const attempts = Math.max(1, Number(maxAttempts) || 1);
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      execGit(args, rootDir);
+      return { attemptsUsed: attempt, args };
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts) {
+        sleepFn(retryDelayMs * attempt);
+      }
+    }
+  }
+  throw lastError;
 }
 
 function writeGithubOutputs(outputFile, outputs) {
@@ -284,10 +330,17 @@ function runAutoBump(options = {}) {
 
   let pushed = false;
   if (push) {
-    if (committed) {
-      runGit(['push', remote, `HEAD:${branch}`], rootDir);
-    }
-    runGit(['push', remote, `refs/tags/${plan.tag}`], rootDir);
+    const refs = committed
+      ? [`HEAD:${branch}`, `refs/tags/${plan.tag}`]
+      : [`refs/tags/${plan.tag}`];
+    pushRefsWithRetry({
+      refs,
+      remote,
+      rootDir,
+      atomic: committed,
+      maxAttempts: options.pushRetries ?? 3,
+      retryDelayMs: options.pushRetryDelayMs ?? 3000,
+    });
     pushed = true;
   }
 
@@ -365,5 +418,6 @@ module.exports = {
   shouldSkipCommit,
   resolveBumpKind,
   planAutoBump,
+  pushRefsWithRetry,
   runAutoBump,
 };
