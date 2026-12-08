@@ -15,14 +15,6 @@ on:
           - patch
           - minor
           - major
-      draft:
-        description: 'Publicar release como rascunho (draft)'
-        type: boolean
-        default: false
-      prerelease:
-        description: 'Marcar release como pré-lançamento (prerelease)'
-        type: boolean
-        default: false
 
 concurrency:
   group: auto-version-bump-main
@@ -34,19 +26,26 @@ permissions:
 jobs:
   bump-version:
     name: Bump version & push tag
+    if: github.actor != 'agent-arsenal-bot[bot]'
     runs-on: ubuntu-latest
     outputs:
       bumped: ${{ steps.bump.outputs.bumped }}
       tag: ${{ steps.bump.outputs.tag }}
       version: ${{ steps.bump.outputs.version }}
-      trigger_release_call: ${{ steps.release-gate.outputs.trigger_release_call }}
     steps:
+      - name: Generate GitHub App token
+        id: generate-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
       - name: Checkout main
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.generate-token.outputs.token }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -57,28 +56,7 @@ jobs:
         id: bump
         env:
           BUMP_KIND: ${{ inputs.bump || 'auto' }}
+          GIT_USER_NAME: ${{ steps.generate-token.outputs.app-slug || 'agent-arsenal-bot' }}[bot]
+          GIT_USER_EMAIL: ${{ vars.APP_ID }}+${{ steps.generate-token.outputs.app-slug || 'agent-arsenal-bot' }}[bot]@users.noreply.github.com
         run: |
           node scripts/ci-auto-bump.cjs --push --branch main --kind "$BUMP_KIND"
-
-      - name: Decide release workflow trigger
-        id: release-gate
-        env:
-          BUMPED: ${{ steps.bump.outputs.bumped }}
-          HAS_BOT_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN != '' }}
-        run: |
-          if [ "$BUMPED" = "true" ] && [ "$HAS_BOT_TOKEN" != "true" ]; then
-            echo "trigger_release_call=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "trigger_release_call=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  release:
-    name: Release Installers
-    needs: bump-version
-    if: needs.bump-version.outputs.trigger_release_call == 'true'
-    uses: ./.github/workflows/release.yml
-    with:
-      ref: ${{ needs.bump-version.outputs.tag }}
-      draft: ${{ inputs.draft || false }}
-      prerelease: ${{ inputs.prerelease || false }}
-    secrets: inherit

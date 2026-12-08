@@ -180,8 +180,8 @@ function runAutoBump(options = {}) {
   const push = Boolean(options.push);
   const remote = options.remote ?? 'origin';
   const branch = options.branch ?? 'main';
-  const gitUserName = options.gitUserName ?? 'github-actions[bot]';
-  const gitUserEmail = options.gitUserEmail ?? '41898282+github-actions[bot]@users.noreply.github.com';
+  const gitUserName = options.gitUserName || process.env.GIT_USER_NAME || 'agent-arsenal-bot[bot]';
+  const gitUserEmail = options.gitUserEmail || process.env.GIT_USER_EMAIL || 'agent-arsenal-bot[bot]@users.noreply.github.com';
   const githubOutputFile = options.githubOutputFile ?? process.env.GITHUB_OUTPUT ?? '';
 
   const pkgPath = path.join(rootDir, 'package.json');
@@ -331,8 +331,12 @@ if (require.main === module) {
       options.remote = args[++i];
     } else if (arg === '--branch' && args[i + 1]) {
       options.branch = args[++i];
+    } else if (arg === '--git-user-name' && args[i + 1]) {
+      options.gitUserName = args[++i];
+    } else if (arg === '--git-user-email' && args[i + 1]) {
+      options.gitUserEmail = args[++i];
     } else if (arg === '-h' || arg === '--help') {
-      console.log('Uso: node scripts/ci-auto-bump.cjs [--kind auto|patch|minor|major] [--push] [--branch main] [--remote origin] [--dry-run]');
+      console.log('Uso: node scripts/ci-auto-bump.cjs [--kind auto|patch|minor|major] [--push] [--branch main] [--remote origin] [--git-user-name NAME] [--git-user-email EMAIL] [--dry-run]');
       process.exit(0);
     } else {
       console.error(`Argumento desconhecido: ${arg}`);
