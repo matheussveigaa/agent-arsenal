@@ -7,6 +7,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { ClaudeCodeDriver, CodexDriver, AntigravityDriver } = require('../../electron/providers/registry.cjs');
 const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
 const { createWorkflowStore, prepareWorkflow } = require('../../electron/services/workflows.cjs');
+const { createSubagentScheduler, subagentResources } = require('../../electron/services/subagent-scheduler.cjs');
 
 const stage = (id, text, transitions = [], extra = {}) => ({
   id, name: id, kind: 'text', text: `workflow-test: ${text}`, transitions, ...extra,
@@ -49,6 +50,46 @@ async function readEvents(cwd) {
 }
 
 for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new AntigravityDriver()]) {
+  test(`serializa escopos conflitantes e mantém escopo independente em paralelo (${driver.id})`, { timeout: 25000 }, async t => {
+    const cwd = await temp(t);
+    const provider = await copyFixture(cwd, driver);
+    const scheduler = createSubagentScheduler();
+    const store = createWorkflowStore(path.join(cwd, 'profile'));
+    const [flow] = await store.save(definition(
+      stage('preparar', 'prepare', [{ event: 'completed', target: 'editar', parallel: ['ler-api', 'ler-testes'] }]),
+      stage('editar', 'parallel-child', [], { execution: 'subagent', subagentScope: { write: ['src/api'] } }),
+      stage('ler-api', 'read-api', [], { execution: 'subagent', subagentScope: { read: ['src/api/schema.ts'] } }),
+      stage('ler-testes', 'read-tests', [], { execution: 'subagent', subagentScope: { read: ['tests'] } }),
+    ));
+    const started = [];
+    const terminal = startOrchestrator({ command: process.execPath, prefix: [provider], cwd, driver,
+      configuration: {}, newIdentity: '87654321-1234-1234-1234-123456789abc', saveWorkflow: async () => {},
+      async launchWorkflowChild(child) {
+        const resources = subagentResources(cwd, child.scope);
+        const release = await scheduler.acquire({ resources, signal: child.signal, onWait: child.onWait });
+        try {
+          const worker = child.start();
+          worker.onExit(release);
+          started.push(child.step);
+        } catch (error) {
+          release();
+          throw error;
+        }
+      },
+    });
+    t.after(() => terminal.kill());
+    const done = waitForIdle(terminal);
+    terminal.startWorkflow(prepare(flow));
+    for (let attempt = 0; attempt < 100 && !started.includes('ler-testes'); attempt++) await delay(25);
+    try {
+      assert.deepEqual(new Set(started), new Set(['editar', 'ler-testes']));
+    } finally { await fs.writeFile(path.join(cwd, 'allow-parallel'), ''); }
+    assert.equal((await done).status, 'completed');
+    assert.equal(started.at(-1), 'ler-api');
+    const logs = await readEvents(cwd);
+    assert.ok(logs.some(event => event.workflowAction === 'read-api' && event.prompt.includes('src/api/schema.ts')));
+  });
+
   test(`aguarda todos os subagentes paralelos finalizarem e entregarem feedback antes da próxima etapa (${driver.id})`, { timeout: 25000 }, async t => {
     const cwd = await temp(t);
     const provider = await copyFixture(cwd, driver);

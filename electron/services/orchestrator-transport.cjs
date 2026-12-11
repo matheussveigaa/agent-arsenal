@@ -7,6 +7,7 @@ const { approvalAdapter } = require('../providers/registry.cjs');
 const { openChatMcp, toolText } = require('./chat-mcp.cjs');
 const { extractOrchestratorContext, workflowSummary, stepOutcome, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch, hasWorkflowLoop, stopWorkflowLoop, resolvePlanReviewWorkflowStep, requestPlanRevisionWorkflowStep } = require('./workflows.cjs');
 const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode, parseCavemanMode } = require('./caveman.cjs');
+const { subagentScopePrompt } = require('./subagent-scheduler.cjs');
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
@@ -18,6 +19,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   const children = new Set();
   const stepSubagents = new Set();
   const priorTurns = [];
+  let turnAbort;
   let waitingSubagents = [];
   let waitingLoopDelay = 0;
   let loopDelayCancel;
@@ -25,6 +27,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   let workflowStopLoopRequested = false;
   const workers = () => [worker, ...children].filter(Boolean);
   const stopWorkers = () => {
+    turnAbort?.abort(new Error('Execução interrompida.'));
     loopDelayCancel?.('interrupted');
     workers().forEach(active => { active.resume(); active.kill(); });
     for (const child of stepSubagents) child.stop?.();
@@ -113,9 +116,11 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     });
   }
 
-  async function runWorkflowChild(run, step, settings) {
+  async function runWorkflowChild(run, step, settings, signal) {
     const options = await childSettings(driver, settings, step.models?.[driver.id], lightweightRole(step.routingTask ?? step.name));
-    const { prompt, images } = workflowInput(run, step);
+    const input = workflowInput(run, step);
+    const { images } = input;
+    const prompt = [subagentScopePrompt(step.subagentScope), input.prompt].filter(Boolean).join('\n\n');
     let child;
     /** @type {Promise<any> | undefined} */
     let done;
@@ -134,6 +139,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       };
       const launched = launchWorkflowChild ? await launchWorkflowChild({ name: `${run.name} · ${step.name}`, message: run.message,
         driver: driver.id, options, taskId: run.id, step: step.id, iteration: run.iteration, role: lightweightRole(step.routingTask ?? step.name),
+        scope: step.subagentScope, signal, onWait: () => workflowNotice(run, `${step.name} aguarda vaga ou liberação do escopo`),
         isolateWorktree: Boolean(step.isolateWorktree), start }) : undefined;
       if (!launchWorkflowChild) start();
       const outcome = await done;
@@ -157,6 +163,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     running = true;
     while (queue.length && !closing) {
       const turn = queue.shift();
+      turnAbort = new AbortController();
       const activeWorkflow = turn.workflow;
       const { handoff, start, finish, label, message, source, change, workflowControl, skills, preparePrompt, ...input } = turn;
       if (!turn.continuation) interrupted = false;
@@ -244,7 +251,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             events.emit('activity', { kind: 'user', text: message, images: activeWorkflow.images });
           }
           for (const step of batch) activity('notice', `${activeWorkflow.name} · ${step.name} · ${step.execution === 'subagent' ? 'Subagente iniciado' : 'Etapa iniciada'}`);
-          childResults = batch.filter(step => step.execution === 'subagent').map(step => runWorkflowChild(activeWorkflow, step, settings));
+          childResults = batch.filter(step => step.execution === 'subagent').map(step => runWorkflowChild(activeWorkflow, step, settings, turnAbort.signal));
         }
         if (!batch || mainStep) {
           const resumeId = change ? undefined : nativeId;
@@ -261,21 +268,24 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             const workflowManaged = Boolean(activeStep?.transitions.some(item => item.waitForSubagents));
             chatMcp = await openChatMcp(mcpName, {
               skills: loadSkills,
-              async launch(task, signal, role) {
+              async launch(task, signal, role, scope) {
                 if (signal.aborted || closing || interrupted || !worker) return toolText('O turno foi encerrado.', true);
-                if (launched.has(task)) return launched.get(task);
+                const launchKey = JSON.stringify([task, role, scope]);
+                if (launched.has(launchKey)) return launched.get(launchKey);
                 if (launching) return toolText('Aguarde a solicitação de subagente em andamento.', true);
                 launching = true;
                 try {
-                  const allowed = await worker.requestApproval({ title: 'Lançar subagente no Agent Arsenal', detail: task, cwd }, signal);
+                  const detail = [task, subagentScopePrompt(scope)].filter(Boolean).join('\n\n');
+                  const allowed = await worker.requestApproval({ title: 'Lançar subagente no Agent Arsenal', detail, cwd }, signal);
                   if (!allowed || closing || interrupted || signal.aborted) return toolText('Lançamento não autorizado.', true);
                   const options = await childSettings(turnDriver, settings, undefined, role ?? lightweightRole(task));
                   if (closing || interrupted || signal.aborted) return toolText('O turno foi encerrado.', true);
-                  const child = await launchChatChild({ driver: turnDriver.id, task, configuration: options, signal, workflowManaged,
+                  const child = await launchChatChild({ driver: turnDriver.id, task, configuration: options, signal, workflowManaged, scope,
+                    onWait: () => activity('notice', 'Subagente aguardando vaga ou liberação do escopo · ' + task.slice(0, 300)),
                     taskId: activeWorkflow?.id ?? turn.id, role: role ?? lightweightRole(task) });
                   if (activeWorkflow && child?.wait) launchedSubagents.push({ id: child.id, task, wait: child.wait, stop: child.stop });
                   const reply = toolText(`Subagente iniciado na árvore da sessão (ID: ${child.id}). O repasse será entregue ao chat quando houver resultado.`);
-                  launched.set(task, reply);
+                  launched.set(launchKey, reply);
                   activity('notice', 'Subagente iniciado · ' + task.slice(0, 300));
                   return reply;
                 } finally {
@@ -579,6 +589,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         });
     }
     running = false;
+    turnAbort = undefined;
     events.emit('state');
     if (closing) events.emit('exit', { exitCode: 0 });
   }

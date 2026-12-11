@@ -24,7 +24,8 @@ import { SessionWorktreeBar, WorktreesManagerModal } from '../features/worktrees
 import { PlanReviewModal } from '../features/plan-review/plan-review';
 import { SidebarUpdateFooter, UpdateBanner, useUpdater } from '../features/updater/update-banner';
 import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../shared/ui/ui';
-import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, PlanReview, Skill, Snapshot, WorktreeInspection } from '../../shared/ipc';
+import { SubagentScopeFields } from '../shared/ui/subagent-scope';
+import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, PlanReview, Skill, Snapshot, SubagentScope, WorktreeInspection } from '../../shared/ipc';
 
 declare global {
   interface Window {
@@ -87,6 +88,7 @@ export function App() {
   const [pendingPurge, setPendingPurge] = useState<{ sessions: Session[]; host: Document; error?: string }>();
   const [integrated, setIntegrated] = useState(true);
   const [isolateWorktree, setIsolateWorktree] = useState(false);
+  const [subagentScope, setSubagentScope] = useState<SubagentScope>();
   const [worktreeBranch, setWorktreeBranch] = useState('');
   const [worktreeInspection, setWorktreeInspection] = useState<WorktreeInspection | null>(null);
   const [worktreesModal, setWorktreesModal] = useState(false);
@@ -227,6 +229,7 @@ export function App() {
     setParentId('');
     setSubagent(false);
     setPrompt('');
+    setSubagentScope(undefined);
     setIsolateWorktree(false);
     setWorktreeBranch('');
     setWorktreesModal(false);
@@ -335,6 +338,7 @@ export function App() {
         project: snapshot.project,
         contextId: contexts.selected,
         parentId: subagent ? selectedParent?.id : undefined,
+        subagentScope: subagent ? subagentScope : undefined,
         prompt,
         skills: selectedSkills.map(({ id, scope }) => ({ id, scope })),
         isolateWorktree: Boolean(isolateWorktree && worktreeInspection?.available && worktreeInspection.hasCommits),
@@ -361,6 +365,7 @@ export function App() {
       remember(session.contextId, session.id);
       setTerminalCollapsed(false);
       setPrompt('');
+      setSubagentScope(undefined);
       setWorktreeBranch('');
       setDelegateModal(false);
       setSelectedSkills([]);
@@ -676,6 +681,12 @@ export function App() {
       <label htmlFor="session-task">{subagent || selectedSkills.length ? 'TAREFA' : 'TAREFA (OPCIONAL)'}</label>
       <textarea id="session-task" ref={taskInput} disabled={busy} placeholder="Descreva a tarefa da sessão..." value={prompt} onChange={e => setPrompt(e.target.value)}/>
     </>}
+    {subagent && <details className="launch-disclosure">
+      <summary>Escopo do subagente</summary>
+      <fieldset className="launch-disclosure-body" disabled={busy}>
+        <SubagentScopeFields value={subagentScope} onChange={setSubagentScope}/>
+      </fieldset>
+    </details>}
     <details className="launch-disclosure session-skills-disclosure" open={selectedSkills.length > 0 || undefined}>
       <summary>
         <span className="launch-disclosure-title">
@@ -721,7 +732,7 @@ export function App() {
     </details>
     {sessionModels.fields(busy)}
     <button className="primary" aria-busy={busy} disabled={launchDisabled} onClick={launch}>
-      {busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? 'Iniciando...' : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}
+      {busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? (subagent ? 'Aguardando início...' : 'Iniciando...') : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}
     </button>
     {launchDisabledReason && <p className="launch-blocked-hint" role="status">{launchDisabledReason}</p>}
   </section>;

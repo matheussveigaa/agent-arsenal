@@ -158,7 +158,8 @@ function createSessionController(deps) {
       throw new Error('Selecione um projeto válido.');
     }
     const contextStorage = selectedMemory(directory);
-    const session = await withMemory(contextStorage, () => launchSession(options, directory, contextStorage));
+    const start = () => launchSession(options, directory, contextStorage);
+    const session = await (options.mode === 'background-subagent' ? start() : withMemory(contextStorage, start));
     if (announce) emit({ type: 'session-launched', session });
     emit({ type: 'session-opened', session, resumed: false });
     return session;
@@ -167,7 +168,7 @@ function createSessionController(deps) {
   async function resumeAgent(options, { announce = false } = {}) {
     const directory = getProject();
     const contextStorage = selectedMemory(options?.project);
-    const session = await withMemory(contextStorage, async () => {
+    const reservation = await withMemory(contextStorage, async () => {
       if (deletingSessions.has(options.id)) throw new Error('A sessão está sendo excluída.');
       const current = sessions.get(options.id);
       const switchToIntegrated = options.integrated === true;
@@ -194,14 +195,16 @@ function createSessionController(deps) {
         clearTimeout(current.flushTimer);
         sessions.delete(options.id);
       }
-      return launchSession({
+      const start = () => launchSession({
         driver, contextId: options.contextId,
         mode: background ? 'background-subagent' : 'interactive',
         integrated: previous.integrated === true || switchToIntegrated,
         parentId: previous.parentId,
         prompt: background ? previous.task : '',
       }, directory, contextStorage, { previous, fresh: options.fresh === true });
+      return background ? start : start();
     });
+    const session = typeof reservation === 'function' ? await reservation() : reservation;
     await projectStore().setTerminalHidden?.(directory, session.id, false);
     if (announce) emit({ type: 'session-launched', session });
     emit({ type: 'session-opened', session, resumed: true });

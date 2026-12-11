@@ -6,6 +6,8 @@ import {
 import { levelLabels, useHarnessModelCatalog, type SessionModel } from '../orchestrator/session-models';
 import './workflows.css';
 import { ConfirmDialog, EmptyState, ErrorAlert } from '../../shared/ui/ui';
+import { SubagentScopeFields } from '../../shared/ui/subagent-scope';
+import type { SubagentScope } from '../../../shared/ipc';
 import {
   computeSurfacePadding,
   computeWorkflowEdges,
@@ -22,7 +24,7 @@ type WorkflowHarness = { id: string; name: string; path: string | null };
 type LoopConfig = { maxIterations: number; onLimit: string | null; delaySeconds?: number };
 type Transition = { event: string; target: string | null; parallel?: string[]; waitForSubagents?: boolean; loop?: LoopConfig };
 type Step = { id: string; name: string; kind: 'skill' | 'text' | 'plan-review'; skill?: SkillRef; planSource?: 'openspec' | 'markdown'; reviewSkill?: SkillRef; autoRunReviewSkill?: boolean; text?: string; transitions: Transition[];
-  execution?: 'orchestrator' | 'subagent'; isolateWorktree?: boolean; models?: Partial<Record<Provider, SessionModel>> };
+  execution?: 'orchestrator' | 'subagent'; isolateWorktree?: boolean; subagentScope?: SubagentScope; models?: Partial<Record<Provider, SessionModel>> };
 export type Workflow = { id: string; name: string; start: string; steps: Step[] };
 export type WorkflowStepRunStatus = 'pending' | 'running' | 'waiting' | 'awaiting-review' | 'completed' | 'failed' | 'paused' | 'interrupted' | 'skipped';
 export type WorkflowStepRunState = {
@@ -592,6 +594,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
       ...(step.kind === 'skill' ? { skill: step.skill ? { ...step.skill } : undefined } : { text: step.text ?? '' }),
       ...(step.execution ? { execution: step.execution } : {}),
       ...(step.execution === 'subagent' && step.isolateWorktree ? { isolateWorktree: true } : {}),
+      ...(step.subagentScope ? { subagentScope: { ...step.subagentScope } } : {}),
       ...(clonedModels ? { models: clonedModels } : {}),
       transitions: [],
     };
@@ -834,7 +837,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                         className={(step.execution ?? 'orchestrator') === 'orchestrator' ? 'active' : ''}
                         disabled={isReferencedAsParallel}
                         title={isReferencedAsParallel ? 'Etapas usadas em paralelo precisam executar como Subagente' : undefined}
-                        onClick={() => updateStep({ execution: 'orchestrator', isolateWorktree: undefined })}>
+                        onClick={() => updateStep({ execution: 'orchestrator', isolateWorktree: undefined, subagentScope: undefined })}>
                         <User size={13}/> Orquestrador
                       </button>
                       <button type="button"
@@ -869,6 +872,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                           planSource: step.planSource ?? 'openspec',
                           execution: 'orchestrator',
                           isolateWorktree: undefined,
+                          subagentScope: undefined,
                           transitions: step.transitions.map(t => (t.event === 'completed' ? { ...t, event: 'approved' } : t)),
                         })}>
                         <ClipboardCheck size={13}/> Plano / Spec
@@ -883,6 +887,10 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                     <input type="checkbox" checked={Boolean(step.isolateWorktree)}
                       onChange={event => updateStep({ isolateWorktree: event.target.checked || undefined })}/>
                   </label>
+                  <details open={step.subagentScope ? true : undefined}>
+                    <summary>Escopo do subagente</summary>
+                    <SubagentScopeFields value={step.subagentScope} onChange={subagentScope => updateStep({ subagentScope })}/>
+                  </details>
                   <WorkflowModelFields key={`${draft.id}/${step.id}`}
                     workspace={workspace} harnesses={harnesses} settings={step.models} onChange={models => updateStep({ models })}/>
                 </>}

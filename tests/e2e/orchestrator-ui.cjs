@@ -513,6 +513,9 @@ async function verifyChatHistory(app, task) {
       await fillWorkflowField('.workflow-editor label', 'Nome da etapa', 'Revisar');
       await fillWorkflowField('.workflow-editor label', 'Instruções da etapa', 'workflow-test: ui-review');
       await clickLabel('.workflow-segmented button', 'Subagente');
+      await clickLabel('.workflow-editor summary', 'Escopo do subagente');
+      await fillWorkflowField('.subagent-scope-fields label', 'Caminhos de leitura', 'src/api');
+      await fillWorkflowField('.subagent-scope-fields label', 'Caminhos de escrita', 'tests/api');
       const modelFields = '.workflow-model-fields';
       const providerLabels = { claude: 'Claude Code', codex: 'OpenAI Codex', antigravity: 'Antigravity' };
       const providerOptions = () => workflowUi.run(`Array.from(document.querySelectorAll('.workflow-provider-pills button'), button => {
@@ -561,7 +564,8 @@ async function verifyChatHistory(app, task) {
         }
         await workflowMain.run('globalThis.availableWorkflowProviders = []; true');
         await refreshProviders();
-        await waitFor(() => workflowUi.run("document.querySelector('.workflow-inspector .hint')?.textContent.includes('Nenhum provedor disponível')"));
+        await waitFor(() => workflowUi.run(`Array.from(document.querySelectorAll('.workflow-inspector .hint'))
+          .some(hint => hint.textContent.includes('Nenhum provedor disponível'))`));
         assert.deepEqual(await providerOptions(), []);
       } finally {
         await workflowMain.run('delete globalThis.availableWorkflowProviders; true');
@@ -584,6 +588,8 @@ async function verifyChatHistory(app, task) {
       await clickLabel('.workflow-editor button', 'Salvar');
       await waitFor(() => workflowUi.run('document.querySelector(".workflow-editor [role=status]")?.textContent === "Workflow salvo."'));
       await selectStep('Revisar');
+      assert.deepEqual(await workflowUi.run('window.arsenal.listWorkflows().then(items => items[0].steps.find(step => step.name === "Revisar").subagentScope)'),
+        { read: ['src/api'], write: ['tests/api'] });
       for (const provider of ['codex', 'claude', 'antigravity']) {
         await selectProvider(provider);
         assert.deepEqual(await modelSettings(), providerSettings[provider]);
@@ -1214,6 +1220,23 @@ async function verifyChatHistory(app, task) {
       const completed = await waitFor(async () => (await readAgentMemory()).agents.find(agent => agent.id === child.id && agent.exitCode === 0));
       assert.equal(completed.model, model);
       assert.equal(completed.parentId, parent.id);
+
+      const scoped = (prompt, subagentScope) => launch({ mode: 'background-subagent', parentId: parent.id, prompt, subagentScope });
+      const held = await scoped('scope-hold ' + driver, { write: ['src/api'] });
+      let overlapping;
+      let queueError;
+      const queued = scoped('Leia a API depois da escrita ' + driver, { read: ['src/api/schema.ts'] })
+        .then(session => { overlapping = session; }, error => { queueError = error; });
+      try {
+        const independent = await scoped('Leia os testes independentes ' + driver, { read: ['tests'] });
+        assert.notEqual(independent.id, held.id);
+        assert.equal(overlapping, undefined, 'a leitura que sobrepõe a escrita deve esperar');
+      } finally {
+        await fs.writeFile(path.join(fixtureBin, 'release-scope-' + driver), '');
+        await queued;
+      }
+      if (queueError) throw queueError;
+      assert.equal(overlapping.parentId, parent.id);
     }
     for (const [source, target] of [['claude', 'codex'], ['codex', 'claude']]) {
       const task = 'provider-switch-work: ' + source;

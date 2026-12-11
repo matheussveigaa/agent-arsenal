@@ -1,6 +1,6 @@
 {
   "name": "agent-arsenal",
-  "version": "0.5.21",
+  "version": "0.5.22",
   "private": true,
   "description": "Desktop multi-harness workspace for local AI CLIs",
   "main": "electron/main.cjs",

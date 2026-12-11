@@ -5,6 +5,7 @@ const { resolveSkills, buildSkillInstructions, buildSkillRequest } = require('./
 const { launchOptions } = require('../providers/models.cjs');
 const { buildPlanStepPrompt } = require('./plan-review.cjs');
 const { contextExcerpt } = require('./contexts.cjs');
+const { normalizeSubagentScope } = require('./subagent-scheduler.cjs');
 
 const idPattern = /^[a-zA-Z0-9-]{1,64}$/;
 const eventPattern = /^[a-z][a-z0-9_-]{0,39}$/;
@@ -107,9 +108,11 @@ function validateWorkflow(input) {
       const settings = launchOptions(step.models?.[provider], provider);
       if (settings.model || settings.effort) models[provider] = settings;
     }
+    const scope = step.execution === 'subagent' ? normalizeSubagentScope(step.subagentScope) : undefined;
     return { id: step.id, name, kind: step.kind, ...content, transitions,
       ...(step.execution === 'subagent' ? { execution: 'subagent' } : {}),
       ...(step.execution === 'subagent' && step.isolateWorktree === true ? { isolateWorktree: true } : {}),
+      ...(scope ? { subagentScope: scope } : {}),
       ...(Object.keys(models).length ? { models } : {}) };
   });
   const byId = new Map(steps.map(step => [step.id, step]));
@@ -347,6 +350,7 @@ function buildWorkflowGraphSnapshot(workflow) {
       transitions: step.transitions,
       ...(step.execution === 'subagent' ? { execution: 'subagent' } : {}),
       ...(step.isolateWorktree ? { isolateWorktree: true } : {}),
+      ...(step.subagentScope ? { subagentScope: step.subagentScope } : {}),
     })),
   };
 }
@@ -435,6 +439,7 @@ function prepareWorkflow(workflow, catalog, {
       ...(isSubagent && step.kind === 'text' ? { routingTask: effectiveText ?? '' } : {}),
       ...(!isSubagent ? { contextTask: task } : {}),
       models: step.models,
+      ...(step.subagentScope ? { subagentScope: step.subagentScope } : {}),
       ...(step.isolateWorktree ? { isolateWorktree: true } : {}),
     };
   });

@@ -14,6 +14,7 @@ const { startWorker } = require('./services/worker-transport.cjs');
 const { createProjectStore } = require('./services/projects.cjs');
 const { modelCatalog, launchOptions, configuredArgs, reportedModel, codexInitializeRequest,
   lightweightRole, remainingQuota, subagentOptions } = require('./providers/models.cjs');
+const { createSubagentScheduler, normalizeSubagentScope, subagentResources, subagentScopePrompt } = require('./services/subagent-scheduler.cjs');
 const { startOrchestrator } = require('./services/orchestrator-transport.cjs');
 const { createCommandApprovals } = require('./services/command-approvals.cjs');
 const { findCodexConversation } = require('./providers/codex/history.cjs');
@@ -66,6 +67,7 @@ let contextWatcher;
 const activeMemoryRuns = new Map();
 const memoryOperations = new Map();
 const deletingSessions = new Map();
+const subagents = createSubagentScheduler();
 
 function withMemory(storage, action) {
   const pending = (memoryOperations.get(storage) ?? Promise.resolve()).then(action);
@@ -137,7 +139,7 @@ const cronScheduler = createCronScheduler({
     return Boolean(parent?.handoffQueue && !parent.exited && !parent.stopping && !deletingSessions.has(parentId) && !shuttingDown);
   },
   getParentContextSummary: parentId => summarizeParentConversation(sessions.get(parentId)),
-  launchSubagent: async ({ job, prompt }) => withMemory(sessions.get(job.parentId)?.contextStorage, async () => {
+  launchSubagent: async ({ job, prompt, signal }) => {
     const parent = sessions.get(job.parentId);
     if (!parent?.handoffQueue || parent.exited || parent.stopping || deletingSessions.has(job.parentId)) {
       throw new Error('O chat orquestrador foi encerrado.');
@@ -152,7 +154,7 @@ const cronScheduler = createCronScheduler({
       prompt,
       cronManaged: true,
       cavemanMode: parentState.cavemanMode ?? parent.cavemanMode,
-    }, parent.directory, parent.contextStorage);
+    }, parent.directory, parent.contextStorage, undefined, undefined, signal);
     emit({ type: 'session-launched', session });
     const live = sessions.get(session.id);
     return {
@@ -167,7 +169,7 @@ const cronScheduler = createCronScheduler({
       },
       stop: () => stopSession(sessions.get(session.id)),
     };
-  }),
+  },
   stopSubagent: sessionId => stopSession(sessions.get(sessionId)),
   deliverReport: async ({ job, run, exitCode, report, error }) => {
     const parent = sessions.get(job.parentId);
@@ -641,6 +643,39 @@ ipcMain.handle('harness:diagnostic', (_, id) => {
 ipcMain.handle('harness:models', (_, expected, id) => controller.harnessModels(expected, id));
 
 async function launchSession(options, directory, contextStorage, restore, workflowChild, signal) {
+  if (options.mode !== 'background-subagent') return startSession(options, directory, contextStorage, restore);
+  if (shuttingDown) throw new Error('O aplicativo está sendo encerrado.');
+  const parent = sessions.get(options.parentId);
+  if (!parent?.subagentQueue || parent.exited || parent.stopping || deletingSessions.has(options.parentId)
+    || parent.contextStorage !== contextStorage || parent.contextId !== (options.contextId ?? 'geral')) {
+    throw new Error('Selecione um orquestrador ativo neste contexto para lançar o subagente.');
+  }
+  const scope = normalizeSubagentScope(workflowChild?.scope ?? restore?.previous.subagentScope ?? options.subagentScope);
+  const restoredWorktree = restore?.previous.worktree?.path;
+  const existingWorktree = restoredWorktree && fs.existsSync(restoredWorktree) ? restoredWorktree : undefined;
+  const newWorktree = !existingWorktree && (options.isolateWorktree === true || workflowChild?.isolateWorktree === true);
+  const inheritedWorktree = parent.worktree?.path && fs.existsSync(parent.worktree.path) ? parent.worktree.path : undefined;
+  const resources = newWorktree ? { read: [], write: [] }
+    : subagentResources(existingWorktree ?? inheritedWorktree ?? directory, scope);
+  const abort = AbortSignal.any([parent.subagentQueue.signal, ...(signal ? [signal] : [])]);
+  const release = await subagents.acquire({ resources, signal: abort, onWait: workflowChild?.onWait ?? options.onWait });
+  try {
+    return await withMemory(contextStorage, async () => {
+      abort.throwIfAborted();
+      if (restore?.previous.id) {
+        if (deletingSessions.has(restore.previous.id)) throw new Error('A sessão está sendo excluída.');
+        await memory.readAgentRecord(contextStorage, options.contextId ?? 'geral', restore.previous.id);
+      }
+      return startSession({ ...options, subagentScope: scope, admittedDirectory: newWorktree ? undefined : existingWorktree ?? inheritedWorktree ?? directory },
+        directory, contextStorage, restore, workflowChild, abort, release);
+    });
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+async function startSession(options, directory, contextStorage, restore, workflowChild = undefined, signal = undefined, releaseSubagent = undefined) {
   if (shuttingDown) throw new Error('O aplicativo está sendo encerrado.');
   const driver = Object.hasOwn(drivers, options.driver) ? drivers[options.driver] : null;
   if (!driver) throw new Error('Harness inválido.');
@@ -687,13 +722,18 @@ async function launchSession(options, directory, contextStorage, restore, workfl
     sessionWorktree = parent.worktree;
   }
   const workingDirectory = sessionWorktree?.path || directory;
+  if (background && options.admittedDirectory !== undefined && workingDirectory !== options.admittedDirectory) {
+    throw new Error('A pasta de trabalho do subagente mudou enquanto ele aguardava. Execute a tarefa novamente.');
+  }
   const context = workflowChild ? { id: contextId }
     : await memory.getContext(contextStorage, contextId, { sessionId: previousId, parentId: parentRecord?.id });
   const previousTask = restore?.previous.task;
-  const request = restore?.fresh && previousTask && !background
+  const taskRequest = restore?.fresh && previousTask && !background
     ? 'Esta sessão reabre a memória da tarefa anterior: ' + previousTask + '. Aguarde a próxima instrução.'
     : restore && background ? 'Retome a tarefa a seguir. Confira o trabalho já registrado e o estado atual dos arquivos antes de repetir ações.\n' + buildSkillRequest(task, skills)
     : buildSkillRequest(task, skills);
+  const request = background && !workflowChild && options.subagentScope
+    ? [subagentScopePrompt(options.subagentScope), taskRequest].join('\n\n') : taskRequest;
   const cavemanMode = normalizeCavemanMode(
     options.cavemanMode,
     parent?.pty?.state?.().cavemanMode ?? parent?.cavemanMode ?? DEFAULT_CAVEMAN_MODE,
@@ -754,6 +794,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
     id, agent: driver.displayName, driver: driver.id, mode, task: task || previousTask || '',
     ...configuration, usage, title,
     integrated, workflowChild: workflowChild ? true : undefined,
+    subagentScope: options.subagentScope,
     worktree: sessionWorktree,
     nativeId: nativeResume ? savedIdentity : integrated ? undefined : newIdentity, parentId: parentRecord?.id,
     parentName: parentRecord?.name, taskId: options.taskId ?? workflowChild?.taskId ?? restore?.previous.taskId,
@@ -790,6 +831,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   let record;
   try {
     if (background && !parentAvailable()) throw new Error('O orquestrador foi encerrado. Selecione outro para continuar.');
+    if (createdWorktree && background && options.subagentScope) await subagentResources(workingDirectory, options.subagentScope);
     if (nativeAntigravity) {
       let currentId = nativeResume ? savedIdentity : undefined;
       identityTracker = trackAntigravityTerminal(process.execPath, { ...process.env, TERM: 'xterm-256color' }, async ({ id, total }) => {
@@ -838,10 +880,10 @@ async function launchSession(options, directory, contextStorage, restore, workfl
             pause: (cronId, paused) => controller.pauseCron(id, cronId, paused),
             cancel: cronId => controller.cancelCron(id, cronId),
           },
-          launchChatChild: child => withMemory(contextStorage, async () => {
+          launchChatChild: async child => {
             const session = await launchSession({ ...child.configuration, driver: child.driver, mode: 'background-subagent',
               contextId, parentId: id, prompt: child.task, workflowManaged: Boolean(child.workflowManaged),
-              taskId: child.taskId, taskRole: child.role, autoRouted: true,
+              taskId: child.taskId, taskRole: child.role, autoRouted: true, subagentScope: child.scope, onWait: child.onWait,
               cavemanMode: terminal.state().cavemanMode },
               directory, contextStorage, undefined, undefined, child.signal);
             emit({ type: 'session-launched', session });
@@ -861,11 +903,11 @@ async function launchSession(options, directory, contextStorage, restore, workfl
               },
               stop: () => stopSession(sessions.get(session.id)),
             };
-          }),
+          },
           launchWorkflowChild: async child => {
             const session = await launchSession({ ...child.options, driver: child.driver, mode: 'background-subagent',
               contextId, parentId: id, prompt: child.name, cavemanMode: terminal.state().cavemanMode,
-              isolateWorktree: Boolean(child.isolateWorktree) }, directory, contextStorage, undefined, child);
+              isolateWorktree: Boolean(child.isolateWorktree) }, directory, contextStorage, undefined, child, child.signal);
             const live = sessions.get(session.id);
             return { reportPath: async () => { await live?.finished; return live?.reportPath; } };
           } })
@@ -890,6 +932,7 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   record = { pty: terminal, output: recoveryNote, log: (restoredOutput + recoveryNote).slice(-memory.LOG_LIMIT), attached: false, exited: false, contextStorage, contextId: context.id, mode, directory, workingDirectory, worktree: sessionWorktree,
     usage, cavemanMode, promptSync,
     handoffQueue: integrated ? new Set() : undefined,
+    subagentQueue: background ? undefined : new AbortController(),
     conversation: integrated || background ? conversationLog(previousConversation) : undefined,
     name: driver.displayName, driver: driver.id, task: (task || previousTask || '').slice(0, 500), finished: new Promise(resolve => { resolveFinished = resolve; }),
     title, saveTitle: run.title, savePlanReview: run.planReview,
@@ -1012,6 +1055,8 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   });
   terminal.onExit(({ exitCode, signal, report, fullReport }) => {
     record.exited = true;
+    releaseSubagent?.();
+    record.subagentQueue?.abort(new Error('O orquestrador foi encerrado.'));
     if (integrated) cronScheduler.clearForParent(id, 'Chat encerrado.');
     record.cancelLimitsProbe?.();
     record.exitCode = exitCode ?? (signal ? 128 + signal : 1);
@@ -1099,6 +1144,7 @@ ipcMain.on('session:resize', (_, id, cols, rows) => {
 function stopSession(session) {
   if (!session || session.exited) return;
   if (!session.stopping) {
+    session.subagentQueue?.abort(new Error('O orquestrador está sendo encerrado.'));
     session.stopping = new Promise((resolve, reject) => {
       const onExit = session.pty.onExit(() => {
         clearTimeout(timeout);
@@ -1120,7 +1166,10 @@ function stopSession(session) {
         onExit.dispose();
         reject(error);
       }
-    }).finally(() => { session.stopping = null; });
+    }).finally(() => {
+      session.stopping = null;
+      if (!session.exited && !shuttingDown && session.subagentQueue?.signal.aborted) session.subagentQueue = new AbortController();
+    });
   }
   return session.stopping;
 }

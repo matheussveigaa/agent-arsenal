@@ -48,7 +48,14 @@ if (args.includes('-p')) {
   }
   const conversationId = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : sessionId;
   send({ event: 'init', conversation_id: conversationId, init: { model } });
-  if (report === 'handoff-steps') {
+  const scopeHold = prompt.match(/^scope-hold ([a-z-]+)$/m)?.[1];
+  if (scopeHold) {
+    const timer = setInterval(() => {
+      if (!fs.existsSync(path.join(__dirname, 'release-scope-' + scopeHold))) return;
+      clearInterval(timer);
+      send({ event: 'result', result: { conversation_id: conversationId, status: 'SUCCESS', response: 'Subagente de escopo liberado' } });
+    }, 25);
+  } else if (report === 'handoff-steps') {
     send({ event: 'step_update', step_update: { conversation_id: conversationId, step_index: 1, state: 'DONE', usage: { total_tokens: 24 } } });
     send({ event: 'step_update', step_update: { conversation_id: conversationId, step_index: 2, state: 'DONE', usage: { total_tokens: 37 } } });
     send({ event: 'result', result: { conversation_id: conversationId, status: 'SUCCESS', response: report, usage: { total_tokens: 61 } } });

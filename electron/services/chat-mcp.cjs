@@ -1,6 +1,7 @@
 const { createServer } = require('node:http');
 const { randomUUID } = require('node:crypto');
 const { once } = require('node:events');
+const { normalizeSubagentScope } = require('./subagent-scheduler.cjs');
 
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const text = (value, isError = false) => ({ content: [{ type: 'text', text: value }], ...(isError && { isError }) });
@@ -23,8 +24,9 @@ const baseTools = [
   },
   {
     name: 'launch_subagent',
-    description: 'Inicia um subagente vinculado a este chat, com o mesmo provedor e pasta. Use explore para busca e leitura, test para executar testes sem corrigir código e general para as demais tarefas. Use quando o usuário solicitar delegação. O repasse chegará ao chat quando terminar.',
-    inputSchema: schema([field('task', 'string', { minLength: 1, maxLength: 10000 }), field('role', 'string', { enum: ['explore', 'test', 'general'] })], ['task']),
+    description: 'Inicia um subagente vinculado a este chat, com o mesmo provedor e pasta. Declare em scope os caminhos relativos de leitura e escrita para permitir trabalho paralelo seguro. Use explore para busca e leitura, test para executar testes sem corrigir código e general para as demais tarefas. Use quando o usuário solicitar delegação. O repasse chegará ao chat quando terminar.',
+    inputSchema: schema([field('task', 'string', { minLength: 1, maxLength: 10000 }), field('role', 'string', { enum: ['explore', 'test', 'general'] }),
+      field('scope', 'object', schema(['read', 'write'].map(key => field(key, 'array', { items: { type: 'string', maxLength: 240 }, maxItems: 32 })), []))], ['task']),
     annotations: { destructiveHint: false, openWorldHint: true },
   },
 ];
@@ -87,7 +89,10 @@ async function callTool({ name, arguments: rawArgs = {} }, actions, signal) {
   }
   if (name === 'launch_subagent' && typeof args.task === 'string' && args.task.trim() && args.task.length <= 10000
     && !args.task.includes('\0') && (args.role === undefined || ['explore', 'test', 'general'].includes(args.role))) {
-    return actions.launch(args.task.trim(), signal, args.role);
+    let scope;
+    try { scope = normalizeSubagentScope(args.scope); }
+    catch (error) { return text(error.message, true); }
+    return scope ? actions.launch(args.task.trim(), signal, args.role, scope) : actions.launch(args.task.trim(), signal, args.role);
   }
   if (actions.cron) {
     if (name === 'schedule_cron' && typeof args.task === 'string' && args.task.trim()
