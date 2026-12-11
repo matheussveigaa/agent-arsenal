@@ -1,5 +1,26 @@
 const tokenCount = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 const percentage = value => Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : undefined;
+const tokenFields = ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning'];
+
+function breakdown(values) {
+  const entries = tokenFields.flatMap(key => tokenCount(values?.[key]) === undefined ? [] : [[key, values[key]]]);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+function sumBreakdowns(samples) {
+  return breakdown(Object.fromEntries(tokenFields.flatMap(key => {
+    const values = Array.from(samples, sample => sample?.[key]);
+    return values.length && values.every(value => value !== undefined) ? [[key, values.reduce((sum, value) => sum + value, 0)]] : [];
+  })));
+}
+
+const claudeBreakdown = value => breakdown({ input: wireTokens(value, ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']),
+  output: value?.output_tokens, cacheRead: value?.cache_read_input_tokens, cacheWrite: value?.cache_creation_input_tokens });
+const codexBreakdown = value => breakdown({ input: value?.inputTokens ?? value?.input_tokens, output: value?.outputTokens ?? value?.output_tokens,
+  cacheRead: value?.cachedInputTokens ?? value?.cached_input_tokens, reasoning: value?.reasoningOutputTokens ?? value?.reasoning_output_tokens });
+const agyBreakdown = value => breakdown({ input: value?.inputTokens ?? value?.input_tokens, output: value?.outputTokens ?? value?.output_tokens,
+  cacheRead: value?.cachedReadTokens ?? value?.cached_read_tokens, cacheWrite: value?.cachedWriteTokens ?? value?.cached_write_tokens,
+  reasoning: value?.thoughtTokens ?? value?.thought_tokens });
 
 function sanitizeByProvider(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -22,6 +43,8 @@ function tokenSnapshot(value) {
     total: tokenCount(value?.total),
     current: tokenCount(value?.current),
     nativeTotal: tokenCount(value?.nativeTotal),
+    ...(breakdown(value?.breakdown) ? { breakdown: breakdown(value.breakdown) } : {}),
+    ...(breakdown(value?.nativeBreakdown) ? { nativeBreakdown: breakdown(value.nativeBreakdown) } : {}),
     ...(byProvider ? { byProvider } : {}),
   };
 }
@@ -171,21 +194,24 @@ function antigravityTurnTokens(usage, acp = false) {
   return wireTokens(usage, [input, output, ...extra]);
 }
 
-function trackWorkerUsage(driver, { nativeTotal = undefined, resumed = false } = {}, publish) {
+function trackWorkerUsage(driver, { nativeTotal = undefined, resumed = false, nativeBreakdown = undefined } = {}, publish) {
   const messages = new Map();
   const streams = new Map();
   const agySteps = new Map();
   let baseline = nativeTotal ?? (resumed ? undefined : 0);
+  let baselineParts = breakdown(nativeBreakdown);
   let previous;
-  function notify(current, nativeTotal) {
-    if (current === previous?.current && nativeTotal === previous?.nativeTotal) return;
-    previous = { current, nativeTotal };
+  function notify(current, nativeTotal = undefined, parts = undefined, nativeParts = undefined) {
+    if (!parts && previous?.current === current) parts = previous?.breakdown;
+    const next = { current, nativeTotal, ...(parts ? { breakdown: parts } : {}), ...(nativeParts ? { nativeBreakdown: nativeParts } : {}) };
+    if (JSON.stringify(previous) === JSON.stringify(next)) return;
+    previous = next;
     publish(previous);
   }
   function claude(event) {
     if (event.type === 'result') {
       const reported = wireTokens(event.usage, claudeFields);
-      if (reported !== undefined) notify(reported);
+      if (reported !== undefined) notify(reported, undefined, claudeBreakdown(event.usage));
       return;
     }
     let id, usage;
@@ -206,21 +232,23 @@ function trackWorkerUsage(driver, { nativeTotal = undefined, resumed = false } =
       if (value !== undefined) counts[field] = Math.max(value, counts[field] ?? 0);
     }
     messages.set(id, counts);
-    notify([...messages.values()].reduce((sum, counts) => sum + wireTokens(counts, claudeFields), 0));
+    notify([...messages.values()].reduce((sum, counts) => sum + wireTokens(counts, claudeFields), 0), undefined,
+      sumBreakdowns([...messages.values()].map(claudeBreakdown)));
   }
   function antigravity(event) {
     if (event.event === 'result') {
       const total = antigravityTurnTokens(event.result?.usage);
-      if (total !== undefined) notify(total);
+      if (total !== undefined) notify(total, undefined, agyBreakdown(event.result?.usage));
     } else if (event.event === 'usage') {
       const total = antigravityTurnTokens(event.usage);
-      if (total !== undefined) notify(total);
+      if (total !== undefined) notify(total, undefined, agyBreakdown(event.usage));
     } else if (event.event === 'step_update' && event.step_update?.usage) {
       const total = antigravityTurnTokens(event.step_update.usage);
       if (total === undefined) return;
       const key = Number.isSafeInteger(event.step_update.step_index) ? event.step_update.step_index : agySteps.size;
-      agySteps.set(key, Math.max(total, agySteps.get(key) ?? 0));
-      notify([...agySteps.values()].reduce((sum, value) => sum + value, 0));
+      if (total >= (agySteps.get(key)?.total ?? 0)) agySteps.set(key, { total, parts: agyBreakdown(event.step_update.usage) });
+      const steps = [...agySteps.values()];
+      notify(steps.reduce((sum, value) => sum + value.total, 0), undefined, sumBreakdowns(steps.map(value => value.parts)));
     }
   }
   return {
@@ -229,16 +257,22 @@ function trackWorkerUsage(driver, { nativeTotal = undefined, resumed = false } =
       else if (driver === 'antigravity') antigravity(event);
       else if (event.type === 'turn.completed') {
         const total = wireTokens(event.usage, ['input_tokens', 'output_tokens']);
-        if (total !== undefined) this.codex(total);
+        if (total !== undefined) this.codex(total, false, total, event.usage, event.usage);
       }
     },
-    codex(total, replay = false, last) {
+    codex(total, replay = false, last = undefined, totalWire = undefined, lastWire = undefined) {
       if (tokenCount(total) === undefined) return;
-      if (replay) { baseline = total; return; }
+      const parts = codexBreakdown(totalWire);
+      const lastParts = codexBreakdown(lastWire);
+      if (replay) { baseline = total; baselineParts = parts; return; }
       // Older app-servers may skip the historical snapshot on resume. The first live increment supplies the baseline.
       if (baseline === undefined && tokenCount(last) !== undefined && last <= total) baseline = total - last;
-      if (baseline !== undefined && total < baseline) baseline = 0;
-      notify(baseline === undefined ? undefined : total - baseline, total);
+      if (baseline !== undefined && total < baseline) { baseline = 0; baselineParts = undefined; }
+      baselineParts ??= baseline > 0 && total - baseline === last && parts && lastParts
+        ? breakdown(Object.fromEntries(tokenFields.map(key => [key, parts[key] - lastParts[key]]))) : undefined;
+      const currentParts = baseline === 0 ? parts : parts && baselineParts
+        ? breakdown(Object.fromEntries(tokenFields.map(key => [key, parts[key] - baselineParts[key]]))) : undefined;
+      notify(baseline === undefined ? undefined : total - baseline, total, currentParts, parts);
     },
   };
 }

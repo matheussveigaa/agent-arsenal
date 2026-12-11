@@ -273,7 +273,7 @@ function createSessionController(deps) {
       instructions, limit: 16000, chatTools: step?.execution !== 'subagent', cavemanMode,
       ...(step?.execution === 'subagent'
         ? { parent: { id, name: session.name }, includeParentTask: false }
-        : session.promptSync ? { syncState: session.promptSync } : {}),
+        : {}),
     });
     const message = memory.archiveOutput(text.trim());
     let workflow;
@@ -303,9 +303,15 @@ function createSessionController(deps) {
     let messageId;
     if (workflow) session.pty.startWorkflow(workflow, { replace: Boolean(workflowOptions?.replaceUnfinished) });
     else {
-      const { prompt, commit } = memory.buildContextPromptWithMeta(context, id, request, {
-        instructions, limit: 16000, chatTools: true, cavemanMode, syncState: session.promptSync,
+      const buildTurn = (currentContext, currentInstructions) => memory.buildContextPromptWithMeta(currentContext, id, request, {
+        instructions: currentInstructions, limit: 16000, chatTools: true,
+        cavemanMode: session.pty.state().cavemanMode ?? cavemanMode, syncState: session.promptSync,
       });
+      const preparePrompt = async () => buildTurn(
+        await memory.getContext(session.contextStorage, session.contextId, { sessionId: id }),
+        await readProjectInstructions(session.workingDirectory || session.directory),
+      );
+      const { prompt } = buildTurn(context, instructions);
       if (prompt.length > 16000 || prompt.includes('\0')) {
         throw new Error('Reduza o tamanho da mensagem, das skills ou do AGENTS.md para continuar.');
       }
@@ -313,12 +319,11 @@ function createSessionController(deps) {
       const skills = selectedSkills.map(({ id: skillId, scope, name }) => ({ id: skillId, scope, name }));
       messageId = randomUUID();
       if (!session.pty.push(
-        { id: messageId, prompt, message, text, images, skills, label: '[Você] ' + message.replace(/\n/g, '\r\n') + imageLabel },
+        { id: messageId, prompt, preparePrompt, message, text, images, skills, label: '[Você] ' + message.replace(/\n/g, '\r\n') + imageLabel },
         force ? { force: true } : undefined,
       )) {
         throw new Error('A fila de mensagens do orquestrador está cheia.');
       }
-      commit();
     }
     if (!session.task && !session.title) {
       session.title = (message || 'Considere as imagens anexadas.').slice(0, 500);

@@ -151,7 +151,10 @@ function run(prompt, resumed, images = []) {
     const last = usagePrompt[1] === 'second';
     if (rpc) {
       const usage = (total, increment, thread = threadId) => send({ method: 'thread/tokenUsage/updated', params: {
-        threadId: thread, turnId, tokenUsage: { total: { totalTokens: total }, last: { totalTokens: increment } },
+        threadId: thread, turnId, tokenUsage: {
+          total: { totalTokens: total, inputTokens: total - Math.floor(total / 2), outputTokens: Math.floor(total / 2), cachedInputTokens: Math.floor(total / 4) },
+          last: { totalTokens: increment, inputTokens: increment - Math.floor(increment / 2), outputTokens: Math.floor(increment / 2), cachedInputTokens: Math.floor(increment / 4) },
+        },
       } });
       send({ method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex',
         primary: { usedPercent: 37, windowDurationMins: 300 } } } });

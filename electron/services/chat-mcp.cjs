@@ -23,8 +23,8 @@ const baseTools = [
   },
   {
     name: 'launch_subagent',
-    description: 'Inicia um subagente do Agent Arsenal vinculado a este chat, com o mesmo provedor e pasta. Use quando o usuário solicitar delegação. O repasse chegará ao chat quando o subagente terminar.',
-    inputSchema: schema([field('task', 'string', { minLength: 1, maxLength: 10000 })]),
+    description: 'Inicia um subagente vinculado a este chat, com o mesmo provedor e pasta. Use explore para busca e leitura, test para executar testes sem corrigir código e general para as demais tarefas. Use quando o usuário solicitar delegação. O repasse chegará ao chat quando terminar.',
+    inputSchema: schema([field('task', 'string', { minLength: 1, maxLength: 10000 }), field('role', 'string', { enum: ['explore', 'test', 'general'] })], ['task']),
     annotations: { destructiveHint: false, openWorldHint: true },
   },
 ];
@@ -86,8 +86,8 @@ async function callTool({ name, arguments: rawArgs = {} }, actions, signal) {
     return text([skill.name, skill.skillDirectory && 'Pasta da skill: ' + skill.skillDirectory, skill.instructions].filter(Boolean).join('\n\n'));
   }
   if (name === 'launch_subagent' && typeof args.task === 'string' && args.task.trim() && args.task.length <= 10000
-    && !args.task.includes('\0')) {
-    return actions.launch(args.task.trim(), signal);
+    && !args.task.includes('\0') && (args.role === undefined || ['explore', 'test', 'general'].includes(args.role))) {
+    return actions.launch(args.task.trim(), signal, args.role);
   }
   if (actions.cron) {
     if (name === 'schedule_cron' && typeof args.task === 'string' && args.task.trim()

@@ -89,6 +89,31 @@ async function verifyMemory(temporary, driver) {
   assert.match(compact, /Repasse próprio revisado/);
   assert(compact.endsWith('Próximo pedido'));
 
+  const syncState = memory.createPromptSyncState();
+  const limited = memory.buildContextPromptWithMeta(context, id, 'Próximo pedido', { instructions, limit, syncState });
+  assert.doesNotMatch(limited.prompt, /Notas gerais verificadas/);
+  limited.commit();
+  const recovered = memory.buildContextPromptWithMeta(context, id, 'Pedido seguinte', { instructions, syncState });
+  assert.match(recovered.prompt, /Notas gerais verificadas/);
+  recovered.commit();
+  assert.match(memory.buildContextPromptWithMeta({ ...context, projectNotes: '' }, id, 'Pedido final', {
+    instructions, syncState,
+  }).prompt, /Resumo do projeto: removido/);
+
+  const report = '\x1b[31mInício\x1b[0m\n' + 'linha normal\n'.repeat(200) + 'ERROR src/check.ts:25\n'
+    + 'linha normal\n'.repeat(200) + 'Teste falhou: detalhe final';
+  const payload = JSON.parse(memory.handoffPrompt([
+    { task: 'Primeiro', agent: driver.displayName, result: report, exitCode: 1, reportPath: 'session.report.txt' },
+    { task: 'Segundo', agent: driver.displayName, result: 'ok', exitCode: 0 },
+  ]).split('\n\n').at(-1));
+  assert.equal(payload.length, 2);
+  assert.equal(payload[0].saida, 1);
+  assert.equal(payload[0].relatorio, 'session.report.txt');
+  assert(payload[0].resultado.length <= 1200);
+  assert.match(payload[0].resultado, /ERROR src\/check.ts:25/);
+  assert.match(payload[0].resultado, /Teste falhou: detalhe final/);
+  assert.doesNotMatch(payload[0].resultado, /\x1b/);
+
   const retryId = randomUUID();
   const childContext = await memory.getContext(store, contextId, { sessionId: linked, parentId: id });
   const childPrompt = memory.buildContextPrompt(childContext, retryId, 'Retome a tarefa', {

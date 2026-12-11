@@ -68,13 +68,16 @@ async function modelCatalog(driver, binary, cwd) {
     }
     function receive(reply) {
       if (agy) {
+        if (reply.id === 3 && models.size) return finish();
         if (reply.error) return unavailable();
         if (reply.id === 1 && reply.result?.protocolVersion === 1) {
           send(antigravity.rpc(2, 'session/new', { cwd, mcpServers: [] }));
         } else if (reply.id === 2 && reply.result?.sessionId) {
           for (const model of antigravity.antigravityModels(reply.result, item)) add(model);
           send(antigravity.rpc(3, 'session/close', { sessionId: reply.result.sessionId }));
-        } else if (reply.id === 3) finish();
+          const closeGrace = setTimeout(() => models.size ? finish() : unavailable(), 400);
+          child.once('close', () => clearTimeout(closeGrace));
+        } else if (reply.id === 3) unavailable();
       } else if (codex) {
         if (reply.id === 1) {
           if (!reply.result) return unavailable();
@@ -129,4 +132,36 @@ function reportedModel(model, effort) {
   };
 }
 
-module.exports = { launchOptions, configuredArgs, modelCatalog, codexInitializeRequest, reportedModel };
+function lightweightRole(task) {
+  const lead = task.trim().split('\n', 1)[0];
+  if (/\b(?:fix|implement|edit|update|repair|corrij\w*|implement\w*|alter\w*|modifi\w*)\b/i.test(lead)) return undefined;
+  if (/^(?:run|execute|rode|rodar|execute|executar)\b.{0,40}\b(?:tests?|testes?|lint|typecheck)\b/i.test(lead)) return 'test';
+  if (/^(?:find|search|inspect|locate|explore|read|list|busque|buscar|localize|localizar|inspecione|explore|leia|liste)\b/i.test(lead)) return 'explore';
+}
+
+function remainingQuota(limits, now = Date.now()) {
+  const active = (limits ?? []).filter(limit => Number.isFinite(limit.remaining) && limit.updatedAt >= now - 120000
+    && (!limit.resetsAt || limit.resetsAt * 1000 > now)
+    && (limit.minutes === 300 || limit.minutes === 10080 || /^(five_hour|seven_day|codex:(primary|secondary))$/.test(limit.id)));
+  return Math.min(100, ...active.map(limit => limit.remaining));
+}
+
+function subagentOptions(inherited, explicit, catalog, role, limits) {
+  const quota = remainingQuota(limits);
+  const cheap = !explicit?.model && (role === 'explore' || role === 'test');
+  const light = cheap && catalog.find(model => (!explicit?.effort || model.efforts.includes(explicit.effort))
+    && /(?:^|[- /_:])(?:haiku|mini|flash|nano|lite|luna|hydrogen)(?:$|[- /_:.\d])/i.test(model.resolvedId ?? model.id));
+  const model = explicit?.model ?? (light ? light.id : inherited.model);
+  const selected = light || catalog.find(item => model ? item.id === model || item.resolvedId === model : item.isDefault);
+  const effort = explicit?.effort ?? inherited.effort;
+  if (explicit?.effort || !selected?.efforts.length) return { model, effort: light && !explicit?.effort ? undefined : effort };
+  const ceiling = cheap || quota <= 15 ? 'low' : quota <= 40 ? 'medium' : undefined;
+  if (!ceiling) return { model, effort };
+  const order = [...efforts];
+  const original = effort ?? selected.defaultEffort;
+  const max = original ? Math.min(order.indexOf(ceiling), order.indexOf(original)) : order.indexOf(ceiling);
+  const reduced = order.slice(0, max + 1).reverse().find(level => selected.efforts.includes(level));
+  return { model, effort: reduced ?? (light ? undefined : effort) };
+}
+
+module.exports = { launchOptions, configuredArgs, modelCatalog, codexInitializeRequest, reportedModel, lightweightRole, remainingQuota, subagentOptions };

@@ -10,7 +10,7 @@ const { createTelemetryHistoryStore } = require('../../electron/services/telemet
 const { createTelemetryService } = require('../../electron/services/telemetry.cjs');
 const memory = require('../../electron/services/contexts.cjs');
 
-async function runProviderTurn(driver, scriptPath, cwd, prompt) {
+async function runProviderTurn(driver, scriptPath, cwd, prompt, saveTaskUsage) {
   const orchestrator = startOrchestrator({
     command: process.execPath,
     prefix: [scriptPath],
@@ -18,6 +18,7 @@ async function runProviderTurn(driver, scriptPath, cwd, prompt) {
     driver,
     configuration: {},
     newIdentity: '87654321-1234-1234-1234-123456789abc',
+    saveTaskUsage,
   });
 
   let latestUsage;
@@ -33,7 +34,7 @@ async function runProviderTurn(driver, scriptPath, cwd, prompt) {
     });
   });
 
-  assert.equal(orchestrator.push({ prompt, message: prompt, label: '[Você] ' + prompt }), true);
+  assert.equal(orchestrator.push({ id: 'task-parity', prompt, message: prompt, label: '[Você] ' + prompt }), true);
   await idle;
   const exited = new Promise(resolve => orchestrator.onExit(resolve));
   orchestrator.kill();
@@ -70,9 +71,21 @@ test('paridade de telemetria: Claude Code, OpenAI Codex e Antigravity registram 
   const recordedByProvider = {};
   for (const providerId of ['claude', 'codex', 'antigravity']) {
     const driver = drivers[providerId];
-    const usage = await runProviderTurn(driver, scriptByProvider[providerId], project, 'usage-first');
+    const samples = [];
+    const prompt = providerId === 'antigravity' ? 'usage-breakdown' : 'usage-first';
+    const usage = await runProviderTurn(driver, scriptByProvider[providerId], project, prompt, sample => samples.push(sample));
     assert.ok(usage && Number.isSafeInteger(usage.total) && usage.total > 0, `${providerId} deve reportar tokens > 0`);
     assert.equal(usage.byProvider?.[providerId], usage.total, `${providerId} deve preencher usage.byProvider.${providerId}`);
+    assert.equal(samples.length, 1);
+    assert.equal(samples[0].id, 'task-parity');
+    assert.equal(samples[0].provider, providerId);
+    assert.equal(samples[0].exitCode, 0);
+    assert.equal(samples[0].total, usage.total);
+    assert.deepEqual(samples[0].tokens, {
+      claude: { input: 24, output: 37, cacheRead: 14 },
+      codex: { input: 31, output: 30, cacheRead: 15 },
+      antigravity: { input: 13, output: 3, cacheRead: 5, cacheWrite: 1, reasoning: 2 },
+    }[providerId]);
     recordedByProvider[providerId] = usage.total;
 
     const run = await memory.startRun(storage, 'geral', {

@@ -1201,6 +1201,20 @@ async function verifyChatHistory(app, task) {
       const { BrowserWindow } = process.mainModule.require('electron');
       for (const window of BrowserWindow.getAllWindows()) window.webContents.send('arsenal:event', { type: 'workspace-changed' });
     })()`);
+    for (const [driver, model] of [
+      ['claude', 'claude-haiku-test'], ['codex', 'gpt-6-luna'], ['antigravity', 'gemini-flash'],
+    ]) {
+      const launch = options => app.run(`window.arsenal.launch(${JSON.stringify({ project: alpha, contextId: 'geral', driver, ...options })})`);
+      const parent = await launch({ mode: 'interactive', integrated: true, prompt: 'usage-first' });
+      const task = 'Localize a definição usada no teste ' + driver;
+      const child = await launch({ mode: 'background-subagent', parentId: parent.id, prompt: task });
+      assert.equal(child.driver, driver);
+      assert.equal(child.model, model);
+      assert.equal(child.effort, 'low');
+      const completed = await waitFor(async () => (await readAgentMemory()).agents.find(agent => agent.id === child.id && agent.exitCode === 0));
+      assert.equal(completed.model, model);
+      assert.equal(completed.parentId, parent.id);
+    }
     for (const [source, target] of [['claude', 'codex'], ['codex', 'claude']]) {
       const task = 'provider-switch-work: ' + source;
       const handoff = 'Progresso revisado de ' + source;

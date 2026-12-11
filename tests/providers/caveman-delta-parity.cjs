@@ -59,19 +59,25 @@ test('paridade entre provedores: sendPrompt gera prompts e deltas idênticos par
   await fs.mkdir(projectDir, { recursive: true });
   await fs.writeFile(path.join(projectDir, 'AGENTS.md'), 'Regra fixa do projeto para teste de paridade.\n' + 'A'.repeat(400), 'utf8');
   const storageDir = await memory.openProjectStorage(userDataDir, projectDir);
-  await memory.saveMemory(storageDir, 'geral', 'project', 'Resumo estável do projeto.');
 
   const promptsByProvider = {};
 
   for (const providerId of providers) {
+    await memory.saveMemory(storageDir, 'geral', 'project', 'Resumo estável do projeto.');
     const pushed = [];
     const sessionId = '11111111-1111-4111-8111-111111111111';
     let currentCaveman = 'ultra';
+    const queued = [];
+    const dispatch = async item => {
+      const { prompt, commit } = await item.preparePrompt();
+      pushed.push(prompt);
+      commit();
+    };
     const fakePty = {
       state: () => ({ running: false, queued: 0, approvals: [], questions: [], autonomous: false, cavemanMode: currentCaveman, pendingMessages: [] }),
       preview: () => ({ drafts: [], tools: [] }),
       setCavemanMode(mode) { currentCaveman = mode; return true; },
-      push(item) { pushed.push(item.prompt); return true; },
+      push(item) { queued.push(item); return true; },
     };
 
     const sessions = new Map([[sessionId, {
@@ -113,9 +119,12 @@ test('paridade entre provedores: sendPrompt gera prompts e deltas idênticos par
     });
 
     await controller.sendPrompt(sessionId, 'Primeira mensagem');
+    await dispatch(queued.shift());
     await controller.sendPrompt(sessionId, 'Segunda mensagem');
+    await dispatch(queued.shift());
     controller.setCavemanMode(projectDir, 'geral', sessionId, 'lite');
     await controller.sendPrompt(sessionId, 'Terceira mensagem');
+    await dispatch(queued.shift());
 
     assert.equal(pushed.length, 3);
     assert.ok(pushed[0].includes('Instruções do AGENTS.md'), `${providerId}: 1º turno deve incluir AGENTS.md`);
@@ -124,6 +133,21 @@ test('paridade entre provedores: sendPrompt gera prompts e deltas idênticos par
     assert.ok(!pushed[1].includes('Resumo do projeto:'), `${providerId}: 2º turno não deve repetir resumo`);
     assert.ok(!pushed[2].includes('Instruções do AGENTS.md'), `${providerId}: 3º turno não deve repetir AGENTS.md`);
     assert.ok(pushed[2].includes('Modo Caveman (lite)'), `${providerId}: 3º turno deve enviar atualização para lite`);
+
+    await memory.saveMemory(storageDir, 'geral', 'project', 'DELTA_QUE_PRECISA_CHEGAR');
+    await controller.sendPrompt(sessionId, 'Mensagem removida');
+    await controller.sendPrompt(sessionId, 'Mensagem que ficou');
+    queued.shift();
+    await dispatch(queued.shift());
+    assert.match(pushed[3], /DELTA_QUE_PRECISA_CHEGAR/);
+
+    await memory.saveMemory(storageDir, 'geral', 'project', 'DELTA_MAIS_NOVO');
+    await controller.sendPrompt(sessionId, 'Envio mais antigo');
+    await controller.sendPrompt(sessionId, 'Envio antecipado');
+    await dispatch(queued.pop());
+    await dispatch(queued.shift());
+    assert.match(pushed[4], /DELTA_MAIS_NOVO/);
+    assert.doesNotMatch(pushed[5], /DELTA_MAIS_NOVO/);
 
     promptsByProvider[providerId] = pushed;
   }
