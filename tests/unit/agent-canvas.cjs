@@ -16,27 +16,28 @@ function load(name, imports) {
 }
 
 const agents = load('agents.tsx', {});
-const { canvasGroups, canvasStatus } = load('agent-canvas-model.ts', { './agents': agents });
+const { canvasGroup, canvasStatus } = load('agent-canvas-model.ts', { './agents': agents });
 
 for (const driver of ['claude', 'codex', 'antigravity', 'future-provider']) {
-  test(`Canvas de ${driver} preserva vínculos e filtra sessões encerradas`, () => {
+  test(`Canvas de ${driver} isola a conversa atual e preserva os repasses vinculados`, () => {
     const root = { id: 'parent', driver, mode: 'interactive', archived: true };
     const live = { id: 'live', driver, mode: 'background-subagent', parentId: root.id, archived: true, live: true };
     const done = { id: 'done', driver, mode: 'background-subagent', parentId: root.id, exitCode: 0 };
     const orphan = { id: 'orphan', driver, mode: 'background-subagent', parentId: 'removed' };
-    const groups = [
-      { id: root.id, root, children: [live, done] },
-      { id: 'removed', children: [orphan] },
-      { id: 'closed', root: { ...root, id: 'closed' }, children: [] },
-    ];
+    const standalone = { ...orphan, id: 'solo', parentId: undefined };
+    const other = { ...standalone, id: 'other' };
+    const closed = { ...root, id: 'closed' };
+    const groups = agents.groupSessions([root, live, done, orphan, standalone, other, closed]);
 
-    assert.strictEqual(canvasGroups(groups, true), groups);
-    const active = canvasGroups(groups, false);
-    assert.deepEqual(active.map(group => group.id), ['parent', 'removed']);
-    assert.strictEqual(active[0].root, root);
-    assert.deepEqual(active.map(group => group.children), [[live], [orphan]]);
-    assert.deepEqual(canvasGroups([{ ...groups[0], children: [{ ...live, exitCode: 0 }] }], false), []);
-    assert.deepEqual(canvasGroups([{ ...groups[0], root: { ...root, archived: false }, children: [] }], false)[0].children, []);
+    for (const session of [root, live, done]) {
+      const branch = canvasGroup(groups, session);
+      assert.strictEqual(branch.root, root);
+      assert.deepEqual(branch.children, [live, done]);
+    }
+    assert.deepEqual(canvasGroup(groups, orphan).children, [orphan]);
+    assert.deepEqual(canvasGroup(groups, standalone).children, [standalone]);
+    assert.deepEqual(canvasGroup(groups, closed).children, []);
+    assert.equal(canvasGroup(groups, { ...root, id: 'absent' }), undefined);
   });
 
   test(`Canvas de ${driver} atualiza estado e repasse com os eventos comuns`, () => {

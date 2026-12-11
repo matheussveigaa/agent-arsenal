@@ -1,13 +1,11 @@
-import { isSessionRunning, sessionStatus, sessionStatusTone, type AgentSession, type SessionGroup } from './agents';
+import { sessionStatus, sessionStatusTone, type AgentSession, type SessionGroup } from './agents';
 import type { SessionActivity } from './orchestrator';
 
-export function canvasGroups(groups: SessionGroup[], showAll: boolean) {
-  if (showAll) return groups;
-
-  return groups.flatMap(group => {
-    const children = group.children.filter(isSessionRunning);
-    return children.length || (group.root && isSessionRunning(group.root)) ? [{ ...group, children }] : [];
-  });
+export function canvasGroup(groups: SessionGroup[], session: AgentSession) {
+  const id = session.mode === 'interactive' ? session.id : session.parentId ?? '';
+  const group = groups.find(group => group.id === id);
+  if (!group || id) return group;
+  return { ...group, children: group.children.filter(child => child.id === session.id) };
 }
 
 export function canvasStatus(session: AgentSession, activity?: SessionActivity) {

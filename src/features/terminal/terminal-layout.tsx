@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { AppWindow, ArrowLeft, ChevronDown, ChevronUp, Maximize2, Minimize2, PanelBottom } from 'lucide-react';
+import { AppWindow, ChevronDown, ChevronUp, Maximize2, Minimize2, PanelBottom } from 'lucide-react';
 import './terminal-layout.css';
 
 const MIN_HEIGHT = 240;
@@ -20,18 +20,22 @@ export function TerminalLayout({
   onError,
   collapsed: controlledCollapsed,
   onCollapsedChange,
-  sidePane,
+  embedded = false,
+  embeddedTarget,
+  toolbarAction,
 }: {
   children(host: Document): ReactNode;
   onError(message: string): void;
   collapsed?: boolean;
   onCollapsedChange?(collapsed: boolean): void;
-  sidePane?: { open: boolean; back(): void; title: string; conversation: boolean };
+  embedded?: boolean;
+  embeddedTarget?: HTMLElement | null;
+  toolbarAction?: ReactNode;
 }) {
   const [height, setHeight] = useState(loadHeight);
   const [popup, setPopup] = useState<Window | null>(null);
   const [uncontrolledCollapsed, setUncontrolledCollapsed] = useState(false);
-  const collapsed = !sidePane && (controlledCollapsed ?? uncontrolledCollapsed);
+  const collapsed = !embedded && (controlledCollapsed ?? uncontrolledCollapsed);
   const setCollapsed = (next: boolean | ((value: boolean) => boolean)) => {
     const value = typeof next === 'function' ? next(collapsed) : next;
     if (onCollapsedChange) onCollapsedChange(value);
@@ -42,7 +46,6 @@ export function TerminalLayout({
   const [limit, setLimit] = useState(() => Math.max(MIN_HEIGHT, window.innerHeight - WORKSPACE_MIN_HEIGHT - 80));
   const [host] = useState(() => document.createElement('div'));
   const mount = useRef<HTMLDivElement>(null);
-  const backButton = useRef<HTMLButtonElement>(null);
   const popupRef = useRef<Window | null>(null);
   const drag = useRef<{ y: number; height: number; current: number } | null>(null);
   const actualHeight = maximized ? limit : Math.min(Math.max(height, minHeight), limit);
@@ -87,16 +90,13 @@ export function TerminalLayout({
     if (close && !child.closed) child.close();
   }
 
-  const dockedAtSide = Boolean(sidePane);
   useLayoutEffect(() => {
-    if (dockedAtSide) reattach();
-  }, [dockedAtSide]);
-
-  useLayoutEffect(() => {
-    if (sidePane?.open && backButton.current?.getClientRects().length) {
-      backButton.current.focus();
+    if (embedded) reattach();
+    if (!popupRef.current) {
+      const target = (embedded && embeddedTarget) || mount.current;
+      if (target && host.parentElement !== target) target.appendChild(host);
     }
-  }, [sidePane?.open]);
+  }, [embedded, embeddedTarget, host]);
 
   useEffect(() => window.arsenal.onEvent(event => {
     if (event.type === 'terminal-window-closed' && popupRef.current?.closed) reattach(false);
@@ -150,6 +150,7 @@ export function TerminalLayout({
 
   return <>
     <div ref={mount}
+      hidden={embedded}
       className={'terminal-mount' + (popup ? ' terminal-placeholder' : '') + (collapsed ? ' collapsed' : '')}
       style={{ '--terminal-height': actualHeight + 'px' } as React.CSSProperties}>
       {popup && <>
@@ -158,8 +159,8 @@ export function TerminalLayout({
       </>}
     </div>
     {createPortal(<section className={'terminal-dock' + (collapsed && !popup ? ' collapsed' : '')}
-      aria-label={sidePane?.conversation ? 'Conversa da sessão' : 'Terminal'}>
-      {!sidePane && !popup && !collapsed && <div className="terminal-resize" tabIndex={0} role="separator" aria-orientation="horizontal"
+      aria-label={embedded ? 'Conversa da sessão' : 'Terminal'}>
+      {!embedded && !popup && !collapsed && <div className="terminal-resize" tabIndex={0} role="separator" aria-orientation="horizontal"
         aria-label="Altura do terminal" aria-valuemin={minHeight} aria-valuemax={limit} aria-valuenow={actualHeight}
         onPointerDown={event => {
           if (event.button !== 0) return;
@@ -180,18 +181,16 @@ export function TerminalLayout({
           event.preventDefault();
           resizeTo(event.key === 'Home' ? minHeight : event.key === 'End' ? limit : actualHeight + (event.key === 'ArrowUp' ? 24 : -24));
         }} />}
-      <div className="terminal-toolbar">
-        {sidePane && <button ref={backButton} type="button" className="context-action canvas-back" onClick={sidePane.back}>
-          <ArrowLeft size={15} aria-hidden="true"/> Voltar ao Canvas
-        </button>}
-        <strong title={sidePane?.title}>{sidePane?.title ?? 'Terminal'}</strong>
-        {!sidePane && <div className="terminal-placement">
+      {!embedded && <div className="terminal-toolbar">
+        <strong>Terminal</strong>
+        {toolbarAction}
+        <div className="terminal-placement">
           {popup && <button type="button" title="Encaixar embaixo" aria-label="Encaixar embaixo" onClick={() => reattach()}><PanelBottom size={16}/></button>}
           {!popup && <button type="button" title="Abrir em janela separada" aria-label="Abrir em janela separada" onClick={detach}><AppWindow size={16}/></button>}
           {!popup && !collapsed && <button type="button" title={maximized ? 'Restaurar altura' : 'Maximizar altura'} aria-label={maximized ? 'Restaurar altura' : 'Maximizar altura'} onClick={() => setMaximized(value => !value)}>{maximized ? <Minimize2 size={16}/> : <Maximize2 size={16}/>}</button>}
           {!popup && <button type="button" title={collapsed ? 'Expandir painel' : 'Recolher painel'} aria-label={collapsed ? 'Expandir painel' : 'Recolher painel'} onClick={() => setCollapsed(value => !value)}>{collapsed ? <ChevronUp size={16}/> : <ChevronDown size={16}/>}</button>}
-        </div>}
-      </div>
+        </div>
+      </div>}
       <div className="terminal-dock-content" hidden={collapsed && !popup}>{children(popup?.document ?? document)}</div>
     </section>, host)}
   </>;

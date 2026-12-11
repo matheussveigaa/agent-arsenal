@@ -1,81 +1,57 @@
-import { Maximize, Network } from 'lucide-react';
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { EmptyState } from '../../shared/ui/ui';
+import { ArrowLeft, Network } from 'lucide-react';
+import { useLayoutEffect, useRef, type Ref } from 'react';
 import { SessionProviderIcon, sessionTitle, type AgentSession, type SessionGroup } from './agents';
-import { canvasGroups, canvasStatus } from './agent-canvas-model';
+import { canvasStatus } from './agent-canvas-model';
 import type { SessionActivity } from './orchestrator';
 import './agent-canvas.css';
 
-export function AgentCanvas({ groups, currentId, closing, activity, select }: {
-  groups: SessionGroup[];
-  currentId?: string;
+export function AgentCanvas({ group, currentId, closing, activity, chatTarget, closeButton, select, close }: {
+  group: SessionGroup;
+  currentId: string;
   closing: string[];
   activity: Record<string, SessionActivity>;
+  chatTarget: Ref<HTMLDivElement>;
+  closeButton: Ref<HTMLButtonElement>;
   select(id: string, card: HTMLButtonElement): void;
+  close(): void;
 }) {
-  const [showAll, setShowAll] = useState(false);
-  const [fit, setFit] = useState(false);
-  const [scale, setScale] = useState(1);
-  const viewport = useRef<HTMLDivElement>(null);
-  const graph = useRef<HTMLUListElement>(null);
-  const visible = useMemo(() => canvasGroups(groups, showAll), [groups, showAll]);
-  const hasSessions = visible.length > 0;
-
+  const currentCard = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    const area = viewport.current;
-    const map = graph.current;
-    if (!fit || !area || !map) return;
-
-    const resize = () => {
-      if (area.clientWidth && map.offsetWidth) {
-        setScale(Math.max(0.75, Math.min(1, area.clientWidth / map.offsetWidth)));
-      }
-    };
-    resize();
-    area.scrollTo(0, 0);
-    const observer = new ResizeObserver(resize);
-    observer.observe(area);
-    observer.observe(map);
-    return () => observer.disconnect();
-  }, [fit, hasSessions]);
+    currentCard.current?.scrollIntoView({ block: 'nearest' });
+  }, [currentId]);
 
   function card(session: AgentSession) {
     const title = sessionTitle(session);
+    const selected = currentId === session.id;
     const { tone, label } = canvasStatus(session, activity[session.id]);
-    return <button type="button" className="agent-canvas-card" aria-pressed={currentId === session.id}
-      disabled={closing.includes(session.id)} onClick={event => select(session.id, event.currentTarget)}>
-      <strong title={title}>{title}</strong>
-      <span className="agent-canvas-card-meta">
-        <SessionProviderIcon session={session}/>
-        <span>{session.name}</span>
-      </span>
-      <span className={`agent-status tone-${tone}`}>{label}</span>
-    </button>;
+    return <article ref={selected ? currentCard : undefined} className="agent-canvas-card" aria-label={title}>
+      <button type="button" className="agent-canvas-card-select" aria-expanded={selected}
+        disabled={closing.includes(session.id)} onClick={event => select(session.id, event.currentTarget)}>
+        <span className="agent-canvas-card-meta">
+          <SessionProviderIcon session={session}/>
+          {session.mode === 'interactive' ? 'Orquestrador' : 'Subagente'} · {session.name}
+        </span>
+        <strong>{title}</strong>
+        <span className={`agent-status tone-${tone}`}>{label}</span>
+      </button>
+      {selected && <div ref={chatTarget} className="agent-canvas-chat"/>}
+    </article>;
   }
 
-  return <section className="agent-canvas panel" aria-label="Canvas de sessões">
-    <div className="agent-canvas-toolbar">
-      <div className="ui-selector" role="group" aria-label="Filtrar Canvas">
-        <button type="button" aria-pressed={!showAll} onClick={() => setShowAll(false)}>Em andamento</button>
-        <button type="button" aria-pressed={showAll} onClick={() => setShowAll(true)}>Todas</button>
+  return <section className="agent-canvas panel" aria-label="Canvas do chat">
+    <header className="agent-canvas-toolbar">
+      <h1><Network size={17} aria-hidden="true"/> Canvas</h1>
+      <button ref={closeButton} type="button" className="context-action" onClick={close}>
+        <ArrowLeft size={15} aria-hidden="true"/> Voltar ao chat
+      </button>
+    </header>
+    <div className="agent-canvas-viewport" tabIndex={0} role="region" aria-label="Sessões vinculadas">
+      <div className="agent-canvas-graph">
+        {group.root ? card(group.root) : group.id && <div className="agent-canvas-missing">{group.name}</div>}
+        {!!group.children.length && <ul className={group.id ? 'agent-canvas-children linked' : 'agent-canvas-children'} aria-label="Subagentes">
+          {group.children.map(child => <li key={child.id} className={child.id === currentId ? 'selected' : undefined}>{card(child)}</li>)}
+        </ul>}
       </div>
-      <button type="button" className="context-action" aria-pressed={fit} disabled={!visible.length}
-        onClick={() => setFit(value => !value)}><Maximize size={15} aria-hidden="true"/> Enquadrar</button>
     </div>
-    {!visible.length ? <EmptyState title={showAll ? 'Nenhuma sessão neste contexto' : 'Nenhuma sessão em andamento'}>
-      {showAll ? 'Abra uma sessão na visualização em árvore.' : 'Use Todas para consultar sessões anteriores.'}
-    </EmptyState> : <div ref={viewport} className="agent-canvas-viewport" tabIndex={0} role="region" aria-label="Mapa de sessões">
-      <ul ref={graph} className="agent-canvas-graph" style={{ zoom: fit ? scale : 1 }}>
-        {visible.map(({ id, name, root, children }) => <li key={id} className="agent-canvas-branch" aria-label={root ? sessionTitle(root) : name}>
-          <div className="agent-canvas-root">
-            <span className="agent-canvas-role">{id ? 'Orquestrador' : 'Sem vínculo'}</span>
-            {root ? card(root) : <div className="agent-canvas-missing"><Network size={15} aria-hidden="true"/> {name}</div>}
-          </div>
-          {children.length > 0 && <ul className="agent-canvas-children" aria-label="Subagentes">
-            {children.map(child => <li key={child.id}>{card(child)}</li>)}
-          </ul>}
-        </li>)}
-      </ul>
-    </div>}
   </section>;
 }
