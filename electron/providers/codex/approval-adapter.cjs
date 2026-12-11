@@ -23,8 +23,8 @@ function codexApprovalAdapter({ cwd, configuration, nativeId, prompt, images = [
         if (windows.length) io.limits(windows);
       } else if (method === 'thread/tokenUsage/updated' && threadId && params.threadId === threadId) {
         const usage = params.tokenUsage;
-        if (params.turnId && params.turnId === turnId) io.usage(usage?.total?.totalTokens, false, usage?.last?.totalTokens);
-        else if (!turnId && nativeId) io.usage(usage?.total?.totalTokens, true);
+        if (params.turnId && params.turnId === turnId) io.usage(usage?.total?.totalTokens, false, usage?.last?.totalTokens, usage?.total, usage?.last);
+        else if (!turnId && nativeId) io.usage(usage?.total?.totalTokens, true, undefined, usage?.total);
       } else if (method && id != null) {
         const respond = result => io.send({ id, result });
         if (params.threadId === threadId && params.turnId === turnId && turnId && method === 'item/tool/requestUserInput') {

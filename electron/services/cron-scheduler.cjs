@@ -220,7 +220,7 @@ function buildCronSubagentPrompt({ job, parentSummary }) {
  *   clearTimer?: typeof clearTimeout,
  *   isParentActive?: (parentId: string) => boolean,
  *   getParentContextSummary?: (parentId: string) => string | Promise<string>,
- *   launchSubagent?: (payload: { job: any, runId: string, prompt: string }) => Promise<{ id: string, wait: () => Promise<any>, stop?: () => any }>,
+ *   launchSubagent?: (payload: { job: any, runId: string, prompt: string, signal: AbortSignal }) => Promise<{ id: string, wait: () => Promise<any>, stop?: () => any }>,
  *   stopSubagent?: (sessionId: string) => any,
  *   deliverReport?: (payload: { job: any, run: any, exitCode: number, report: string, error?: string }) => Promise<void> | void,
  *   onChange?: (parentId: string) => void,
@@ -362,13 +362,15 @@ function createCronScheduler({
     let exitCode = 1;
     let report = '';
     let errorMessage = '';
+    const launch = new AbortController();
+    job.launchController = launch;
     try {
       const parentSummary = getParentContextSummary ? await getParentContextSummary(job.parentId) : '';
       if (job.status === 'canceled' || stopped) {
         errorMessage = 'Cron cancelada antes do início do subagente.';
       } else {
         const prompt = buildCronSubagentPrompt({ job, parentSummary: typeof parentSummary === 'string' ? parentSummary.trim() : '' });
-        const child = await launchSubagent({ job: serialize(job), runId, prompt });
+        const child = await launchSubagent({ job: serialize(job), runId, prompt, signal: launch.signal });
         run.sessionId = child.id;
         job.activeSessionId = child.id;
         job.updatedAt = new Date(now()).toISOString();
@@ -389,6 +391,8 @@ function createCronScheduler({
     } catch (error) {
       errorMessage = error?.message || String(error);
       exitCode = 1;
+    } finally {
+      job.launchController = undefined;
     }
 
     const finishedAt = new Date(now()).toISOString();
@@ -483,6 +487,7 @@ function createCronScheduler({
     job.status = 'canceled';
     job.nextRunAt = undefined;
     job.updatedAt = new Date(now()).toISOString();
+    job.launchController?.abort(new Error('Cron cancelada.'));
     if (activeSessionId && stopSubagent) {
       void Promise.resolve(stopSubagent(activeSessionId)).catch(() => {});
     }
@@ -673,6 +678,7 @@ function createCronScheduler({
     stopped = true;
     for (const job of jobs.values()) {
       clearJobTimer(job);
+      job.launchController?.abort(new Error('Agendador encerrado.'));
     }
   }
 

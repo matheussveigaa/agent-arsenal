@@ -32,3 +32,17 @@
 }
 .ui-selector > button:hover { background: #2b392d; }
 .ui-selector > button[aria-pressed='true'] { background: #344535; border-color: #98c06e; color: #e2f5d8; }
+.subagent-scope-fields {
+  display: grid;
+  gap: 8px;
+}
+
+.subagent-scope-fields label {
+  display: grid;
+  gap: 4px;
+}
+
+.subagent-scope-fields textarea {
+  width: 100%;
+  min-height: 2.75rem;
+}

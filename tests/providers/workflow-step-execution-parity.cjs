@@ -6,6 +6,7 @@ const { test } = require('node:test');
 const { ClaudeCodeDriver, CodexDriver, AntigravityDriver } = require('../../electron/providers/registry.cjs');
 const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
 const { prepareWorkflow } = require('../../electron/services/workflows.cjs');
+const { subagentOptions } = require('../../electron/providers/models.cjs');
 
 async function temp(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'arsenal-wf-step-exec-'));
@@ -61,6 +62,55 @@ const sampleWorkflow = {
 };
 
 for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new AntigravityDriver()]) {
+  test(`roteamento econômico no fluxo real de subagentes (${driver.id})`, { timeout: 30000 }, async t => {
+    const cwd = await temp(t);
+    const provider = await copyFixture(cwd, driver);
+    const light = { claude: 'claude-haiku-test', codex: 'gpt-6-luna', antigravity: 'gemini-flash' }[driver.id];
+    const main = { claude: 'claude-sonnet-test', codex: 'gpt-6.2-sol', antigravity: 'gemini-pro' }[driver.id];
+    const mainEfforts = driver.id === 'antigravity' ? ['low', 'high'] : ['low', 'medium', 'high'];
+    const launches = [];
+    const samples = [];
+    let remaining = 90;
+    let probes = 0;
+    const terminal = startOrchestrator({
+      command: process.execPath, prefix: [provider], cwd, driver, configuration: { model: main, effort: 'high' },
+      saveWorkflow: async () => {}, saveTaskUsage: sample => samples.push(sample),
+      getLimits: () => [{ id: 'window', minutes: 300, remaining, updatedAt: Date.now() }],
+      loadModels: async () => {
+        probes++;
+        return [
+          { id: main, efforts: mainEfforts, isDefault: true },
+          { id: light, efforts: ['low', 'high'] },
+        ];
+      },
+      launchWorkflowChild: async info => { launches.push(info.options); info.start(); },
+    });
+    t.after(() => terminal.kill());
+    async function run(text, overrides) {
+      const workflow = prepareWorkflow({ id: 'routing', name: 'Rotear', start: 'task', steps: [{
+        id: 'task', name: 'Subagente', kind: 'text', text: text + '\nworkflow-test: route-task', execution: 'subagent', transitions: [],
+        ...(overrides ? { models: { [driver.id]: overrides } } : {}),
+      }] }, [], { request: '', message: '', images: [], buildPrompt: prompt => prompt });
+      const idle = waitForIdle(terminal);
+      terminal.startWorkflow(workflow);
+      assert.equal((await idle).status, 'completed');
+      assert(samples.some(sample => sample.id === workflow.id && sample.status === 'completed'));
+    }
+    await run('Localize os arquivos que declaram o tipo');
+    remaining = 30;
+    await run('Implemente o tratamento solicitado');
+    remaining = 10;
+    await run('Implemente a alteração depois do diagnóstico');
+    await run('Execute os testes', { model: main, effort: 'high' });
+    assert.deepEqual(launches, [{ model: light, effort: 'low' }, { model: main, effort: mainEfforts.includes('medium') ? 'medium' : 'low' },
+      { model: main, effort: 'low' }, { model: main, effort: 'high' }]);
+    assert.equal(probes, 1);
+    assert.deepEqual(terminal.state().configuration, { model: main, effort: 'high' });
+    assert.deepEqual(subagentOptions({ model: main }, { effort: 'high' }, [
+      { id: main, efforts: ['low', 'high'] }, { id: light, efforts: ['low'] },
+    ], 'test', []), { model: main, effort: 'high' });
+  });
+
   test(`execução isolada (orquestrador e subagente) e início parcial com reaproveitamento (${driver.id})`, { timeout: 30000 }, async t => {
     const cwd = await temp(t);
     const provider = await copyFixture(cwd, driver);

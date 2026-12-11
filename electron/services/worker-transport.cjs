@@ -17,6 +17,7 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
   let line = '';
   let oversized = false;
   let report = '';
+  let fullReport = '';
   let reportTail = '';
   let assistantText = '';
   let spawnFailed = false;
@@ -45,6 +46,7 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
     if (update?.nativeId) events.emit('identity', update.nativeId);
     if (update?.model || update?.effort) events.emit('model', update.model, update.effort);
     if (update?.report) {
+      fullReport = update.report;
       report = update.report.slice(0, 8000);
       reportTail = update.report.slice(-1024);
     }
@@ -155,7 +157,8 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
     const exitCode = spawnFailed ? 125 : finishing ?? (adapter && code === 0 ? 1 : code ?? (signal ? 130 : 1));
     if (exitCode !== 0 && drafts.size) output([...drafts.values()].join('\n\n'), 'assistant');
     clearApprovals();
-    events.emit('exit', { exitCode, report: exitCode === 0 ? report : '', reportTail: exitCode === 0 ? reportTail : '' });
+    events.emit('exit', { exitCode, report: exitCode === 0 ? report : '', reportTail: exitCode === 0 ? reportTail : '',
+      ...(exitCode === 0 && fullReport !== report ? { fullReport } : {}) });
   });
 
   function subscribe(event, callback) {

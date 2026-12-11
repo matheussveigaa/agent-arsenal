@@ -15,6 +15,26 @@ const { openChatMcp, toolText } = require('../../electron/services/chat-mcp.cjs'
 const { createTelegramConfigStore } = require('../../electron/services/telegram-config.cjs');
 const { createTelegramBotService, BOT_COMMANDS } = require('../../electron/services/telegram-bot.cjs');
 
+test('cancelar cron remove uma solicitação que ainda aguarda vaga para iniciar', async () => {
+  const started = Promise.withResolvers();
+  const scheduler = createCronScheduler({
+    launchSubagent: ({ signal }) => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      started.resolve(signal);
+    }),
+  });
+  const job = scheduler.create({ parentId: 'chat', project: '/proj', contextId: 'geral', task: 'Verifique o build',
+    scheduleType: 'once', delaySeconds: 60 });
+  const pending = scheduler.runNow(job.id);
+  const signal = await started.promise;
+  scheduler.cancel(job.id);
+  await pending;
+  assert.equal(signal.aborted, true);
+  const canceled = scheduler.get(job.id);
+  assert.equal(canceled.runs[0].status, 'canceled');
+  assert.equal(canceled.runs[0].sessionId, undefined);
+});
+
 test('parseCronExpression e nextCronDate validam sintaxe e calculam próximo disparo', () => {
   const parsed = parseCronExpression('*/15 9-17 * * 1-5');
   assert.equal(parsed.expression, '*/15 9-17 * * 1-5');

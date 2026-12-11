@@ -74,6 +74,15 @@ function run(prompt, resumed, images = []) {
     else send({ type: 'result', result: text });
   }
   if (!rpc) send(codex ? { type: 'thread.started', thread_id: threadId } : { type: 'system', subtype: 'init', session_id: threadId, model: resolvedModel() });
+  const scopeHold = prompt.match(/^scope-hold ([a-z-]+)$/m)?.[1];
+  if (scopeHold) {
+    const timer = setInterval(() => {
+      if (!fs.existsSync(path.join(__dirname, 'release-scope-' + scopeHold))) return;
+      clearInterval(timer);
+      issue('Subagente de escopo liberado');
+    }, 25);
+    return;
+  }
   if (/^force-slow-turn$/m.test(prompt)) {
     if (rpc) {
       send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'slow-1', delta: 'slow-turn-started' } });
@@ -151,7 +160,10 @@ function run(prompt, resumed, images = []) {
     const last = usagePrompt[1] === 'second';
     if (rpc) {
       const usage = (total, increment, thread = threadId) => send({ method: 'thread/tokenUsage/updated', params: {
-        threadId: thread, turnId, tokenUsage: { total: { totalTokens: total }, last: { totalTokens: increment } },
+        threadId: thread, turnId, tokenUsage: {
+          total: { totalTokens: total, inputTokens: total - Math.floor(total / 2), outputTokens: Math.floor(total / 2), cachedInputTokens: Math.floor(total / 4) },
+          last: { totalTokens: increment, inputTokens: increment - Math.floor(increment / 2), outputTokens: Math.floor(increment / 2), cachedInputTokens: Math.floor(increment / 4) },
+        },
       } });
       send({ method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex',
         primary: { usedPercent: 37, windowDurationMins: 300 } } } });

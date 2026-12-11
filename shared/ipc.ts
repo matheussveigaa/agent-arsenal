@@ -607,6 +607,11 @@ export interface WorktreeInfo {
   sessions: WorktreeSessionRef[];
 }
 
+export interface SubagentScope {
+  read?: string[];
+  write?: string[];
+}
+
 export interface LaunchOptions extends SessionModel {
   driver: string;
   integrated?: boolean;
@@ -619,6 +624,7 @@ export interface LaunchOptions extends SessionModel {
   cavemanMode?: CavemanMode;
   isolateWorktree?: boolean;
   worktreeBranch?: string;
+  subagentScope?: SubagentScope;
 }
 
 export interface ResumeOptions {

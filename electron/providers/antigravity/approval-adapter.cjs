@@ -192,7 +192,7 @@ function antigravityAdapter({ cwd, configuration, nativeId, prompt, images = [],
       io.completeText('answer');
       io.event({ event: 'result', result: { conversation_id: sessionId, response: text,
         status: success ? 'SUCCESS' : 'ERROR', error: success ? undefined : `Turno encerrado pelo Antigravity (${result?.stopReason ?? 'motivo indisponível'}).`,
-        usage: { total_tokens: reported ?? (turnTokens || undefined) } } });
+        usage: { ...result?.usage, total_tokens: reported ?? (turnTokens || undefined) } } });
       io.send(rpc(5, 'session/close', { sessionId }));
       if (!success) io.finish(1);
     } else if (prompting && method === 'session/update' && params.sessionId === sessionId) {
