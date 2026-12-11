@@ -1102,7 +1102,10 @@ export function App() {
       sessionId={planReviewModal.sessionId}
       skills={snapshot.skills}
       onClose={() => setPlanReviewModal(null)}
-      onUpdated={next => setPlanReviewModal(previous => (previous ? { ...previous, review: next } : null))}
+      onUpdated={next => setPlanReviewModal(previous =>
+        previous?.sessionId === planReviewModal.sessionId && previous.review.id === next.id
+          ? { ...previous, review: next }
+          : previous)}
     />
   )}
   </div></main></div>;

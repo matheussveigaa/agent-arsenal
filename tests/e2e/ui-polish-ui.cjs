@@ -214,7 +214,9 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       assert.equal(actionAlignment.planMarginTop, '0px', `${provider}: botão de revisão não deve ter margin-top`);
       assert.equal(actionAlignment.sameRadius, true, `${provider}: botões devem compartilhar border-radius`);
       assert.equal(actionAlignment.sameFontSize, true, `${provider}: botões devem compartilhar font-size`);
-      if (provider === 'claude') {
+      {
+        const releaseReview = path.join(project, 'release-skill-review');
+        await fs.rm(releaseReview, { force: true });
         await app.run('document.querySelector(".conversation-entry-plan-btn").click()');
         await waitFor(() => app.run('document.querySelector(".plan-skill-review-box select")?.options.length > 1'));
         await app.run(`(() => {
@@ -226,16 +228,43 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         await app.run('document.querySelector(".plan-skill-review-box > button").click()');
         await waitFor(() => app.run('Boolean(document.querySelector(".plan-skill-review-card"))'));
         assert.match(await app.run('document.querySelector(".plan-skill-review-card").textContent'), /Executando/);
-        assert.equal(await app.run('document.querySelector(".plan-review-footer-actions .approval-allow").disabled'), true);
+        assert.equal(await app.run('document.querySelector(".plan-review-footer-actions .primary").disabled'), true);
         assert.equal(await app.run('document.querySelector(".plan-review-footer-actions .context-action").disabled'), true);
-        await fs.writeFile(path.join(fixtureBin, 'release-skill-review'), '');
+        await fs.writeFile(releaseReview, '');
         await waitFor(() => app.run('document.querySelector(".plan-skill-review-card")?.textContent.includes("Parecer final da revisão")'));
         assert.doesNotMatch(await app.run('document.querySelector(".plan-skill-review-card").textContent'), /Mensagem inicial/);
+        assert.doesNotMatch(await app.run('document.querySelector(".plan-skill-review-card").textContent'), /parecer-final/);
+        const reviewButtons = await app.run(`Array.from(document.querySelectorAll('.plan-skill-review-card-actions button'), button => {
+          const { top, height } = button.getBoundingClientRect();
+          return { top, height, radius: getComputedStyle(button).borderRadius };
+        })`);
+        assert.equal(reviewButtons.length, 3);
+        for (const button of reviewButtons) assert.deepEqual(button, reviewButtons[0]);
+        if (provider === 'claude') {
+          await app.send('Emulation.setDeviceMetricsOverride', { width: 420, height: 650, deviceScaleFactor: 1, mobile: false });
+          try {
+            assert.equal(await app.run(`(() => {
+              const content = document.querySelector('.plan-review-content');
+              const buttons = Array.from(document.querySelectorAll('.plan-skill-review-card-actions button'));
+              buttons[0].focus();
+              const bounds = content.getBoundingClientRect();
+              return getComputedStyle(content).overflowY === 'auto'
+                && buttons[0].matches(':focus-visible')
+                && getComputedStyle(buttons[0]).outlineStyle === 'solid'
+                && buttons.every(button => button.getBoundingClientRect().right <= bounds.right);
+            })()`), true, 'ações da revisão devem caber e manter o foco visível em janela estreita');
+          } finally {
+            await app.send('Emulation.clearDeviceMetricsOverride');
+          }
+        }
         await app.run('document.querySelector(".plan-skill-review-card-actions button").click()');
         await waitFor(() => app.run('document.querySelector(".plan-review-footer-actions .context-action:enabled") !== null'));
-        await app.run('document.querySelector(".plan-review-footer-actions .approval-deny").click()');
+        assert.equal(await app.run('document.querySelector(".plan-skill-review-card-actions button").getAttribute("aria-pressed")'), 'true');
+        await app.run('document.querySelector(".plan-review-footer-actions .ui-danger").click()');
         await waitFor(() => app.run('!document.querySelector(".plan-skill-review-box")'));
+      }
 
+      if (provider === 'claude') {
         const workflowId = 'e2e-multi-spec-review';
         const workflow = {
           id: workflowId, name: 'Revisar duas specs', start: 'planejar',
@@ -251,7 +280,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         await app.run(`window.arsenal.saveWorkflow(${JSON.stringify(workflow)})`);
         await app.run(`window.arsenal.sendPrompt(${JSON.stringify(sessionId)}, 'Criar duas specs', [], ${JSON.stringify(workflowId)})`);
         await waitFor(() => app.run('document.querySelector(".plan-review-spec-controls") !== null'));
-        const approve = '.plan-review-footer-actions .approval-allow';
+        const approve = '.plan-review-footer-actions .primary';
         assert.equal(await app.run(`document.querySelector('${approve}').disabled`), true);
         await app.run(`(() => {
           const selects = document.querySelectorAll('.plan-review-spec-controls select');

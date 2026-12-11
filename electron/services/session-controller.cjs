@@ -26,6 +26,7 @@ const {
   toggleSkillReviewInRevision,
   removeSkillReviewEntry,
   buildSkillReviewPrompt,
+  readSkillReviewReport,
   buildApprovalPrompt,
   buildRevisionPrompt,
   resolveOpenSpecChangeDocuments,
@@ -668,8 +669,10 @@ function createSessionController(deps) {
     if (!skillRef?.id || !skillRef?.scope) {
       throw new Error('Selecione uma skill válida para executar o 2º review.');
     }
-    const session = sessions.get(id);
-    const workingDir = session?.workingDirectory || expected;
+    const candidate = sessions.get(id);
+    const session = candidate?.contextStorage === storage && candidate.contextId === contextId ? candidate : undefined;
+    const archived = session ? undefined : await withMemory(storage, () => memory.readAgentRecord(storage, contextId, id));
+    const workingDir = session?.workingDirectory || archived?.worktree?.path || expected;
     const catalog = await registry.load(expected);
     const resolved = resolveSkills(catalog, [skillRef]);
     const skillInstructions = buildSkillInstructions(
@@ -677,7 +680,7 @@ function createSessionController(deps) {
       'Use as instruções abaixo como critérios técnicos para executar o 2º review desta especificação.',
     );
     const skillName = resolved[0]?.name || skillRef.id;
-    const providerId = options.provider || session?.driver || 'claude';
+    const providerId = options.provider || session?.driver || archived?.driver;
     const driver = Object.hasOwn(drivers, providerId) ? drivers[providerId] : null;
     if (!driver) throw new Error('Provedor inválido para executar o 2º review.');
 
@@ -695,30 +698,39 @@ function createSessionController(deps) {
     const configuration = session?.pty?.state?.().configuration ?? {};
 
     const execute = async () => {
+      let outcome;
       try {
-        const result = await runSkillReviewWorker({
+        const workerOptions = {
           driverId: driver.id,
           cwd: workingDir,
           prompt,
           configuration,
-        });
-        const latest = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
-        if (!latest || latest.id !== current.id) return;
-        const report = (result?.fullReport ?? result?.report)?.trim();
-        const ok = result?.exitCode === 0 && Boolean(report);
-        const updated = completeSkillReviewEntry(latest, entryId, ok
+        };
+        let result = await runSkillReviewWorker(workerOptions);
+        let report = readSkillReviewReport(result?.fullReport ?? result?.report);
+        if (result?.exitCode === 0 && !report) {
+          const latest = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+          if (latest?.id !== current.id || latest.status !== 'pending' || !latest.skillReviews.some(item => item.id === entryId)) return;
+          result = await runSkillReviewWorker({
+            ...workerOptions,
+            prompt: prompt + '\n\nA tentativa anterior não entregou o parecer. Analise os documentos e entregue agora o Markdown entre os marcadores exigidos.',
+          });
+          report = readSkillReviewReport(result?.fullReport ?? result?.report);
+        }
+        outcome = result?.exitCode === 0 && report
           ? { status: 'completed', content: report }
-          : { status: 'failed', error: result?.error || `A skill finalizou sem parecer (código ${result?.exitCode ?? 1}).` });
-        await persistPlanReview(storage, expected, contextId, id, updated);
+          : { status: 'failed', error: result?.error || (result?.exitCode === 0
+            ? 'O provedor não entregou um parecer final após duas tentativas. Execute a revisão novamente ou selecione outra skill.'
+            : `A execução do provedor falhou (código ${result?.exitCode ?? 1}).`) };
       } catch (error) {
-        const latest = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
-        if (!latest || latest.id !== current.id) return;
-        const updated = completeSkillReviewEntry(latest, entryId, {
+        outcome = {
           status: 'failed',
           error: error instanceof Error ? error.message : String(error),
-        });
-        await persistPlanReview(storage, expected, contextId, id, updated);
+        };
       }
+      const latest = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
+      if (latest?.id !== current.id || !latest.skillReviews.some(item => item.id === entryId)) return;
+      await persistPlanReview(storage, expected, contextId, id, completeSkillReviewEntry(latest, entryId, outcome));
     };
 
     if (options.awaitCompletion) {

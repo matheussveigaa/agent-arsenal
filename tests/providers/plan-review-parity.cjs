@@ -386,11 +386,14 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
       const timer = setInterval(() => {
         if (!fs.existsSync(release)) return;
         clearInterval(timer);
+        const report = fs.readFileSync(release, 'utf8') === 'ready' && args.some(arg => arg.includes('A tentativa anterior não entregou'))
+          ? '<parecer-final>\\n' + finalReport + '\\n</parecer-final>'
+          : preliminary;
         if (provider === 'codex') {
-          send({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: finalReport } });
+          send({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: report } });
           send({ type: 'turn.completed' });
-        } else if (provider === 'claude') send({ type: 'result', result: finalReport });
-        else send({ event: 'result', result: { status: 'SUCCESS', response: finalReport } });
+        } else if (provider === 'claude') send({ type: 'result', result: report });
+        else send({ event: 'result', result: { status: 'SUCCESS', response: report } });
       }, 10);
     `);
 
@@ -483,12 +486,25 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
     }
     const afterSkill = await completion;
 
-    assert.equal(workerCalls.length, 1);
+    assert.equal(workerCalls.length, 2);
     assert.equal(workerCalls[0].driverId, driver.id);
     assert.match(workerCalls[0].prompt, /invalidação de cache/);
     assert.equal(afterSkill.skillReviews.length, 1);
     assert.equal(afterSkill.skillReviews[0].status, 'completed');
     assert.equal(afterSkill.skillReviews[0].content, finalReport);
+
+    const liveSession = sessions.get(sessionId);
+    sessions.delete(sessionId);
+    await fs.writeFile(release, 'no-final-report');
+    const failed = await controller.runPlanSkillReview(project, 'geral', sessionId, {
+      skill: { id: 'spec-auditor', scope: 'project' },
+      awaitCompletion: true,
+    });
+    sessions.set(sessionId, liveSession);
+    assert.deepEqual(workerCalls.map(call => call.driverId), Array(4).fill(driver.id));
+    assert.equal(failed.skillReviews[1].status, 'failed');
+    assert.equal(failed.skillReviews[1].content, '');
+    assert.match(failed.skillReviews[1].error, /após duas tentativas/);
 
     const toggled = await controller.updatePlanReview(project, 'geral', sessionId, {
       type: 'toggle-skill-review',

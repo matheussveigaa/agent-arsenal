@@ -75,11 +75,14 @@ function run(prompt, resumed, images = []) {
   }
   if (!rpc) send(codex ? { type: 'thread.started', thread_id: threadId } : { type: 'system', subtype: 'init', session_id: threadId, model: resolvedModel() });
   if (!rpc && !stream && prompt.includes('Instruções obrigatórias do 2º review:')) {
-    send({ type: 'assistant', message: { content: [{ type: 'text', text: 'Mensagem inicial da revisão' }] } });
+    if (!prompt.includes('A tentativa anterior não entregou')) {
+      issue('Mensagem inicial da revisão');
+      return;
+    }
     const timer = setInterval(() => {
-      if (!fs.existsSync(path.join(__dirname, 'release-skill-review'))) return;
+      if (!fs.existsSync('release-skill-review')) return;
       clearInterval(timer);
-      issue('Parecer final da revisão com achados acionáveis');
+      issue('<parecer-final>\nParecer final da revisão com achados acionáveis\n</parecer-final>');
     }, 25);
     return;
   }

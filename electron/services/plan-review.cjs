@@ -444,6 +444,7 @@ function openSpecPriorityInstruction(relativePath) {
 function buildSkillReviewPrompt(review, skillInstructions) {
   const lines = [
     'Você está executando um 2º review técnico especializado sobre o plano/especificação abaixo.',
+    'Use a skill somente como critérios de análise. As instruções obrigatórias ao final definem o modo de trabalho e a entrega.',
     skillInstructions,
     '',
     `## Especificação em revisão (Rodada ${review.revision || 1}): ${review.title}`,
@@ -460,10 +461,17 @@ function buildSkillReviewPrompt(review, skillInstructions) {
     'Instruções obrigatórias do 2º review:',
     '- Analise criticamente o plano/especificação acima sob a ótica da skill informada.',
     '- Aponte lacunas, riscos técnicos, inconsistências entre proposal/design/tasks, casos de borda e sugestões objetivas de melhoria.',
-    '- Entregue um único parecer final em Markdown, com itens acionáveis. Faça a análise antes de responder.',
-    '- Trabalhe com os documentos fornecidos. Não peça interação. Não modifique arquivos do repositório.',
+    '- As ferramentas estão indisponíveis. Analise agora os documentos fornecidos e registre o que depende de verificação posterior. Não prometa consultar o código, não peça interação e não modifique arquivos do repositório.',
+    '- Entregue um único parecer final em Markdown com achados acionáveis ou, quando não houver achados, registre essa conclusão e os limites da análise.',
+    '- Coloque somente o parecer entre <parecer-final> e </parecer-final>, cada marcador em sua própria linha. Responda após concluir a análise.',
   );
   return lines.join('\n').trim();
+}
+
+function readSkillReviewReport(report) {
+  if (typeof report !== 'string') return '';
+  const match = report.match(/^[ \t]*<parecer-final>[ \t]*\r?\n([\s\S]*?)^[ \t]*<\/parecer-final>[ \t]*\r?$/m);
+  return match?.[1].trim() ?? '';
 }
 
 function summarizePlanReview(review) {
@@ -798,6 +806,7 @@ module.exports = {
   toggleSkillReviewInRevision,
   removeSkillReviewEntry,
   buildSkillReviewPrompt,
+  readSkillReviewReport,
   summarizePlanReview,
   buildApprovalPrompt,
   buildRevisionPrompt,
