@@ -28,9 +28,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
   }
 
   const agyFixture = path.join(__dirname, '..', 'fixtures', 'antigravity-cli.cjs');
-  if (windows) {
-    await fs.writeFile(path.join(fixtureBin, 'agy.cmd'), `@echo off\r\n"${process.execPath}" "${agyFixture}" %*\r\n`);
-  } else {
+  if (!windows) {
     await fs.writeFile(path.join(fixtureBin, 'agy'), `#!/bin/sh\nexec "${process.execPath}" "${agyFixture}" "$@"\n`, { mode: 0o755 });
   }
 
@@ -54,7 +52,18 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     const port = await waitFor(async () => (await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]);
     const target = await waitFor(async () => (await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()).find(item => item.url.includes('dist/index.html')));
     app = await client(target.webSocketDebuggerUrl);
-    if (windows) await main.run(`process.mainModule.require('electron').BrowserWindow.getAllWindows().forEach(w => w.webContents.setBackgroundThrottling(false)); true`);
+    if (windows) {
+      await main.run(`(() => {
+        process.mainModule.require('electron').BrowserWindow.getAllWindows().forEach(w => w.webContents.setBackgroundThrottling(false));
+        // The Windows driver only detects native agy executables. Use the fixture for every turn.
+        const { AntigravityDriver } = process.mainModule.require('./providers/registry.cjs');
+        AntigravityDriver.prototype.detectBinaryPath = async () => ${JSON.stringify(path.join(fixtureBin, 'agy.cmd'))};
+        AntigravityDriver.prototype.getNpmShimInvocation = async (_, args) => ({
+          command: ${JSON.stringify(process.execPath)}, commandArgs: [${JSON.stringify(agyFixture)}, ...args],
+        });
+        return true;
+      })()`);
+    }
 
     await main.run(`(() => {
       process.mainModule.require('electron').dialog.showOpenDialog = async () => ({ filePaths: [${JSON.stringify(project)}] });

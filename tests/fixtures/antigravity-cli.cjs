@@ -40,6 +40,19 @@ if (args.includes('-p')) {
   const isMcpHandoff = prompt.includes('relato externo') && prompt.includes('Documentação conferida por antigravity');
   const report = delegated ? 'Documentação conferida por antigravity'
     : isMcpHandoff ? 'Repasse de documentação recebido por antigravity' : prompt;
+  if (prompt.includes('Instruções obrigatórias do 2º review:')) {
+    const complete = response => send({ event: 'result', result: { status: 'SUCCESS', response } });
+    if (!prompt.includes('A tentativa anterior não entregou')) {
+      complete('Mensagem inicial da revisão');
+      return;
+    }
+    const timer = setInterval(() => {
+      if (!fs.existsSync('release-skill-review')) return;
+      clearInterval(timer);
+      complete('<parecer-final>\nParecer final da revisão com achados acionáveis\n</parecer-final>');
+    }, 25);
+    return;
+  }
   if (report === 'handoff' || isMcpHandoff) {
     const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
     assert.ok(settings.permissions.deny.includes('mcp(*)'));

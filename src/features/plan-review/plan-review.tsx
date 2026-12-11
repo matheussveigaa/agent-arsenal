@@ -199,10 +199,11 @@ export function PlanReviewModal({
     setError('');
     try {
       setActiveTab('skill-reviews');
-      await window.arsenal.runPlanSkillReview(project, contextId, sessionId, {
+      const next = await window.arsenal.runPlanSkillReview(project, contextId, sessionId, {
         skill: { id: picked.id, scope: picked.scope },
         awaitCompletion: true,
       });
+      if (next?.id === review.id) onUpdated(next);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -296,7 +297,7 @@ export function PlanReviewModal({
               </span>
             </div>
           </div>
-          <div className="plan-review-header-actions">
+          <div className="ui-actions plan-review-header-actions">
             {(review.openspecChange || hasMultipleSpecs) && (
               <button
                 type="button"
@@ -392,9 +393,9 @@ export function PlanReviewModal({
                     Nenhum 2º review executado ainda. Escolha uma skill na barra lateral direita e clique em "Executar 2º review" para auditar esta especificação antes de aprovar ou pedir ajustes.
                   </p>
                 ) : (
-                  skillReviews.map(item => (
+                  skillReviews.slice().reverse().map(item => (
                     <article key={item.id} className={`plan-skill-review-card${item.includeInRevision ? ' is-included' : ''}`}>
-                      <div className="plan-skill-review-card-head">
+                      <div className="plan-skill-review-card-head" role="status">
                         <div className="plan-review-title-row">
                           {item.status === 'running' ? <LoaderCircle size={14} className="spin" /> : <Sparkles size={14} />}
                           <strong>{item.skillName}</strong>
@@ -417,11 +418,12 @@ export function PlanReviewModal({
                           </ReactMarkdown>
                         </div>
                       )}
-                      <div className="plan-skill-review-card-actions">
+                      <div className="ui-actions plan-skill-review-card-actions">
                         {isPending && item.status === 'completed' && (
                           <button
                             type="button"
-                            className={item.includeInRevision ? 'approval-allow' : 'plan-block-comment-btn'}
+                            className="ui-secondary"
+                            aria-pressed={item.includeInRevision}
                             disabled={busy}
                             onClick={() => void runUpdate({
                               type: 'toggle-skill-review',
@@ -435,7 +437,7 @@ export function PlanReviewModal({
                         {item.content && (
                           <button
                             type="button"
-                            className="plan-task-state-btn"
+                            className="ui-secondary"
                             onClick={() => {
                               void window.arsenal.copyTerminal(item.content);
                               setCopiedReviewId(item.id);
@@ -445,10 +447,10 @@ export function PlanReviewModal({
                             <Copy size={12} /> {copiedReviewId === item.id ? 'Copiado' : 'Copiar'}
                           </button>
                         )}
-                        {isPending && (
+                        {isPending && item.status !== 'running' && (
                           <button
                             type="button"
-                            className="plan-task-state-btn"
+                            className="ui-secondary ui-danger"
                             disabled={busy}
                             onClick={() => void runUpdate({ type: 'remove-skill-review', reviewId: item.id })}
                             aria-label="Remover 2º review"
@@ -466,7 +468,7 @@ export function PlanReviewModal({
                 <div className="plan-tasks-toolbar">
                   <strong>Aprovação por cards ({counts.approvedTasks} aprovadas · {counts.pendingTasks} pendentes · {counts.rejectedTasks} rejeitadas)</strong>
                   {isPending && (
-                    <div className="plan-review-footer-actions">
+            <div className="ui-actions plan-review-footer-actions">
                       <button
                         type="button"
                         className="plan-block-comment-btn"
@@ -745,7 +747,7 @@ export function PlanReviewModal({
               <>
                 <button
                   type="button"
-                  className="approval-deny"
+                  className="ui-secondary ui-danger"
                   disabled={busy}
                   onClick={() => void decide('cancel')}
                 >
@@ -762,7 +764,7 @@ export function PlanReviewModal({
                 </button>
                 <button
                   type="button"
-                  className="approval-allow"
+                  className="primary ui-compact"
                   disabled={busy || awaitingSkillReview || (hasMultipleSpecs && !firstOpenSpec)}
                   onClick={() => void decide('approve')}
                 >

@@ -11,11 +11,11 @@
 }
 
 .plan-review-modal {
-  width: min(1180px, 96vw);
+  width: min(1180px, 100%);
   height: min(860px, 92vh);
   background: var(--bg-panel, #14171d);
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -103,10 +103,7 @@
 }
 
 .plan-review-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+  justify-content: flex-end;
 }
 
 .plan-review-spec-controls {
@@ -451,10 +448,28 @@
 }
 
 .plan-review-footer-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  margin-inline-start: auto;
+  justify-content: flex-end;
+}
+
+.plan-review-footer-actions > .primary.ui-compact {
+  border: 1px solid transparent;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+@media (max-width: 560px) {
+  .plan-review-backdrop {
+    padding: 8px;
+  }
+
+  .plan-review-header {
+    flex-wrap: wrap;
+  }
+
+  .plan-review-header-actions {
+    margin-inline-start: auto;
+  }
 }
 
 .plan-review-banner {
@@ -560,12 +575,25 @@
 }
 
 .plan-skill-review-card-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.plan-skill-review-card-actions:not(:empty) {
   padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--border-default);
+}
+
+.plan-skill-review-card-actions > button[aria-pressed='true'] {
+  border-color: var(--accent);
+}
+
+.plan-review-modal .ui-actions > button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.plan-review-modal .ui-actions > button > svg {
+  flex-shrink: 0;
 }
 
 .plan-skill-mini-list {
