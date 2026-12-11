@@ -1155,7 +1155,10 @@ async function verifyChatHistory(app, task) {
         const card = document.querySelector('.orchestrator-composer-card');
         const bar = card.querySelector('.orchestrator-composer-options');
         const dock = card.closest('.terminal-dock');
+        // The dock can be wide while the composer still caps its width at 870px.
+        // Give the single-row case room for the same controls with either system font.
         dock.style.width = '1100px';
+        dock.style.setProperty('--orchestrator-chat-width', '1024px');
         const bounds = element => element.getBoundingClientRect();
         const [provider, workflow, caveman] = bar.querySelectorAll('.orchestrator-picker');
         const autonomy = bar.querySelector('.autonomous-chat-toggle');
@@ -1173,6 +1176,7 @@ async function verifyChatHistory(app, task) {
           bounds(stop).right <= bounds(force).left &&
           bounds(force).right <= bounds(send).left;
         const forceLabel = force.getAttribute('aria-label');
+        dock.style.removeProperty('--orchestrator-chat-width');
         dock.style.removeProperty('width');
         return { singleRow, withinBar, ordered, forceLabel };
       })()`), { singleRow: true, withinBar: true, ordered: true, forceLabel: 'Forçar envio' });
