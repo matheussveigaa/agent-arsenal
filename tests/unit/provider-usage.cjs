@@ -6,7 +6,7 @@ const { test } = require('node:test');
 const { AntigravityDriver, ClaudeCodeDriver, CodexDriver, antigravityQuotaArgs, claudeQuotaArgs } = require('../../electron/providers/registry.cjs');
 const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
 const { startWorker } = require('../../electron/services/worker-transport.cjs');
-const { antigravityLimits, claudeLimits, claudeUsageLimits, codexLimits, createLimitRefresher, mergeLimits, trackWorkerUsage } = require('../../electron/providers/usage.cjs');
+const { conversationTokenTotals, tokenSnapshot, antigravityLimits, claudeLimits, claudeUsageLimits, codexLimits, createLimitRefresher, mergeLimits, trackWorkerUsage } = require('../../electron/providers/usage.cjs');
 
 test('limites por janela, atualizações parciais e retirada de limites antigos', () => {
   const claude = claudeLimits({ rateLimitType: 'five_hour', status: 'rejected', resetsAt: 2000000000 });
@@ -215,8 +215,12 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
       await fs.rm(cwd, { recursive: true, force: true });
     });
     const usage = [];
+    let lastUsage;
     let limits;
-    terminal.onUsage(value => usage.push([value.current, value.total]));
+    terminal.onUsage(value => {
+      if (!lastUsage || value.current !== lastUsage.current || value.total !== lastUsage.total) usage.push([value.current, value.total]);
+      lastUsage = value;
+    });
     terminal.onLimits((windows, replace) => { limits = mergeLimits(limits, windows, replace); });
     for (const prompt of ['usage-first', 'usage-second']) {
       const completed = new Promise(resolve => {
@@ -230,6 +234,8 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
       await completed;
     }
     assert.deepEqual(usage, [[undefined, undefined], [24, 24], [61, 61], [undefined, 61], [24, 85], [61, 122]]);
+    assert.deepEqual(tokenSnapshot(lastUsage).totals, driver.id === "codex" ? { input: 61, output: 61 } : { input: 48, output: 74 });
+    assert.equal(lastUsage.totalsPartial, undefined);
     if (driver.id === 'antigravity') {
       const adapter = {
         start() {},
@@ -270,3 +276,14 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
     }
   });
 }
+
+test('totais da conversa preservam histórico parcial, zeros e dados após restaurar', () => {
+  const prior = { total: 100 };
+  const partial = conversationTokenTotals(prior, 12, { input: 12 });
+  assert.deepEqual(partial, { totals: { input: 12 }, totalsPartial: true });
+  const restored = tokenSnapshot({ total: 112, ...partial });
+  assert.deepEqual(conversationTokenTotals(restored, 1, { input: 0, output: 1 }),
+    { totals: { input: 12, output: 1 }, totalsPartial: true });
+  assert.deepEqual(conversationTokenTotals({ total: 0 }, 0, { input: 0, output: 0 }),
+    { totals: { input: 0, output: 0 }, totalsPartial: undefined });
+});

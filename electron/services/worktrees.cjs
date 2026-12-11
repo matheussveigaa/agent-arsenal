@@ -637,6 +637,7 @@ function openExternalTerminal(targetPath) {
 }
 
 module.exports = {
+  runGit,
   CONFIG_RELATIVE_PATH,
   inspectGitRepository,
   readWorktreeConfig,

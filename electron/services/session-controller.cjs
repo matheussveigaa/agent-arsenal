@@ -7,6 +7,7 @@ const memory = require('./contexts.cjs');
 const { resolveSkills, buildSkillRequest, buildSkillInstructions } = require('./session-skills.cjs');
 const { readProjectInstructions } = require('./project-instructions.cjs');
 const { validateMessageImages } = require('./message-images.cjs');
+const { readGitBranch, listBranchPulls } = require('./conversation-git.cjs');
 const { conversationLog } = require('./conversation-log.cjs');
 const { tokenSnapshot } = require('../providers/usage.cjs');
 const { modelCatalog, launchOptions } = require('../providers/models.cjs');
@@ -122,6 +123,18 @@ function createSessionController(deps) {
       return memory.saveHandoff(storage, contextId, sessionId, text);
     });
     contextChanged();
+  }
+
+  async function readConversationGit(expected, contextId, id, includePulls) {
+    const storage = selectedMemory(expected);
+    const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
+    const directory = session?.contextStorage === storage && session.contextId === contextId
+      ? session.workingDirectory ?? expected
+      : (await memory.readAgentRecord(storage, contextId, id)).worktree?.path ?? expected;
+    const git = await readGitBranch(directory);
+    return includePulls === true && git.branch
+      ? { ...git, pullRequests: await listBranchPulls(directory, git.branch) }
+      : git;
   }
 
   async function readConversation(expected, contextId, id, before) {
@@ -873,6 +886,7 @@ function createSessionController(deps) {
     saveMemory,
     saveHandoff,
     readConversation,
+    readConversationGit,
     launch,
     resumeAgent,
     deleteAgent,

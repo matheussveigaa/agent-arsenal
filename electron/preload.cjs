@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('arsenal', {
   setTerminalHidden: (project, id, hidden) => ipcRenderer.invoke('terminal:visibility', project, id, hidden),
   deleteAgent: (project, context, id) => ipcRenderer.invoke('agent:delete', project, context, id),
   readAgentArchive: (project, context, id) => ipcRenderer.invoke('agent:archive', project, context, id),
+  readConversationGit: (project, context, id, includePulls) => ipcRenderer.invoke('agent:conversation-git', project, context, id, includePulls),
   readConversation: (project, context, id, before) => ipcRenderer.invoke('agent:conversation', project, context, id, before),
   refreshSessionLimits: (project, context, id) => ipcRenderer.invoke('session:refresh-limits', project, context, id),
   openConversationLink: (project, href) => ipcRenderer.invoke('conversation:open-link', project, href),
