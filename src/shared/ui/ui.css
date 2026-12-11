@@ -24,6 +24,46 @@
 .ui-confirm .ui-error { margin: 12px 0 0; }
 .ui-confirm .ui-actions { justify-content: flex-end; margin-top: 16px; }
 
+.ui-modal {
+  width: min(820px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.ui-modal::backdrop { background: #000a; }
+.ui-modal-shell { display: flex; flex-direction: column; max-height: min(760px, calc(100dvh - 34px)); }
+.ui-modal-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--bg-panel);
+}
+.ui-modal-heading { display: flex; align-items: flex-start; gap: 8px; flex: 1 1 240px; min-width: 0; }
+.ui-modal-heading > svg { flex: none; margin-top: 2px; color: var(--accent); }
+.ui-modal-heading h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.ui-modal-heading p { margin: 3px 0 0; font-size: 12px; color: var(--text-muted); }
+.ui-modal-body { display: grid; gap: 12px; padding: 16px; overflow: auto; min-height: 0; }
+.ui-modal-body > .ui-error { margin: 0; }
+.ui-icon-button { padding: 5px; }
+.ui-secondary.ui-danger { color: var(--danger-text); background: var(--danger-bg); border-color: var(--danger-border); }
+.ui-secondary.ui-danger:enabled:hover { border-color: var(--danger-text); }
+.ui-field { display: grid; gap: 4px; min-width: 0; font-size: 12px; font-weight: 500; letter-spacing: normal; color: var(--text-secondary); }
+.ui-field :is(input, select, textarea) {
+  width: 100%; min-width: 0; color-scheme: dark; font: inherit; color: var(--text-primary);
+  background: var(--bg-input); border: 1px solid var(--border-default); border-radius: var(--radius-md); padding: 7px 9px;
+}
+.ui-field :is(input, select, textarea):focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.ui-field textarea { min-height: 58px; margin: 0; }
+
 .ui-selector { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .ui-selector > button {
   display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px;

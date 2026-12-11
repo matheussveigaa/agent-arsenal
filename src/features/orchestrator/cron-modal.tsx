@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { Clock, ExternalLink, LoaderCircle, Pause, Play, Plus, Square, X, Zap } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Clock, ExternalLink, LoaderCircle, Pause, Play, Plus, Square, Zap } from 'lucide-react';
 import type { CronCreateInput, CronJob } from '../../../shared/ipc';
-import { ErrorAlert } from '../../shared/ui/ui';
+import { EmptyState, ErrorAlert, Modal } from '../../shared/ui/ui';
 import './cron-modal.css';
 
 export function useSessionCrons(sessionId?: string) {
@@ -73,6 +72,7 @@ function runStatusLabel(status: string) {
 export function CronModal({
   sessionId,
   sessionLabel,
+  host,
   crons,
   onClose,
   onOpenSubagent,
@@ -80,13 +80,12 @@ export function CronModal({
 }: {
   sessionId: string;
   sessionLabel?: string;
+  host?: Document;
   crons: CronJob[];
   onClose(): void;
   onOpenSubagent(subagentSessionId: string): void;
   onChanged(): void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
   const [tab, setTab] = useState<'active' | 'finished'>('active');
   const [creating, setCreating] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -103,15 +102,6 @@ export function CronModal({
   const [maxRuns, setMaxRuns] = useState('');
   const [task, setTask] = useState('');
   const [context, setContext] = useState('');
-
-  useLayoutEffect(() => {
-    const element = dialog.current;
-    if (!element) return;
-    if (!element.open) element.showModal();
-    return () => {
-      if (element.open) element.close();
-    };
-  }, []);
 
   const scopedCrons = useMemo(
     () => crons.filter(item => item.parentId === sessionId),
@@ -194,55 +184,29 @@ export function CronModal({
 
   const displayed = tab === 'active' ? activeCrons : finishedCrons;
 
-  return createPortal(
-    <dialog
-      ref={dialog}
-      className="cron-modal"
-      aria-labelledby={titleId}
-      aria-modal="true"
-      onCancel={event => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClick={event => {
-        if (event.target === dialog.current) onClose();
-      }}
-    >
-      <div className="cron-modal-shell">
-        <header className="cron-modal-header">
-          <div className="cron-modal-title">
-            <Clock size={18} />
-            <div>
-              <h2 id={titleId}>Crons agendadas deste chat</h2>
-              <p>
-                Exibindo somente as crons vinculadas ao chat corrente
-                {sessionLabel ? ` (${sessionLabel})` : ''}.
-              </p>
-            </div>
-          </div>
-          <div className="cron-modal-header-actions">
+  return (
+    <Modal className="cron-modal" host={host} title="Crons deste chat" description={sessionLabel}
+      icon={<Clock size={17} aria-hidden="true"/>} closeLabel="Fechar modal de crons" onClose={onClose}
+      actions={
             <button
               type="button"
-              className="context-action cron-new-btn"
+              className="ui-secondary cron-new-btn"
+              aria-expanded={creating}
               onClick={() => {
                 setError('');
                 setCreating(value => !value);
               }}
             >
-              <Plus size={14} /> {creating ? 'Fechar formulário' : 'Nova cron'}
+              {!creating && <Plus size={14} aria-hidden="true"/>} {creating ? 'Fechar formulário' : 'Nova cron'}
             </button>
-            <button type="button" className="cron-close-btn" aria-label="Fechar modal de crons" onClick={onClose}>
-              <X size={16} />
-            </button>
-          </div>
-        </header>
+      }>
 
         {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
 
         {creating && (
           <form className="cron-create-form" onSubmit={event => void handleCreate(event)}>
             <div className="cron-form-grid">
-              <label>
+              <label className="ui-field">
                 <span>Nome (opcional)</span>
                 <input
                   type="text"
@@ -252,7 +216,7 @@ export function CronModal({
                   onChange={event => setName(event.target.value)}
                 />
               </label>
-              <label>
+              <label className="ui-field">
                 <span>Tipo de agendamento</span>
                 <select
                   aria-label="Tipo de agendamento"
@@ -268,7 +232,7 @@ export function CronModal({
 
             <div className="cron-form-grid">
               {scheduleType === 'cron' && (
-                <label>
+                <label className="ui-field">
                   <span>Expressão cron (min hora dia mês sem)</span>
                   <input
                     type="text"
@@ -279,7 +243,7 @@ export function CronModal({
                 </label>
               )}
               {scheduleType === 'interval' && (
-                <label>
+                <label className="ui-field">
                   <span>Intervalo em segundos (mín. 10)</span>
                   <input
                     type="number"
@@ -292,7 +256,7 @@ export function CronModal({
               )}
               {scheduleType === 'once' && (
                 <>
-                  <label>
+                  <label className="ui-field">
                     <span>Quando executar</span>
                     <select value={onceMode} onChange={event => setOnceMode(event.target.value as 'delay' | 'datetime')}>
                       <option value="delay">Daqui a N segundos</option>
@@ -300,7 +264,7 @@ export function CronModal({
                     </select>
                   </label>
                   {onceMode === 'delay' ? (
-                    <label>
+                    <label className="ui-field">
                       <span>Atraso em segundos (mín. 5)</span>
                       <input
                         type="number"
@@ -311,7 +275,7 @@ export function CronModal({
                       />
                     </label>
                   ) : (
-                    <label>
+                    <label className="ui-field">
                       <span>Data e hora</span>
                       <input
                         type="datetime-local"
@@ -323,7 +287,7 @@ export function CronModal({
                 </>
               )}
               {scheduleType !== 'once' && (
-                <label>
+                <label className="ui-field">
                   <span>Limite de execuções (opcional)</span>
                   <input
                     type="number"
@@ -337,7 +301,7 @@ export function CronModal({
               )}
             </div>
 
-            <label className="cron-form-full">
+            <label className="ui-field">
               <span>Tarefa do subagente</span>
               <textarea
                 rows={2}
@@ -348,7 +312,7 @@ export function CronModal({
               />
             </label>
 
-            <label className="cron-form-full">
+            <label className="ui-field">
               <span>Contexto básico adicional (opcional — o app também anexa contexto do chat)</span>
               <textarea
                 rows={2}
@@ -358,7 +322,7 @@ export function CronModal({
               />
             </label>
 
-            <div className="cron-form-actions">
+            <div className="ui-actions cron-form-actions">
               <button type="button" className="context-action" onClick={() => setCreating(false)} disabled={submitting}>
                 Cancelar
               </button>
@@ -369,41 +333,39 @@ export function CronModal({
           </form>
         )}
 
-        <div className="cron-tabs" role="tablist" aria-label="Filtro de crons">
+        <div className="ui-selector" role="group" aria-label="Filtro de crons">
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === 'active'}
-            className={`cron-tab ${tab === 'active' ? 'active' : ''}`}
+            aria-pressed={tab === 'active'}
+            className="cron-tab"
             onClick={() => setTab('active')}
           >
             Ativas &amp; Rodando <span className="cron-tab-count">{activeCrons.length}</span>
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === 'finished'}
-            className={`cron-tab ${tab === 'finished' ? 'active' : ''}`}
+            aria-pressed={tab === 'finished'}
+            className="cron-tab"
             onClick={() => setTab('finished')}
           >
             Finalizadas <span className="cron-tab-count">{finishedCrons.length}</span>
           </button>
         </div>
 
-        <div className="cron-list" role="tabpanel">
+        <div className="cron-list">
           {!displayed.length ? (
-            <div className="cron-empty">
+            <EmptyState title={tab === 'active' ? 'Nenhuma cron ativa' : 'Nenhuma cron finalizada'}>
               {tab === 'active'
-                ? 'Nenhuma cron ativa ou rodando neste chat. Crie uma acima ou peça ao orquestrador no chat/Telegram.'
-                : 'Nenhuma cron finalizada neste chat ainda.'}
-            </div>
+                ? 'Crie uma cron aqui ou peça ao orquestrador no chat ou no Telegram.'
+                : 'As crons concluídas e canceladas aparecem aqui.'}
+            </EmptyState>
           ) : (
             displayed.map(job => {
               const meta = cronStatusMeta(job);
               const busy = busyId === job.id;
               const latestSessionId = job.activeSessionId || job.runs.find(run => run.sessionId)?.sessionId;
               return (
-                <article key={job.id} className={`cron-card cron-card-${meta.tone}`}>
+                <article key={job.id} className={`panel cron-card cron-card-${meta.tone}`}>
                   <div className="cron-card-head">
                     <div className="cron-card-title">
                       {job.running && <LoaderCircle size={14} className="spin" />}
@@ -447,7 +409,7 @@ export function CronModal({
                       {(job.status === 'active' || job.status === 'paused' || job.running) && (
                         <button
                           type="button"
-                          className="context-action cron-cancel-btn"
+                          className="ui-secondary ui-danger cron-cancel-btn"
                           disabled={busy}
                           title="Cancelar cron"
                           onClick={() => void runAction(job.id, () => window.arsenal.cancelCron(sessionId, job.id))}
@@ -484,7 +446,7 @@ export function CronModal({
                             {run.sessionId && (
                               <button
                                 type="button"
-                                className="cron-run-open"
+                                className="ui-secondary"
                                 onClick={() => onOpenSubagent(run.sessionId!)}
                               >
                                 Ver
@@ -500,8 +462,6 @@ export function CronModal({
             })
           )}
         </div>
-      </div>
-    </dialog>,
-    document.body,
+    </Modal>
   );
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ExternalLink, FolderOpen, GitBranch, GitMerge, RefreshCw, TerminalSquare, Trash2, X } from 'lucide-react';
+import { ExternalLink, FolderOpen, GitBranch, GitMerge, RefreshCw, TerminalSquare, Trash2 } from 'lucide-react';
 import type { SessionWorktree, WorktreeHooksConfig, WorktreeInfo, WorktreeInspection } from '../../../shared/ipc';
-import { ConfirmDialog, ErrorAlert } from '../../shared/ui/ui';
+import { ConfirmDialog, ErrorAlert, Modal } from '../../shared/ui/ui';
 import './worktrees.css';
 
 const cleanError = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -11,26 +11,22 @@ export function SessionWorktreeBar({
   project,
   worktree,
   host,
-  onChanged,
 }: {
   project: string;
   worktree: SessionWorktree;
   host?: Document;
-  onChanged?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [confirmRemove, setConfirmRemove] = useState<{ force: boolean; deleteBranch: boolean; reason?: string } | null>(null);
 
-  async function runAction(action: () => Promise<string | void>) {
+  async function runAction(action: () => Promise<void>) {
     setBusy(true);
     setError('');
     setNotice('');
     try {
-      const message = await action();
-      if (message) setNotice(message);
-      onChanged?.();
+      await action();
     } catch (failure) {
       setError(cleanError(failure));
     } finally {
@@ -46,7 +42,6 @@ export function SessionWorktreeBar({
       await window.arsenal.removeWorktree(project, worktree.path, worktree.branch, force, deleteBranch);
       setConfirmRemove(null);
       setNotice('Worktree removida.');
-      onChanged?.();
     } catch (failure) {
       const message = cleanError(failure);
       if (!force && /não commitada|ativa vinculada/i.test(message)) {
@@ -68,30 +63,15 @@ export function SessionWorktreeBar({
       <code title={worktree.path}>{worktree.path}</code>
     </div>
     <div className="worktree-session-actions">
-      <button type="button" className="worktree-action-btn" disabled={busy}
+      <button type="button" className="ui-secondary" disabled={busy}
         onClick={() => void runAction(() => window.arsenal.openWorktreeFolder(worktree.path))}>
         <FolderOpen size={13} aria-hidden="true"/> Pasta
       </button>
-      <button type="button" className="worktree-action-btn" disabled={busy}
+      <button type="button" className="ui-secondary" disabled={busy}
         onClick={() => void runAction(() => window.arsenal.openWorktreeTerminal(worktree.path))}>
         <TerminalSquare size={13} aria-hidden="true"/> Terminal
       </button>
-      <button type="button" className="worktree-action-btn" disabled={busy}
-        onClick={() => void runAction(async () => (await window.arsenal.mergeWorktree(project, worktree.path, worktree.branch, worktree.baseBranch, 'merge')).message)}>
-        <GitMerge size={13} aria-hidden="true"/> Merge
-      </button>
-      <button type="button" className="worktree-action-btn" disabled={busy}
-        onClick={() => void runAction(async () => (await window.arsenal.mergeWorktree(project, worktree.path, worktree.branch, worktree.baseBranch, 'rebase')).message)}>
-        <RefreshCw size={13} aria-hidden="true"/> Rebase
-      </button>
-      <button type="button" className="worktree-action-btn" disabled={busy}
-        onClick={() => void runAction(async () => {
-          const result = await window.arsenal.openWorktreePr(project, worktree.path, worktree.branch, worktree.baseBranch, true);
-          return result.pushed ? 'Branch enviada e página de PR aberta.' : 'Página de PR aberta.';
-        })}>
-        <ExternalLink size={13} aria-hidden="true"/> Abrir PR
-      </button>
-      <button type="button" className="worktree-action-btn danger" disabled={busy}
+      <button type="button" className="ui-secondary ui-danger" disabled={busy}
         onClick={() => setConfirmRemove({ force: false, deleteBranch: false })}>
         <Trash2 size={13} aria-hidden="true"/> Remover
       </button>
@@ -223,26 +203,14 @@ export function WorktreesManagerModal({
     }
   }
 
-  return <div className="worktree-modal-backdrop" onClick={onClose}>
-    <div className="worktree-modal" role="dialog" aria-modal="true" aria-label="Git Worktrees do projeto"
-      onClick={event => event.stopPropagation()}
-      onKeyDown={event => { if (event.key === 'Escape') onClose(); }}>
-      <div className="worktree-modal-head">
-        <div>
-          <h2><GitBranch size={17} aria-hidden="true"/> Git Worktrees</h2>
-          <p>{inspection?.available
-            ? `Branch principal atual: ${inspection.currentBranch ?? 'detached'}`
-            : 'Esta pasta não é um repositório Git.'}</p>
-        </div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          <button type="button" className="worktree-action-btn" disabled={loading} onClick={() => void load()}>
+  return <Modal className="worktree-modal" title="Git Worktrees do projeto"
+    icon={<GitBranch size={17} aria-hidden="true"/>} onClose={onClose}
+    description={inspection?.available ? `Branch atual: ${inspection.currentBranch ?? 'detached'}` : undefined}
+    actions={
+          <button type="button" className="ui-secondary" disabled={loading} onClick={() => void load()}>
             <RefreshCw size={13} aria-hidden="true"/> Atualizar
           </button>
-          <button type="button" className="worktree-modal-close" aria-label="Fechar" onClick={onClose}>
-            <X size={16}/>
-          </button>
-        </div>
-      </div>
+    }>
 
       {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
       {notice && <div className="worktree-feedback" role="status">{notice}</div>}
@@ -253,7 +221,7 @@ export function WorktreesManagerModal({
           <div className="worktree-list">
             {items.map(item => {
               const busy = busyPath === item.path;
-              return <div className="worktree-card" key={item.path}>
+              return <div className="panel worktree-card" key={item.path}>
                 <div className="worktree-card-top">
                   <div className="worktree-card-tags">
                     <span className="worktree-badge"><GitBranch size={12} aria-hidden="true"/> {item.branch || '(detached)'}</span>
@@ -268,24 +236,24 @@ export function WorktreesManagerModal({
                     </span>}
                   </div>
                   <div className="worktree-session-actions">
-                    <button type="button" className="worktree-action-btn" disabled={busy || !item.exists}
+                    <button type="button" className="ui-secondary" disabled={busy || !item.exists}
                       onClick={() => void executeItemAction(item.path, () => window.arsenal.openWorktreeFolder(item.path))}>
                       <FolderOpen size={13}/> Pasta
                     </button>
-                    <button type="button" className="worktree-action-btn" disabled={busy || !item.exists}
+                    <button type="button" className="ui-secondary" disabled={busy || !item.exists}
                       onClick={() => void executeItemAction(item.path, () => window.arsenal.openWorktreeTerminal(item.path))}>
                       <TerminalSquare size={13}/> Terminal
                     </button>
                     {!item.isMain && item.branch && <>
-                      <button type="button" className="worktree-action-btn" disabled={busy || !item.exists}
+                      <button type="button" className="ui-secondary" disabled={busy || !item.exists}
                         onClick={() => void executeItemAction(item.path, async () => (await window.arsenal.mergeWorktree(project, item.path, item.branch!, item.baseBranch ?? undefined, 'merge')).message)}>
                         <GitMerge size={13}/> Merge
                       </button>
-                      <button type="button" className="worktree-action-btn" disabled={busy || !item.exists}
+                      <button type="button" className="ui-secondary" disabled={busy || !item.exists}
                         onClick={() => void executeItemAction(item.path, async () => (await window.arsenal.mergeWorktree(project, item.path, item.branch!, item.baseBranch ?? undefined, 'rebase')).message)}>
                         <RefreshCw size={13}/> Rebase
                       </button>
-                      <button type="button" className="worktree-action-btn" disabled={busy || !item.exists}
+                      <button type="button" className="ui-secondary" disabled={busy || !item.exists}
                         onClick={() => void executeItemAction(item.path, async () => {
                           const result = await window.arsenal.openWorktreePr(project, item.path, item.branch!, item.baseBranch ?? undefined, true);
                           return result.pushed ? 'Branch enviada e página de PR aberta.' : 'Página de PR aberta.';
@@ -293,7 +261,7 @@ export function WorktreesManagerModal({
                         <ExternalLink size={13}/> PR
                       </button>
                     </>}
-                    {!item.isMain && <button type="button" className="worktree-action-btn danger" disabled={busy}
+                    {!item.isMain && <button type="button" className="ui-secondary ui-danger" disabled={busy}
                       onClick={() => setPendingRemove({ item, force: false, deleteBranch: item.orphan })}>
                       <Trash2 size={13}/> Remover
                     </button>}
@@ -307,15 +275,15 @@ export function WorktreesManagerModal({
           <details className="worktree-hooks">
             <summary>Hooks do projeto (.arsenal/worktree.json)</summary>
             <div className="worktree-hooks-grid">
-              <label>
+              <label className="ui-field">
                 <span>Arquivos copiados para novas worktrees (um caminho relativo por linha, ex.: <code>.env</code>)</span>
                 <textarea value={copyFilesText} onChange={event => setCopyFilesText(event.target.value)} placeholder=".env&#10;.env.local"/>
               </label>
-              <label>
+              <label className="ui-field">
                 <span>Comandos de setup (um comando por linha, executados na worktree recém-criada)</span>
                 <textarea value={setupText} onChange={event => setSetupText(event.target.value)} placeholder="npm ci"/>
               </label>
-              <label>
+              <label className="ui-field">
                 <span>Comandos de teardown (um comando por linha, executados antes de remover a worktree)</span>
                 <textarea value={teardownText} onChange={event => setTeardownText(event.target.value)} placeholder="echo cleanup"/>
               </label>
@@ -344,6 +312,5 @@ export function WorktreesManagerModal({
           <span>Excluir também a branch local <code>{pendingRemove.item.branch}</code></span>
         </label>}
       </ConfirmDialog>}
-    </div>
-  </div>;
+  </Modal>;
 }

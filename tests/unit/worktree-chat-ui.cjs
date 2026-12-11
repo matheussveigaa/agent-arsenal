@@ -1,0 +1,40 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const test = require('node:test');
+const { createElement } = require('react');
+const { renderToStaticMarkup } = require('react-dom/server');
+const ts = require('typescript');
+
+function loadWorktreeBar() {
+  const originalTsx = require.extensions['.tsx'];
+  const originalCss = require.extensions['.css'];
+  require.extensions['.tsx'] = (module, filename) => {
+    const { outputText } = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+      compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
+      fileName: filename,
+    });
+    module._compile(outputText, filename);
+  };
+  require.extensions['.css'] = () => {};
+  try {
+    return require('../../src/features/worktrees/worktrees.tsx').SessionWorktreeBar;
+  } finally {
+    if (originalTsx) require.extensions['.tsx'] = originalTsx;
+    else delete require.extensions['.tsx'];
+    if (originalCss) require.extensions['.css'] = originalCss;
+    else delete require.extensions['.css'];
+  }
+}
+
+test('barra de worktree do chat renderiza a branch e apenas as ações locais', () => {
+  const markup = renderToStaticMarkup(createElement(loadWorktreeBar(), {
+    project: '/repo',
+    worktree: { path: '/repo/worktrees/teste', branch: 'arsenal/teste', baseBranch: 'main' },
+  }));
+
+  assert.match(markup, /title="Branch: arsenal\/teste"/);
+  assert.match(markup, /<code[^>]+>\/repo\/worktrees\/teste<\/code>/);
+  assert.deepEqual(Array.from(markup.matchAll(/<\/svg> ([^<]+)<\/button>/g), match => match[1]),
+    ['Pasta', 'Terminal', 'Remover']);
+  assert.equal(Array.from(markup.matchAll(/<button\b/g)).length, 3);
+});

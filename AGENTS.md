@@ -6,6 +6,7 @@
 
 - **Economia de contexto:** Nunca leia `node_modules`, `dist`, `build`, `.next`, `coverage` ou arquivos de lock (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`).
 - **Leitura cirúrgica:** Leia apenas os arquivos diretamente mencionados ou estritamente necessários para a tarefa. Evite buscas globais (`rg` / `find`) sem escopo de pasta (`src/`).
+- **Design system do app:** Antes de criar ou alterar uma interface, consulte os tokens em `src/shared/styles/base.css` e os componentes e estilos em `src/shared/ui/`. Reutilize os padrões existentes de modais, botões, campos, filtros e estados. Use os tokens semânticos para cores, bordas e raios. Quando um padrão precisar ser ampliado, atualize o componente compartilhado. Verifique contraste, foco por teclado e rolagem em janelas estreitas.
 - **Verificação rápida:** Para validar tipos sem rodar o build completo, prefira `npx tsc --noEmit`.
 - **Artefatos:** Sempre gere os artefatos para Linux e Windows e remova as versões antigas do diretório de saída.
 - **Versionamento a cada build:** Incremente sempre a versão do projeto antes de gerar um novo build/empacotamento (`npm run version:bump` ou incremento semver equivalente em `package.json`, `package-lock.json` e `scripts/install-linux.sh`), para que cada instalador publicado tenha versão única e crescente compatível com o atualizador automático.
