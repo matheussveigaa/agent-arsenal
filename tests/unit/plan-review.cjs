@@ -22,6 +22,8 @@ const {
   buildApprovalPrompt,
   buildRevisionPrompt,
   resolveOpenSpecChangeDocuments,
+  resolveWorkflowOpenSpecDocuments,
+  snapshotOpenSpecChanges,
   finalizeReview,
 } = require('../../electron/services/plan-review.cjs');
 const {
@@ -184,6 +186,29 @@ test('resolveOpenSpecChangeDocuments carrega proposal.md, design.md e tasks.md e
   assert.ok(resolved);
   assert.equal(resolved.openspecChange.changeName, 'feature-review');
   assert.deepEqual(resolved.documents.map(d => d.name), ['proposal.md', 'design.md', 'tasks.md']);
+});
+
+test('snapshot distingue specs de mesmo nome e ignora mudanças OpenSpec intactas', async t => {
+  const project = await tempDir(t);
+  async function writeSpec(module, name, text) {
+    const change = path.join(project, module, 'openspec', 'changes', name);
+    await fs.mkdir(change, { recursive: true });
+    await fs.writeFile(path.join(change, 'tasks.md'), `# Tarefas\n- [ ] ${text}\n`);
+  }
+  await writeSpec('frontend', 'existente', 'Ignorar');
+  await writeSpec('backend', 'mesmo-nome', 'Antes');
+  const baseline = await snapshotOpenSpecChanges(project);
+  assert.deepEqual(await resolveWorkflowOpenSpecDocuments(project, { baseline }), []);
+  await writeSpec('backend', 'mesmo-nome', 'Depois');
+  await writeSpec('frontend', 'mesmo-nome', 'Criada');
+  const changes = await resolveWorkflowOpenSpecDocuments(project, { baseline });
+  const review = createPlanReview({
+    openspecChanges: changes.map(change => change.openspecChange), documents: changes.flatMap(change => change.documents),
+  });
+  assert.deepEqual(review.openspecChanges.map(change => change.relativePath), [
+    'backend/openspec/changes/mesmo-nome', 'frontend/openspec/changes/mesmo-nome',
+  ]);
+  assert.equal(new Set(review.documents.map(doc => doc.tasks[0].id)).size, 2);
 });
 
 test('workflows validam, persistem e restauram etapas plan-review e formatPlanReviewMessage gera HTML válido', async t => {

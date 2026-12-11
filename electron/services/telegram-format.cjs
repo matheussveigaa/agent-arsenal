@@ -606,7 +606,10 @@ function formatPlanReviewMessage(review) {
     `Status: <b>${statusLabels[review.status] || escapeHtml(review.status)}</b>${review.decidedBy ? ` (${review.decidedBy === 'telegram' ? 'Telegram' : 'Desktop'})` : ''}`,
     `Origem: ${sourceLabels[review.source] || escapeHtml(review.source || 'Chat')}${review.openspecChange?.changeName ? ` · <code>${escapeHtml(review.openspecChange.changeName)}</code>` : ''}`,
   ];
-  if (docs.length) {
+  if (review.openspecChanges?.length > 1) {
+    lines.push(`Especificações: ${review.openspecChanges.map(change => `<code>${escapeHtml(change.relativePath)}</code>`).join(', ')}`);
+    if (review.firstOpenSpec) lines.push(`Executar primeiro: <code>${escapeHtml(review.firstOpenSpec)}</code>`);
+  } else if (docs.length) {
     lines.push(`Documentos: ${docs.map(doc => `<code>${escapeHtml(doc.name)}</code>`).join(', ')}`);
   }
   if (totalTasks > 0) {

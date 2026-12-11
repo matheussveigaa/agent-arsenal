@@ -926,12 +926,23 @@ function createTelegramBotService({
     }
   }
 
-  function buildPlanReviewKeyboard({ project, contextId, sessionId, reviewId, bindingKey: key, mapKey }) {
+  function buildPlanReviewKeyboard({ project, contextId, sessionId, review, bindingKey: key, mapKey }) {
     const kb = new InlineKeyboard();
-    kb.text('✅ Aprovar e executar', registerCallback({
-      action: 'plan-review-approve', project, contextId, sessionId, reviewId, bindingKey: key, mapKey,
-    }))
-      .text('✏️ Solicitar ajustes', registerCallback({
+    const reviewId = review.id;
+    const changes = review.openspecChanges ?? [];
+    if (changes.length > 1) {
+      for (const change of changes) {
+        const label = changes.some(other => other !== change && other.changeName === change.changeName) ? change.relativePath : change.changeName;
+        kb.text(`✅ Aprovar e começar por ${label}`, registerCallback({
+          action: 'plan-review-approve', project, contextId, sessionId, reviewId, bindingKey: key, mapKey, firstOpenSpec: change.relativePath,
+        })).row();
+      }
+    } else {
+      kb.text('✅ Aprovar e executar', registerCallback({
+        action: 'plan-review-approve', project, contextId, sessionId, reviewId, bindingKey: key, mapKey,
+      }));
+    }
+    kb.text('✏️ Solicitar ajustes', registerCallback({
         action: 'plan-review-revise', project, contextId, sessionId, reviewId, bindingKey: key, mapKey,
       }))
       .row()
@@ -949,7 +960,7 @@ function createTelegramBotService({
     const html = formatPlanReviewMessage(review);
 
     if (review.status === 'pending') {
-      const kb = buildPlanReviewKeyboard({ project, contextId, sessionId, reviewId: review.id, bindingKey: binding.key, mapKey });
+      const kb = buildPlanReviewKeyboard({ project, contextId, sessionId, review, bindingKey: binding.key, mapKey });
       if (existing) {
         await safeEditHtml(api, existing.chatId, existing.messageId, html, { reply_markup: kb }).catch(() => {});
         existing.status = review.status;
@@ -2180,7 +2191,7 @@ function createTelegramBotService({
           project: resolved.project,
           contextId: resolved.contextId,
           sessionId: resolved.sessionId,
-          reviewId: review.id,
+          review,
           bindingKey: key,
           mapKey,
         });
@@ -2868,6 +2879,8 @@ function createTelegramBotService({
             await controller.decidePlanReview(payload.project, payload.contextId, payload.sessionId, {
               decision: 'approve',
               decidedBy: 'telegram',
+              reviewId: payload.reviewId,
+              firstOpenSpec: payload.firstOpenSpec,
             });
             await ctx.answerCallbackQuery({ text: 'Plano aprovado!' });
             break;

@@ -29,6 +29,7 @@ const {
   buildApprovalPrompt,
   buildRevisionPrompt,
   resolveOpenSpecChangeDocuments,
+  resolveWorkflowOpenSpecDocuments,
   finalizeReview,
 } = require('./plan-review.cjs');
 
@@ -580,6 +581,7 @@ function createSessionController(deps) {
     const source = payload.source || 'chat';
     let documents = Array.isArray(payload.documents) ? payload.documents : [];
     let openspecChange = payload.openspecChange;
+    let openspecChanges;
     let title = payload.title;
 
     if (source === 'openspec') {
@@ -591,7 +593,16 @@ function createSessionController(deps) {
     } else if (source === 'workflow') {
       const preferOpenSpec = (payload.planSource ?? 'openspec') === 'openspec';
       let loaded = null;
-      if (preferOpenSpec) {
+      if (preferOpenSpec && payload.openspecBaseline !== undefined) {
+        const changes = await resolveWorkflowOpenSpecDocuments(workingDir, { baseline: payload.openspecBaseline });
+        if (changes.length) {
+          openspecChanges = changes.map(change => change.openspecChange);
+          loaded = {
+            documents: changes.flatMap(change => change.documents),
+            openspecChange: changes.length === 1 ? changes[0].openspecChange : undefined,
+          };
+        }
+      } else if (preferOpenSpec) {
         loaded = await resolveOpenSpecChangeDocuments(workingDir, payload.changeName, { preferLatest: true });
       }
       if (loaded?.documents?.length) {
@@ -630,6 +641,7 @@ function createSessionController(deps) {
       title,
       documents,
       openspecChange,
+      openspecChanges,
       workflowRunId: payload.workflowRunId,
       workflowStepId: payload.workflowStepId,
       workflowStepName: payload.workflowStepName,
@@ -736,22 +748,29 @@ function createSessionController(deps) {
       next = toggleSkillReviewInRevision(current, action.reviewId, action.include);
     } else if (action.type === 'remove-skill-review') {
       next = removeSkillReviewEntry(current, action.reviewId);
-    } else if (action.type === 'reload-openspec' && current.openspecChange?.changeName) {
+    } else if (action.type === 'reload-openspec' && (current.openspecChanges?.length || current.openspecChange?.changeName)) {
       const session = sessions.get(id);
       const workingDir = session?.workingDirectory || expected;
-      const loaded = await resolveOpenSpecChangeDocuments(workingDir, current.openspecChange.changeName);
-      if (loaded?.documents?.length) {
+      const loaded = current.openspecChanges?.length
+        ? await resolveWorkflowOpenSpecDocuments(workingDir, { paths: current.openspecChanges.map(change => change.relativePath) })
+        : [await resolveOpenSpecChangeDocuments(workingDir, current.openspecChange.changeName)].filter(Boolean);
+      if (loaded.length) {
+        const openspecChanges = loaded.map(change => change.openspecChange);
+        const documents = [...loaded.flatMap(change => change.documents), ...current.documents.filter(doc => !doc.id.startsWith('openspec:'))];
         next = createPlanReview({
           source: current.source,
           title: current.title,
-          documents: loaded.documents,
-          openspecChange: loaded.openspecChange,
+          documents,
+          openspecChange: loaded.length === 1 ? openspecChanges[0] : undefined,
+          openspecChanges: current.openspecChanges ? openspecChanges : undefined,
+          defaultReviewSkill: current.defaultReviewSkill,
           workflowRunId: current.workflowRunId,
           workflowStepId: current.workflowStepId,
           workflowStepName: current.workflowStepName,
           previousReview: current,
         });
-        next.comments = current.comments;
+        next.comments = current.comments.filter(comment => next.documents.some(doc => doc.id === comment.documentId
+          && doc.blocks.some(block => block.id === comment.blockId)));
         next.generalNote = current.generalNote;
       }
     } else {
@@ -764,6 +783,9 @@ function createSessionController(deps) {
     const storage = selectedMemory(expected);
     const current = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
     if (!current) throw new Error('Nenhuma revisão de plano aberta nesta sessão.');
+    if ((options.reviewId && options.reviewId !== current.id) || current.status !== 'pending') {
+      throw new Error('Esta revisão já mudou. Abra a revisão atual.');
+    }
     const decision = options.decision;
     if ((decision === 'approve' || decision === 'revise') && current.skillReviews?.some(item => item.status === 'running')) {
       throw new Error('Aguarde o parecer final do 2º review antes de aprovar ou solicitar ajustes.');
@@ -819,11 +841,18 @@ function createSessionController(deps) {
     }
 
     if (decision === 'approve') {
+      if (working.openspecChanges?.length > 1) {
+        const firstOpenSpec = options.firstOpenSpec;
+        if (!working.openspecChanges.some(change => change.relativePath === firstOpenSpec)) {
+          throw new Error('Selecione qual especificação deve ser executada primeiro.');
+        }
+        working = { ...working, firstOpenSpec };
+      }
       const finalized = finalizeReview(working, 'approved', decidedBy);
       await persistPlanReview(storage, expected, contextId, id, finalized);
       if (isWorkflowReview) {
         const report = buildApprovalPrompt(finalized, { forWorkflow: true });
-        await session.pty.decideWorkflowPlanReview(working.workflowRunId, { action: 'approve', report });
+        await session.pty.decideWorkflowPlanReview(working.workflowRunId, { action: 'approve', report, firstOpenSpec: finalized.firstOpenSpec });
         return { review: finalized, prompt: report, dispatched: true };
       }
       const prompt = buildApprovalPrompt(finalized, { forWorkflow: false });

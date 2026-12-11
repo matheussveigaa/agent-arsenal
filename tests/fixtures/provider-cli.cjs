@@ -128,6 +128,16 @@ function run(prompt, resumed, images = []) {
   const workflowAction = prompt.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
   if (workflowAction) {
     append({ workflowAction, resumed, images: images.length, prompt, model, effort });
+    if (workflowAction === 'create-specs') {
+      for (const [change, task] of [['api-base', 'Implementar API'], ['novo-painel', 'Implementar painel']]) {
+        const directory = path.join(process.cwd(), 'openspec', 'changes', change);
+        fs.mkdirSync(directory, { recursive: true });
+        fs.writeFileSync(path.join(directory, 'proposal.md'), `# Proposta ${change}\n`);
+        fs.writeFileSync(path.join(directory, 'tasks.md'), `# Tarefas\n- [ ] ${task}\n`);
+      }
+      issue('Duas especificações prontas para revisão.');
+      return;
+    }
     if (workflowAction === 'wait' && !fs.existsSync(path.join(__dirname, 'allow-workflow'))) return;
     if (workflowAction === 'parallel-child' && !fs.existsSync(path.join(__dirname, 'allow-parallel'))) {
       const timer = setInterval(() => {

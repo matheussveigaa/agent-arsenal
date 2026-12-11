@@ -76,6 +76,7 @@ export function PlanReviewBanner({
   if (review.status !== 'pending') return null;
   const counts = summarizeReviewCounts(review);
   const isWorkflow = Boolean(review.workflowRunId);
+  const specCount = review.openspecChanges?.length ?? 0;
   return (
     <div className="plan-review-banner" role="region" aria-label="Revisão de plano pendente">
       <div className="plan-review-banner-info">
@@ -84,7 +85,9 @@ export function PlanReviewBanner({
           <strong>{review.title}</strong>
           <span className="pr-badge pr-badge-pending">Rodada {review.revision}</span>
           {isWorkflow && <span className="pr-badge pr-badge-workflow"><GitFork size={11} /> Etapa do workflow</span>}
-          {review.openspecChange && <span className="pr-badge pr-badge-openspec">OpenSpec · {review.openspecChange.changeName}</span>}
+          {specCount > 1
+            ? <span className="pr-badge pr-badge-openspec">{specCount} especificações</span>
+            : review.openspecChange && <span className="pr-badge pr-badge-openspec">OpenSpec · {review.openspecChange.changeName}</span>}
         </div>
         <small>
           {counts.totalTasks > 0
@@ -92,16 +95,18 @@ export function PlanReviewBanner({
             : `${review.documents.length} documento(s)`}
           {' · '}
           {counts.commentCount} comentário(s)
-          {isWorkflow ? ' · Aprove para avançar para a próxima etapa do workflow.' : ' · Revise os blocos e aprove ou peça ajustes.'}
+          {specCount > 1 ? ' · Escolha qual executar primeiro na revisão.' : isWorkflow ? ' · Aprove para avançar para a próxima etapa do workflow.' : ' · Revise os blocos e aprove ou peça ajustes.'}
         </small>
       </div>
       <div className="plan-review-banner-actions">
         <button type="button" className="context-action" onClick={onOpen} disabled={busy}>
           <ClipboardCheck size={14} /> Abrir revisão interativa
         </button>
-        <button type="button" className="approval-allow" onClick={onQuickApprove} disabled={busy}>
-          <CheckCircle2 size={14} /> {isWorkflow ? 'Aprovar e avançar' : 'Aprovar e executar'}
-        </button>
+        {specCount <= 1 && (
+          <button type="button" className="approval-allow" onClick={onQuickApprove} disabled={busy}>
+            <CheckCircle2 size={14} /> {isWorkflow ? 'Aprovar e avançar' : 'Aprovar e executar'}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -127,6 +132,7 @@ export function PlanReviewModal({
   onUpdated(next: PlanReview): void;
 }) {
   const [activeTab, setActiveTab] = useState<string>(() => review.documents[0]?.id ?? 'tasks');
+  const [selectedFirstSpec, setSelectedFirstSpec] = useState(review.firstOpenSpec ?? '');
   const [commentingBlockId, setCommentingBlockId] = useState<string | null>(null);
   const [commentDraft, setCommentDraft] = useState('');
   const [noteDraft, setNoteDraft] = useState(review.generalNote ?? '');
@@ -160,9 +166,23 @@ export function PlanReviewModal({
 
   const counts = useMemo(() => summarizeReviewCounts(review), [review]);
   const activeDoc = review.documents.find(doc => doc.id === activeTab) ?? review.documents[0];
+  const specChanges = review.openspecChanges ?? [];
+  const hasMultipleSpecs = specChanges.length > 1;
+  const specLabel = (change: (typeof specChanges)[number]) =>
+    specChanges.some(other => other !== change && other.changeName === change.changeName) ? change.relativePath : change.changeName;
+  const activeSpec = specChanges.find(change => activeDoc?.relativePath?.startsWith(change.relativePath + '/'));
+  const visibleDocs = hasMultipleSpecs
+    ? review.documents.filter(doc => activeSpec
+      ? doc.relativePath?.startsWith(activeSpec.relativePath + '/')
+      : !specChanges.some(change => doc.relativePath?.startsWith(change.relativePath + '/')))
+    : review.documents;
+  const firstOpenSpec = specChanges.some(change => change.relativePath === selectedFirstSpec) ? selectedFirstSpec : '';
   const allTasks = useMemo(
-    () => review.documents.flatMap(doc => doc.tasks.map(task => ({ ...task, documentName: doc.name }))),
-    [review.documents],
+    () => review.documents.flatMap(doc => doc.tasks.map(task => ({
+      ...task,
+      documentName: hasMultipleSpecs ? doc.relativePath ?? doc.name : doc.name,
+    }))),
+    [review.documents, hasMultipleSpecs],
   );
   const skillReviews = review.skillReviews ?? [];
   const runningSkillCount = skillReviews.filter(item => item.status === 'running').length;
@@ -232,6 +252,8 @@ export function PlanReviewModal({
     try {
       const result = await window.arsenal.decidePlanReview(project, contextId, sessionId, {
         decision,
+        reviewId: review.id,
+        firstOpenSpec: firstOpenSpec || undefined,
         note: noteDraft.trim() !== (review.generalNote ?? '').trim() ? noteDraft.trim() : undefined,
       });
       onUpdated(result.review);
@@ -261,11 +283,9 @@ export function PlanReviewModal({
                   <GitFork size={11} /> Etapa do workflow{review.workflowStepName ? ` · ${review.workflowStepName}` : ''}
                 </span>
               )}
-              {review.openspecChange && (
-                <span className="pr-badge pr-badge-openspec">
-                  OpenSpec · {review.openspecChange.changeName}
-                </span>
-              )}
+              {hasMultipleSpecs
+                ? <span className="pr-badge pr-badge-openspec">{specChanges.length} especificações</span>
+                : review.openspecChange && <span className="pr-badge pr-badge-openspec">OpenSpec · {review.openspecChange.changeName}</span>}
               {counts.totalTasks > 0 && (
                 <span className="pr-badge">
                   {counts.approvedTasks}/{counts.totalTasks} tarefas aprovadas
@@ -277,7 +297,7 @@ export function PlanReviewModal({
             </div>
           </div>
           <div className="plan-review-header-actions">
-            {review.openspecChange && (
+            {(review.openspecChange || hasMultipleSpecs) && (
               <button
                 type="button"
                 className="context-action"
@@ -285,7 +305,7 @@ export function PlanReviewModal({
                 onClick={() => void runUpdate({ type: 'reload-openspec' })}
                 title="Recarregar arquivos OpenSpec do disco"
               >
-                <RefreshCw size={14} /> Recarregar spec
+                <RefreshCw size={14} /> {hasMultipleSpecs ? 'Recarregar specs' : 'Recarregar spec'}
               </button>
             )}
             <button type="button" className="context-action" onClick={onClose} aria-label="Fechar revisão">
@@ -294,8 +314,34 @@ export function PlanReviewModal({
           </div>
         </header>
 
+        {hasMultipleSpecs && (
+          <div className="plan-review-spec-controls">
+            <label>
+              Especificação em revisão
+              <select value={activeSpec?.relativePath ?? ''} onChange={event => {
+                const selectedPath = event.target.value;
+                const doc = review.documents.find(item => selectedPath
+                  ? item.relativePath?.startsWith(selectedPath + '/')
+                  : !specChanges.some(change => item.relativePath?.startsWith(change.relativePath + '/')));
+                if (doc) setActiveTab(doc.id);
+              }}>
+                {specChanges.map(change => <option key={change.relativePath} value={change.relativePath}>{specLabel(change)}</option>)}
+                {review.documents.some(doc => !specChanges.some(change => doc.relativePath?.startsWith(change.relativePath + '/')))
+                  && <option value="">Resumo do workflow</option>}
+              </select>
+            </label>
+            <label>
+              Executar primeiro
+              <select value={firstOpenSpec} disabled={!isPending || busy} onChange={event => setSelectedFirstSpec(event.target.value)}>
+                <option value="" disabled>Selecione a primeira especificação</option>
+                {specChanges.map(change => <option key={change.relativePath} value={change.relativePath}>{specLabel(change)}</option>)}
+              </select>
+            </label>
+          </div>
+        )}
+
         <nav className="plan-review-tabs" aria-label="Documentos da revisão">
-          {review.documents.map(doc => {
+          {visibleDocs.map(doc => {
             const docComments = review.comments.filter(c => c.documentId === doc.id).length;
             return (
               <button
@@ -717,7 +763,7 @@ export function PlanReviewModal({
                 <button
                   type="button"
                   className="approval-allow"
-                  disabled={busy || awaitingSkillReview}
+                  disabled={busy || awaitingSkillReview || (hasMultipleSpecs && !firstOpenSpec)}
                   onClick={() => void decide('approve')}
                 >
                   <CheckCircle2 size={14} /> {isWorkflow ? 'Aprovar e avançar workflow' : 'Aprovar e executar'}
