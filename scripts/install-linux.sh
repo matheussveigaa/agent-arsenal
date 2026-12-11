@@ -5,7 +5,7 @@ APP_NAME="Agent Arsenal"
 APP_SLUG="agent-arsenal"
 APP_COMMENT="Desktop multi-harness workspace for local AI CLIs"
 APP_WM_CLASS="Agent Arsenal"
-INSTALLER_VERSION="0.5.25"
+INSTALLER_VERSION="0.5.28"
 
 # Populated automatically when packaged as a self-extracting .run installer
 BUNDLED_APPIMAGE_VERSION=""

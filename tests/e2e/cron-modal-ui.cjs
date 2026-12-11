@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { windows, root, waitFor, client } = require('./helpers.cjs');
 
 (async () => {
@@ -11,6 +11,10 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
   const project = path.join(temporary, 'Projeto');
   const fixtureBin = path.join(temporary, 'bin');
   await Promise.all([profile, project, fixtureBin].map(folder => fs.mkdir(folder, { recursive: true })));
+  for (const args of [
+    ['init', '-b', 'main'],
+    ['-c', 'user.name=Arsenal Test', '-c', 'user.email=arsenal@example.test', 'commit', '--allow-empty', '-m', 'Initial commit'],
+  ]) execFileSync('git', args, { cwd: project });
 
   const cli = await fs.readFile(path.join(__dirname, '..', 'fixtures', 'provider-cli.cjs'));
   for (const [name, entryPath] of [
@@ -25,6 +29,11 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await fs.writeFile(entry, `process.argv[1] = ${JSON.stringify(program)}; require(process.argv[1]);\n`);
       await fs.writeFile(program + '.cmd', '@echo off\r\n');
     }
+  }
+  const agyFixture = path.join(fixtureBin, 'agy.cjs');
+  await fs.copyFile(path.join(__dirname, '..', 'fixtures', 'antigravity-cli.cjs'), agyFixture);
+  if (!windows) {
+    await fs.writeFile(path.join(fixtureBin, 'agy'), `#!/bin/sh\nexec "${process.execPath}" "${agyFixture}" "$@"\n`, { mode: 0o755 });
   }
 
   let processHandle;
@@ -48,17 +57,27 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     const target = await waitFor(async () => (await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()).find(item => item.url.includes('dist/index.html')));
     app = await client(target.webSocketDebuggerUrl);
     if (windows) await main.run(`process.mainModule.require('electron').BrowserWindow.getAllWindows().forEach(w => w.webContents.setBackgroundThrottling(false)); true`);
+    if (windows) await main.run(`(() => {
+      const { AntigravityDriver } = process.mainModule.require('./providers/registry.cjs');
+      AntigravityDriver.prototype.detectBinaryPath = async () => ${JSON.stringify(agyFixture + '.cmd')};
+      AntigravityDriver.prototype.getNpmShimInvocation = async (_, args) => ({
+        command: ${JSON.stringify(process.execPath)}, commandArgs: [${JSON.stringify(agyFixture)}, ...args],
+      });
+    })()`);
 
     await waitFor(() => app.run('Boolean(document.querySelector(".projects"))'));
     await main.run(`process.mainModule.require('electron').dialog.showOpenDialog = async () => ({ filePaths: [${JSON.stringify(project)}] }); true`);
     await app.run('document.querySelector(".projects summary").click()');
     await app.run('document.querySelector(".projects-menu > button").click()');
     await waitFor(() => app.run('document.querySelector(".projects summary")?.textContent.includes("Projeto")'));
+    const worktreesButton = 'Array.from(document.querySelectorAll(".heading-actions button")).find(button => button.textContent.trim() === "Worktrees")';
 
     async function openChat(provider, taskText) {
+      await waitFor(() => app.run('Boolean(document.querySelector(".worktree-launch-box input[type=checkbox]:enabled"))'));
       await app.run(`(() => {
         document.querySelector('.switch button').click();
         document.querySelector('.orchestrator-mode input:not(:checked)')?.click();
+        document.querySelector('.worktree-launch-box input[type=checkbox]:not(:checked)')?.click();
         Array.from(document.querySelectorAll('.harness'))
           .find(button => button.textContent.toLowerCase().includes(${JSON.stringify(provider)})).click();
         const task = document.querySelector('#session-task');
@@ -68,19 +87,76 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       })()`);
       await waitFor(() => app.run('!document.querySelector(".launch .primary")?.disabled'));
       await app.run('document.querySelector(".launch .primary").click()');
+      const reply = provider === 'antigravity' ? taskText : 'Launch defaults: ' + provider;
       await waitFor(() => app.run(`Boolean(document.querySelector(".cron-composer-open")) &&
-        document.querySelector(".conversation-history")?.textContent.includes(${JSON.stringify('Launch defaults: ' + provider)}) &&
+        document.querySelector(".orchestrator-provider-picker select")?.value === ${JSON.stringify(provider)} &&
+        Array.from(document.querySelectorAll(".conversation-history .conversation-message.assistant"))
+          .some(entry => entry.textContent.includes(${JSON.stringify(reply)})) &&
         !document.querySelector(".orchestrator-stop")`));
+      await waitFor(() => app.run('Boolean(document.querySelector(".worktree-session-bar"))'));
+      assert.deepEqual(await app.run(`Array.from(document.querySelectorAll('.worktree-session-bar button'), button => button.textContent.trim())`),
+        ['Pasta', 'Terminal', 'Remover'], `${provider}: ações de Git disponíveis no chat`);
+    }
+
+    async function checkModalDesign() {
+      const styles = await app.run(`(() => {
+        const modal = document.querySelector('.cron-modal');
+        const token = name => getComputedStyle(modal).getPropertyValue(name).trim();
+        const color = name => {
+          const element = document.createElement('span');
+          element.style.color = token(name);
+          modal.append(element);
+          const color = getComputedStyle(element).color;
+          element.remove();
+          return color;
+        };
+        const style = getComputedStyle(modal);
+        return {
+          surface: style.backgroundColor === color('--bg-surface'),
+          border: style.borderTopColor === color('--border-strong'),
+          title: document.getElementById(modal.getAttribute('aria-labelledby'))?.textContent,
+          focus: document.activeElement.getAttribute('aria-label'),
+          filter: modal.querySelector('.ui-selector [aria-pressed=true]')?.textContent.trim(),
+        };
+      })()`);
+      assert.deepEqual(styles, { surface: true, border: true, title: 'Crons deste chat', focus: 'Fechar modal de crons', filter: 'Ativas & Rodando 0' });
+    }
+
+    async function pressEscape() {
+      const key = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 };
+      await app.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key });
+      await app.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
     }
 
     // Abre chat 1 (Claude)
     await openChat('claude', 'Verificar padrões da nova sessão cron claude');
 
     // Abre modal pelo botão Crons e cria uma cron vinculada ao chat 1
-    await app.run('document.querySelector(".cron-composer-open").click()');
+    await app.run('document.querySelector(".cron-composer-open").focus(); document.querySelector(".cron-composer-open").click()');
     await waitFor(() => app.run('Boolean(document.querySelector(".cron-modal[open]"))'));
+    await checkModalDesign();
     await app.run('document.querySelector(".cron-new-btn").click()');
     await waitFor(() => app.run('Boolean(document.querySelector(".cron-create-form"))'));
+    await app.send('Emulation.setDeviceMetricsOverride', { width: 420, height: 420, deviceScaleFactor: 1, mobile: false });
+    const narrow = await app.run(`(() => {
+      const body = document.querySelector('.cron-modal .ui-modal-body');
+      const input = body.querySelector('input');
+      const grid = body.querySelector('.cron-form-grid');
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--bg-input)';
+      body.append(probe);
+      const inputSurface = getComputedStyle(input).backgroundColor === getComputedStyle(probe).color;
+      probe.remove();
+      body.scrollTop = body.scrollHeight;
+      return {
+        fits: body.scrollWidth === body.clientWidth,
+        scrolls: body.scrollTop > 0,
+        columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+        inputSurface,
+      };
+    })()`);
+    assert.deepEqual(narrow, { fits: true, scrolls: true, columns: 1, inputSurface: true });
+    await app.send('Emulation.clearDeviceMetricsOverride');
     await app.run(`(() => {
       const form = document.querySelector('.cron-create-form');
       const nameInput = form.querySelector('input[type="text"]');
@@ -103,8 +179,9 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       btn.click();
     })()`);
     await waitFor(() => app.run('document.querySelector(".cron-modal")?.textContent.includes("Concluída")'), { attempts: 150 });
-    await app.run('document.querySelector(".cron-close-btn").click()');
+    await pressEscape();
     await waitFor(() => app.run('!document.querySelector(".cron-modal[open]")'));
+    assert.equal(await app.run('document.activeElement.matches(".cron-composer-open")'), true);
     await waitFor(() => app.run('document.querySelector(".conversation-history")?.textContent.includes("Monitorar API Chat 1")'), { attempts: 150 });
 
     // Abre chat 2 (Codex) e valida que o modal mostra SOMENTE crons do chat corrente
@@ -116,6 +193,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     })()`);
     await waitFor(() => app.run('Boolean(document.querySelector(".cron-modal[open]"))'));
+    await checkModalDesign();
     const chat2Text = await app.run('document.querySelector(".cron-modal")?.textContent ?? ""');
     assert(!chat2Text.includes('Monitorar API Chat 1'), 'Modal do chat 2 não pode exibir cron do chat 1');
     assert(chat2Text.includes('Nenhuma cron ativa'), 'Chat 2 deve iniciar sem crons');
@@ -142,14 +220,39 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     })()`);
     await waitFor(() => app.run('document.querySelector(".cron-modal")?.textContent.includes("Cron Chat 2") && document.querySelector(".cron-modal")?.textContent.includes("Cancelada")'));
 
-    console.log('Modal de crons (escopo por chat, execução como subagente, repasse e finalizadas) verificado na interface.');
+    await app.run('document.querySelector(\'[aria-label="Fechar modal de crons"]\').click()');
+    await openChat('antigravity', 'Verificar padrões da nova sessão cron antigravity');
+    await app.run('document.querySelector(".cron-composer-open").click()');
+    await waitFor(() => app.run('Boolean(document.querySelector(".cron-modal[open]"))'));
+    await checkModalDesign();
+    await app.run('document.querySelector(\'[aria-label="Fechar modal de crons"]\').click()');
+
+    await app.run(`${worktreesButton}.focus(); ${worktreesButton}.click()`);
+    await waitFor(() => app.run('Boolean(document.querySelector(".worktree-modal[open] .worktree-card button"))'));
+    assert.deepEqual(await app.run(`Array.from(document.querySelectorAll('.worktree-modal .worktree-card .worktree-session-actions'))
+      .map(group => Array.from(group.querySelectorAll('button'), button => button.textContent.trim()))
+      .find(actions => actions.includes('Merge'))`), ['Pasta', 'Terminal', 'Merge', 'Rebase', 'PR', 'Remover']);
+    await app.run(`Array.from(document.querySelectorAll('.worktree-modal .worktree-card button'))
+      .find(button => button.textContent.trim() === 'Remover').click()`);
+    await waitFor(() => app.run('Boolean(document.querySelector(".ui-confirm[open]"))'));
+    await pressEscape();
+    await waitFor(() => app.run('!document.querySelector(".ui-confirm[open]")'));
+    assert.equal(await app.run('Boolean(document.querySelector(".worktree-modal[open]"))'), true,
+      'Escape fecha apenas a confirmação de remoção');
+    await app.run('document.querySelector(\'.worktree-modal [aria-label="Fechar"]\').click()');
+    assert.equal(await app.run(`document.activeElement === ${worktreesButton}`), true);
+
+    console.log('Modal de crons e ações de worktree verificados em Claude, Codex e Antigravity.');
   } catch (err) {
     if (app) {
       const diag = await app.run(`JSON.stringify({
         hasCronBtn: Boolean(document.querySelector('.cron-composer-open')),
         hasStop: Boolean(document.querySelector('.orchestrator-stop')),
+        provider: document.querySelector('.orchestrator-provider-picker select')?.value,
+        worktree: document.querySelector('.worktree-session-bar')?.textContent,
         alert: document.querySelector('[role=alert]')?.textContent,
         history: document.querySelector('.conversation-history')?.textContent?.slice(0, 300),
+        cron: document.querySelector('.cron-modal')?.textContent?.slice(-700),
       })`).catch(() => 'no-diag');
       console.error('DIAG:', diag);
     }

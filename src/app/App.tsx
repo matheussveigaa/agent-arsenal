@@ -980,6 +980,7 @@ export function App() {
     {cronModalSessionId && current && cronModalSessionId === current.id && (
       <CronModal
         sessionId={current.id}
+        host={host.body.ownerDocument}
         sessionLabel={current.title || current.name}
         crons={sessionCrons.crons}
         onClose={() => setCronModalSessionId(null)}
