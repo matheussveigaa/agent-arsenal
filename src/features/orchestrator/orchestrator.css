@@ -154,6 +154,10 @@
 .conversation-usage-limits li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 10px; margin-bottom: 5px; }
 .conversation-usage-limits small { grid-column: 1 / -1; }
 .conversation-usage-limits a { display: inline-flex; align-items: center; gap: 4px; color: #b9e3c3; text-decoration: underline; }
+.conversation-git { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.conversation-git svg { flex: none; }
+.conversation-git strong { overflow-wrap: anywhere; min-width: 0; }
+.conversation-git a { color: #b9e3c3; text-decoration: underline; white-space: nowrap; }
 .conversation-token-counts { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 .conversation-token-counts > span { white-space: nowrap; }
 .conversation-scroll-wrap {

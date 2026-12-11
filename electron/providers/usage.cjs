@@ -37,6 +37,20 @@ function sanitizeByProvider(value) {
   return hasAny ? result : undefined;
 }
 
+// Historic turns may have reported a combined count only.
+function conversationTokenTotals(previous, current, parts) {
+  const hasPriorUsage = previous.total > 0;
+  const input = tokenCount(parts?.input);
+  const output = tokenCount(parts?.output);
+  const totals = breakdown({
+    input: input === undefined ? previous.totals?.input : (previous.totals?.input ?? 0) + input,
+    output: output === undefined ? previous.totals?.output : (previous.totals?.output ?? 0) + output,
+  });
+  const totalsPartial = previous.totalsPartial || (hasPriorUsage && !previous.totals)
+    || (current > 0 && (input === undefined || output === undefined));
+  return { totals, totalsPartial: totalsPartial || undefined };
+}
+
 function tokenSnapshot(value) {
   const byProvider = sanitizeByProvider(value?.byProvider);
   return {
@@ -45,6 +59,8 @@ function tokenSnapshot(value) {
     nativeTotal: tokenCount(value?.nativeTotal),
     ...(breakdown(value?.breakdown) ? { breakdown: breakdown(value.breakdown) } : {}),
     ...(breakdown(value?.nativeBreakdown) ? { nativeBreakdown: breakdown(value.nativeBreakdown) } : {}),
+    ...(breakdown(value?.totals) ? { totals: breakdown(value.totals) } : {}),
+    ...(value?.totalsPartial === true ? { totalsPartial: true } : {}),
     ...(byProvider ? { byProvider } : {}),
   };
 }
@@ -324,4 +340,4 @@ function createLimitRefresher({ getDriver, getInvocation, getLimits, isBlocked, 
   return { refresh, cancel };
 }
 
-module.exports = { tokenCount, tokenSnapshot, sanitizeByProvider, accumulateProviderUsage, claudeLimits, claudeUsageLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher };
+module.exports = { conversationTokenTotals, tokenCount, tokenSnapshot, sanitizeByProvider, accumulateProviderUsage, claudeLimits, claudeUsageLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher };

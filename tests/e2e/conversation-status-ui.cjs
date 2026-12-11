@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { windows, root, waitFor, client } = require('./helpers.cjs');
 
 (async () => {
@@ -11,6 +11,10 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
   const project = path.join(temporary, 'Projeto');
   const fixtureBin = path.join(temporary, 'bin');
   await Promise.all([profile, project, fixtureBin].map(folder => fs.mkdir(folder, { recursive: true })));
+
+  const git = (...args) => execFileSync('git', args, { cwd: project, windowsHide: true, stdio: 'pipe' });
+  git('init', '-b', 'feature/chat-status');
+  git('remote', 'add', 'origin', 'https://github.com/exemplo/chat.git');
 
   const cli = await fs.readFile(path.join(__dirname, '..', 'fixtures', 'provider-cli.cjs'));
   for (const [name, entryPath] of [
@@ -65,7 +69,17 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     })()`);
 
     await main.run(`(() => {
-      process.mainModule.require('electron').dialog.showOpenDialog = async () => ({ filePaths: [${JSON.stringify(project)}] });
+      const electron = process.mainModule.require('electron');
+      electron.shell.openExternal = async url => { globalThis.lastExternalUrl = url; };
+      const fetchOriginal = globalThis.fetch;
+      globalThis.fetch = (url, options) => {
+        if (!String(url).startsWith('https://api.github.com/repos/exemplo/chat/pulls?')) return fetchOriginal(url, options);
+        const head = new URL(url).searchParams.get('head');
+        return Promise.resolve(Response.json(head === 'exemplo:feature/chat-status' ? [7, 19].map(number => ({
+          number, state: 'open', head: { ref: 'feature/chat-status', repo: { full_name: 'exemplo/chat' } },
+        })) : []));
+      };
+      electron.dialog.showOpenDialog = async () => ({ filePaths: [${JSON.stringify(project)}] });
       return true;
     })()`);
 
@@ -102,11 +116,21 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await app.run('document.querySelector(".launch .primary").click()');
       await waitFor(() => app.run(`document.querySelector('.orchestrator-provider-picker select')?.value === ${JSON.stringify(provider)}`));
 
+      await waitFor(() => app.run('document.querySelector(".conversation-git strong")?.textContent === "feature/chat-status" && document.querySelectorAll(".conversation-git a").length === 2'));
+      assert.deepEqual(await app.run('Array.from(document.querySelectorAll(".conversation-git a"), a => [a.textContent, a.href])'),
+        [['PR #7', 'https://github.com/exemplo/chat/pull/7'], ['PR #19', 'https://github.com/exemplo/chat/pull/19']]);
+      await app.run('document.querySelector(".conversation-git a:last-child").click()');
+      await waitFor(() => main.run('globalThis.lastExternalUrl === "https://github.com/exemplo/chat/pull/19"'));
+
       assert.equal(await app.run('Boolean(document.querySelector(".conversation-status"))'), false, `${provider}: sem status quando ocioso`);
 
       await fill('.orchestrator-composer textarea', prompt);
       await app.run('document.querySelector(".orchestrator-send").click()');
-      await waitFor(() => app.run('Boolean(document.querySelector(".conversation-approval"))'));
+      await waitFor(async () => {
+        if (await app.run('Boolean(document.querySelector(".conversation-approval"))')) return true;
+        const activity = await app.run('document.querySelector(".conversation-history")?.innerText.slice(-350)');
+        throw new Error(provider + " · " + activity);
+      });
 
       await fill('.orchestrator-composer textarea', 'Mensagem na fila');
       await app.run('document.querySelector(".orchestrator-send").click()');
@@ -153,7 +177,21 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await waitFor(() => app.run('!document.querySelector(".conversation-queue")'));
       await app.run('Array.from(document.querySelectorAll(".conversation-approval button")).find(button => button.textContent === "Permitir uma vez").click()');
       await waitFor(() => app.run('!document.querySelector(".conversation-approval") && !document.querySelector(".conversation-status")'));
+      await fill('.orchestrator-composer textarea', 'usage-first');
+      await app.run('document.querySelector(".orchestrator-send").click()');
+      await waitFor(async () => {
+        const counters = await app.run('document.querySelector(".conversation-token-counts")?.textContent');
+        if (counters?.startsWith("Última tarefa 61")) return true;
+        const activity = await app.run('document.querySelector(".conversation-history")?.innerText.slice(-280)');
+        throw new Error(provider + " · " + counters + " · " + activity);
+      });
+      const amounts = await app.run('Array.from(document.querySelectorAll(".conversation-token-counts strong"), el => Number(el.textContent))');
+      assert.deepEqual(amounts, provider === 'codex' ? [61, 31, 30] : [61, 24, 37]);
     }
+
+    git('symbolic-ref', 'HEAD', 'refs/heads/feature/sem-pr');
+    await app.run('window.dispatchEvent(new Event("focus"))');
+    await waitFor(() => app.run('document.querySelector(".conversation-git strong")?.textContent === "feature/sem-pr" && !document.querySelector(".conversation-git a")'));
 
     console.log('Claude, Codex e Antigravity: status em execução e agrupamentos verificados dentro do chat.');
   } finally {

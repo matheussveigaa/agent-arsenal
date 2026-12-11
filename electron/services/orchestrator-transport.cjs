@@ -1,7 +1,7 @@
 const { EventEmitter } = require('node:events');
 const { randomUUID } = require('node:crypto');
 const { configuredArgs, reportedModel, lightweightRole, remainingQuota, subagentOptions } = require('../providers/models.cjs');
-const { accumulateProviderUsage } = require('../providers/usage.cjs');
+const { accumulateProviderUsage, conversationTokenTotals } = require('../providers/usage.cjs');
 const { startWorker } = require('./worker-transport.cjs');
 const { approvalAdapter } = require('../providers/registry.cjs');
 const { openChatMcp, toolText } = require('./chat-mcp.cjs');
@@ -365,6 +365,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             mcpServers: antigravity && chatMcp ? [chatMcp.acpServer] : undefined,
             reportOnlyArgs: args => turnDriver.reportOnlyArgs(args) });
           const recorded = usage.total;
+          const recordedUsage = usage;
           const baseByProvider = usage.byProvider ?? (recorded !== undefined ? { [driver.id]: recorded } : undefined);
           const previousNativeTotal = change ? undefined : usage.nativeTotal;
           const previousNativeBreakdown = change ? undefined : usage.nativeBreakdown;
@@ -375,14 +376,14 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             { resumed: Boolean(resumeId), nativeTotal: previousNativeTotal, nativeBreakdown: previousNativeBreakdown }, () => !target && autonomous);
           dispatched = true;
           if (!change) {
-            usage = { total: recorded, nativeTotal: previousNativeTotal, nativeBreakdown: previousNativeBreakdown,
+            usage = { ...conversationTokenTotals(recordedUsage, undefined, undefined), total: recorded, nativeTotal: previousNativeTotal, nativeBreakdown: previousNativeBreakdown,
               ...(baseByProvider ? { byProvider: baseByProvider } : {}) };
             events.emit('usage', usage);
           }
           let measured = /** @type {any} */ (undefined);
           worker.onUsage(({ current, nativeTotal, breakdown, nativeBreakdown }) => {
             const byProvider = current === undefined ? baseByProvider : accumulateProviderUsage(baseByProvider, turnDriver.id, current);
-            measured = { current, nativeTotal, breakdown, nativeBreakdown, total: current === undefined ? recorded : (recorded ?? 0) + current,
+            measured = { ...conversationTokenTotals(recordedUsage, current, breakdown), current, nativeTotal, breakdown, nativeBreakdown, total: current === undefined ? recorded : (recorded ?? 0) + current,
               ...(byProvider ? { byProvider } : {}) };
             if (!change) {
               usage = measured;
@@ -439,7 +440,8 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             if (result.exitCode !== 0 || !candidateId || candidateId === nativeId) {
               throw new Error('O provedor não concluiu a transferência para uma nova sessão.');
             }
-            const nextUsage = measured ?? { total: recorded, ...(baseByProvider ? { byProvider: baseByProvider } : {}) };
+            const nextUsage = measured ?? { ...conversationTokenTotals(recordedUsage, undefined, undefined), total: recorded,
+              ...(baseByProvider ? { byProvider: baseByProvider } : {}) };
             await change.save(settings, candidateId, nextUsage, candidateModel);
             if (target) {
               ({ driver, command, prefix } = target);

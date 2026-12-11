@@ -22,7 +22,7 @@ const { readProjectInstructions } = require('./services/project-instructions.cjs
 const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode } = require('./services/caveman.cjs');
 const { validateMessageImages } = require('./services/message-images.cjs');
 const { conversationLog } = require('./services/conversation-log.cjs');
-const { tokenSnapshot, claudeUsageLimits, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
+const { tokenSnapshot, conversationTokenTotals, claudeUsageLimits, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./services/workflows.cjs');
 const { createSessionController } = require('./services/session-controller.cjs');
 const { createCronScheduler } = require('./services/cron-scheduler.cjs');
@@ -572,6 +572,7 @@ registerWorktreesIpc(ipcMain, {
   contextChanged,
 });
 
+ipcMain.handle('agent:conversation-git', (_, expected, contextId, id, includePulls) => controller.readConversationGit(expected, contextId, id, includePulls));
 ipcMain.handle('agent:conversation', (_, expected, contextId, id, before) => controller.readConversation(expected, contextId, id, before));
 
 ipcMain.handle('session:refresh-limits', (event, expected, contextId, id) => {
@@ -776,6 +777,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
   const usage = {
     total: integrated || resumeNativeUsage ? previousUsage.total : undefined,
     current: integrated ? previousUsage.current : undefined,
+    ...(integrated ? conversationTokenTotals(previousUsage, undefined, undefined) : {}),
     nativeTotal: nativeResume ? previousUsage.nativeTotal : undefined,
     nativeBreakdown: nativeResume ? previousUsage.nativeBreakdown : undefined,
     ...((integrated || resumeNativeUsage) && previousUsage.byProvider ? { byProvider: previousUsage.byProvider } : {}),
@@ -990,7 +992,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
   function updateUsage(value) {
     if (background) {
       const total = value.current ?? value.nativeTotal;
-      record.usage = { ...value, total, ...(total !== undefined ? { byProvider: { [record.driver]: total } } : {}) };
+      record.usage = { ...value, ...conversationTokenTotals({}, total, value.breakdown), total, ...(total !== undefined ? { byProvider: { [record.driver]: total } } : {}) };
     } else if (!integrated && value.total !== undefined && !value.byProvider) {
       record.usage = { ...value, byProvider: { [record.driver]: value.total } };
     } else {

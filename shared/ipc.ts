@@ -557,6 +557,12 @@ export interface UpdaterState {
 
 export type CavemanMode = 'off' | 'lite' | 'full' | 'ultra';
 
+export type ConversationGit = {
+  branch?: string;
+  detached?: string;
+  pullRequests?: { number: number; url: string }[];
+};
+
 export interface SessionWorktree {
   path: string;
   branch: string;
@@ -709,6 +715,7 @@ export interface ArsenalApi {
   resumeAgent(options: ResumeOptions): Promise<AgentSession>;
   deleteAgent(project: string, context: string, id: string): Promise<void>;
   readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>;
+  readConversationGit(project: string, context: string, id: string, includePulls: boolean): Promise<ConversationGit>;
   readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>;
   sendPrompt(id: string, text: string, images?: string[], workflow?: string, skills?: ChatSkillRef[], options?: { force?: boolean; workflow?: WorkflowRunOptions }): Promise<void>;
   removeMessage(id: string, messageId: string): Promise<void>;

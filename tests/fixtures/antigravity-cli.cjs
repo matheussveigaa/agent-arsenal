@@ -70,12 +70,12 @@ if (args.includes('-p')) {
   let resumed;
   const update = value => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: id, update: value } });
   const complete = (request, text) => {
-    if (text.startsWith('usage-first') || text.startsWith('usage-second')) {
+    if (/^(?:Pedido atual: )?usage-(?:first|second)(?=\s|$)/m.test(text)) {
       update({ sessionUpdate: 'usage_update', used: 0, size: 1048576 });
       update({ sessionUpdate: 'usage_update', used: 24, size: 1048576 });
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
       update({ sessionUpdate: 'usage_update', used: 37, size: 1048576 });
-      send({ jsonrpc: '2.0', id: request, result: { stopReason: 'end_turn', usage: { totalTokens: 61 } } });
+      send({ jsonrpc: '2.0', id: request, result: { stopReason: 'end_turn', usage: { totalTokens: 61, inputTokens: 24, outputTokens: 37 } } });
       return;
     }
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });

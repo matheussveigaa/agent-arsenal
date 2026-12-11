@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
-import { ChevronRight, ExternalLink } from 'lucide-react';
+import { ChevronRight, ExternalLink, GitBranch } from 'lucide-react';
 import type { AgentSession } from './agents';
 
-export type TokenUsage = { current?: number; total?: number };
+import type { ConversationGit } from '../../../shared/ipc';
+
+export type TokenUsage = { current?: number; total?: number; totals?: { input?: number; output?: number }; totalsPartial?: boolean };
 export type ProviderLimit = { id: string; name?: string; minutes?: number; monthly?: boolean;
   remaining: number; resetsAt?: number; updatedAt: number };
 
@@ -34,6 +36,36 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
   const { project, contextId, id, driver, archived } = session;
   const [now, setNow] = useState(Date.now);
   const [linkFailed, setLinkFailed] = useState(false);
+  const [git, setGit] = useState<ConversationGit>();
+  useEffect(() => {
+    let active = true;
+    let refreshing = false;
+    setGit(undefined);
+    const refresh = async () => {
+      if (refreshing) return;
+      refreshing = true;
+      try {
+        const local = await window.arsenal.readConversationGit(project, contextId, id, false);
+        if (!active) return;
+        setGit(previous => previous?.branch === local.branch && local.branch ? previous : local);
+        if (!local.branch) return;
+        const remote = await window.arsenal.readConversationGit(project, contextId, id, true);
+        if (active) setGit(remote);
+      } catch {
+        if (active) setGit(previous => previous && { ...previous, pullRequests: undefined });
+      } finally {
+        refreshing = false;
+      }
+    };
+    void refresh();
+    const timer = setInterval(refresh, 60_000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [project, contextId, id]);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 15_000);
     return () => clearInterval(timer);
@@ -54,6 +86,14 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
     : driver === 'antigravity' ? 'https://antigravity.google.com/' : 'https://chatgpt.com/codex/settings/usage';
 
   return <div className="conversation-usage" aria-label="Uso do provedor">
+    {(git?.branch || git?.detached) && <div className="conversation-git" aria-label="Git da sessão">
+      <GitBranch size={14} aria-hidden="true"/>
+      <strong>{git.branch ?? `HEAD em ${git.detached}`}</strong>
+      {git.pullRequests?.map(({ number, url }) => <a key={url} href={url} title={url} onClick={event => {
+        event.preventDefault();
+        void window.arsenal.openConversationLink(project, url).catch(() => {});
+      }}>PR #{number}</a>)}
+    </div>}
     <details>
       <summary><ChevronRight size={14}/> <span>Limites da conta</span>
         {lowest && <strong>{remaining(lowest)} restante · {windowName(lowest)}</strong>}
@@ -75,8 +115,10 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
     </details>
     <div className="conversation-token-counts" aria-label="Tokens registrados">
       <span>{running ? 'Tarefa atual' : 'Última tarefa'} <strong>{formatTokens(usage?.current)}</strong></span>
-      <span>Total registrado <strong>{formatTokens(usage?.total)}</strong></span>
+      <span>Total de entrada <strong>{formatTokens(usage?.totals?.input)}</strong></span>
+      <span>Total de saída <strong>{formatTokens(usage?.totals?.output)}</strong></span>
       <span>tokens</span>
+      {(usage?.totalsPartial || ((usage?.total ?? 0) > 0 && !usage?.totals)) && <small title="Alguns turnos só informaram o total combinado.">Detalhamento parcial</small>}
     </div>
   </div>;
 }

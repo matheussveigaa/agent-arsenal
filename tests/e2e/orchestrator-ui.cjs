@@ -915,7 +915,8 @@ async function verifyChatHistory(app, task) {
       await verifyConversationLinks(app, main, alpha, parent);
       await fill(composer, 'usage-first');
       await chatKey('Enter', 'Enter', 13);
-      await waitFor(() => app.run(`document.querySelector('.conversation-token-counts')?.textContent === 'Última tarefa 61Total registrado 61tokens'
+      await waitFor(() => app.run(`document.querySelector('.conversation-token-counts')?.textContent.startsWith('Última tarefa 61Total de entrada ')
+        && document.querySelector('.conversation-token-counts')?.textContent.includes('Total de saída ')
         && document.querySelector('.conversation-usage summary').textContent.includes('63%')`));
       await app.run(`document.querySelector('.conversation-usage summary').click()`);
       assert(await app.run(`document.querySelector('.conversation-usage-limits li').textContent.includes('5 horas')`));
