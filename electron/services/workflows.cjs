@@ -3,7 +3,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { resolveSkills, buildSkillInstructions, buildSkillRequest } = require('./session-skills.cjs');
 const { launchOptions } = require('../providers/models.cjs');
-const { buildPlanStepPrompt } = require('./plan-review.cjs');
+const { buildPlanStepPrompt, openSpecPriorityInstruction } = require('./plan-review.cjs');
 const { contextExcerpt } = require('./contexts.cjs');
 const { normalizeSubagentScope } = require('./subagent-scheduler.cjs');
 
@@ -686,8 +686,9 @@ function workflowInput(run, step) {
   if (run.pendingRevisionPrompt && step.id === run.stepId && step.kind === 'plan-review') {
     return { prompt: run.pendingRevisionPrompt + loopHeader, images: [] };
   }
+  const priority = run.firstOpenSpec && step.kind !== 'plan-review' ? `${openSpecPriorityInstruction(run.firstOpenSpec)}\n\n` : '';
   if (step.execution === 'subagent') {
-    return { prompt: step.prompt + loopHeader + subagentWorkflowContext(run), images: run.images };
+    return { prompt: priority + step.prompt + loopHeader + subagentWorkflowContext(run), images: run.images };
   }
   const currentIteration = run.iteration ?? 1;
   const reports = (run.completed ?? []).filter(item =>
@@ -698,7 +699,7 @@ function workflowInput(run, step) {
       etapa: name, ...(iteration !== undefined ? { rodada: iteration } : {}), evento: event, resultado: report,
       ...(reportPath ? { relatorio: reportPath } : {}),
     }))) : '';
-  return { prompt: step.prompt + loopHeader + context, images: run.images };
+  return { prompt: priority + step.prompt + loopHeader + context, images: run.images };
 }
 
 function nextWorkflowBatch(run, results) {
@@ -868,7 +869,8 @@ function nextWorkflowBatch(run, results) {
   return finishWorkflow({ ...next, stepId: lastStep.id, position: completedSteps.length }, 'completed');
 }
 
-function resolvePlanReviewWorkflowStep(run, { report = '', nativeId = undefined } = {}) {
+function resolvePlanReviewWorkflowStep(run, { report = '', nativeId = undefined, firstOpenSpec = undefined } = {}) {
+  if (firstOpenSpec) run = { ...run, firstOpenSpec };
   const step = run.steps.find(item => item.id === run.stepId);
   if (!step) throw new Error('Etapa de revisão não encontrada no workflow.');
   const transition = run.runMode === 'single-step'

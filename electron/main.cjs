@@ -853,6 +853,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
             workflowStepId: step?.id ?? wfRun.stepId,
             workflowStepName: step?.name,
             planSource: step?.planSource ?? 'openspec',
+            openspecBaseline: wfRun.openspecBaseline,
             defaultReviewSkill: step?.reviewSkill,
             autoRunReviewSkill: Boolean(step?.autoRunReviewSkill),
             markdown: report,

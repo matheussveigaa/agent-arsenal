@@ -1,6 +1,6 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { getWorkspaceSpecs } = require('./registry.cjs');
 const { findOpenSpec } = require('./openspec.cjs');
 
@@ -214,6 +214,7 @@ function createPlanReview({
   title = 'Revisão de plano',
   documents = [],
   openspecChange = undefined,
+  openspecChanges = undefined,
   workflowRunId = undefined,
   workflowStepId = undefined,
   workflowStepName = undefined,
@@ -233,7 +234,7 @@ function createPlanReview({
       for (const task of doc.tasks ?? []) {
         const status = previousReview.taskApprovals[task.id];
         if (VALID_TASK_STATUSES.has(status)) {
-          prevApprovalsByTitle.set(`${doc.name}::${task.title.toLowerCase()}`, status);
+          prevApprovalsByTitle.set(`${doc.relativePath ?? doc.name}::${task.title.toLowerCase()}`, status);
         }
       }
     }
@@ -242,7 +243,7 @@ function createPlanReview({
   const taskApprovals = {};
   for (const doc of normalizedDocs) {
     for (const task of doc.tasks) {
-      const inherited = prevApprovalsByTitle.get(`${doc.name}::${task.title.toLowerCase()}`);
+      const inherited = prevApprovalsByTitle.get(`${doc.relativePath ?? doc.name}::${task.title.toLowerCase()}`);
       taskApprovals[task.id] = inherited ?? 'pending';
     }
   }
@@ -264,6 +265,10 @@ function createPlanReview({
     createdAt: now,
     updatedAt: now,
     ...(openspecChange ? { openspecChange } : {}),
+    ...(openspecChanges?.length ? { openspecChanges } : {}),
+    ...(openspecChanges?.some(change => change.relativePath === previousReview?.firstOpenSpec)
+      && previousReview?.workflowRunId === workflowRunId && previousReview?.workflowStepId === workflowStepId
+      ? { firstOpenSpec: previousReview.firstOpenSpec } : {}),
     ...(workflowRunId ? { workflowRunId } : {}),
     ...(workflowStepId ? { workflowStepId } : {}),
     ...(workflowStepName ? { workflowStepName } : {}),
@@ -291,7 +296,7 @@ function addReviewComment(review, { documentId = '', blockId = '', quote = '', t
   const comment = {
     id: randomUUID(),
     documentId: doc.id,
-    documentName: doc.name,
+    documentName: review.openspecChanges?.length > 1 ? doc.relativePath ?? doc.name : doc.name,
     blockId: block.id,
     section: block.section,
     blockLabel: block.label,
@@ -427,6 +432,15 @@ function removeSkillReviewEntry(review, entryId) {
   };
 }
 
+function openSpecReviewReferences(review) {
+  const changes = review.openspecChanges ?? (review.openspecChange ? [review.openspecChange] : []);
+  return changes.map(change => `Spec OpenSpec vinculada: ${change.changeName} (${change.relativePath || 'openspec/changes/' + change.changeName})`);
+}
+
+function openSpecPriorityInstruction(relativePath) {
+  return `Ordem de implementação definida pelo usuário: execute primeiro a especificação em \`${relativePath}\`. Só depois avance para as demais, respeitando o status das tarefas aprovadas.`;
+}
+
 function buildSkillReviewPrompt(review, skillInstructions) {
   const lines = [
     'Você está executando um 2º review técnico especializado sobre o plano/especificação abaixo.',
@@ -434,15 +448,12 @@ function buildSkillReviewPrompt(review, skillInstructions) {
     '',
     `## Especificação em revisão (Rodada ${review.revision || 1}): ${review.title}`,
   ];
-  if (review.openspecChange) {
-    lines.push(`Change OpenSpec: ${review.openspecChange.changeName} (${review.openspecChange.relativePath || 'openspec/changes/' + review.openspecChange.changeName})`);
-  }
-  let budget = 14000;
-  for (const doc of review.documents ?? []) {
-    if (budget <= 200) break;
-    const body = String(doc.content || '').slice(0, Math.min(budget, 6000));
-    budget -= body.length;
-    lines.push('', `### Documento: ${doc.name}`, '```markdown', body, '```');
+  lines.push(...openSpecReviewReferences(review));
+  const documents = review.documents ?? [];
+  const perDocument = Math.min(6000, Math.floor(14000 / Math.max(1, documents.length)));
+  for (const doc of documents) {
+    const body = String(doc.content || '').slice(0, perDocument);
+    lines.push('', `### Documento: ${doc.relativePath ?? doc.name}`, '```markdown', body, '```');
   }
   lines.push(
     '',
@@ -502,7 +513,7 @@ function collectTaskGroups(review) {
   for (const doc of review.documents ?? []) {
     for (const task of doc.tasks ?? []) {
       const state = review.taskApprovals?.[task.id] ?? 'pending';
-      const entry = { doc: doc.name, section: task.section, title: task.title, line: task.line };
+      const entry = { doc: review.openspecChanges?.length > 1 ? doc.relativePath ?? doc.name : doc.name, section: task.section, title: task.title, line: task.line };
       if (state === 'approved') approved.push(entry);
       else if (state === 'rejected') rejected.push(entry);
       else pending.push(entry);
@@ -536,9 +547,8 @@ function buildApprovalPrompt(review, { forWorkflow = false } = {}) {
     lines.push('A revisão foi aprovada pelo usuário. Execute a implementação ancorada nesta especificação.');
   }
 
-  if (review.openspecChange) {
-    lines.push(`Spec OpenSpec vinculada: ${review.openspecChange.changeName} (${review.openspecChange.relativePath || 'openspec/changes/' + review.openspecChange.changeName})`);
-  }
+  if (review.firstOpenSpec) lines.push(openSpecPriorityInstruction(review.firstOpenSpec));
+  lines.push(...openSpecReviewReferences(review));
 
   const { approved, pending, rejected } = collectTaskGroups(review);
   const totalTasks = approved.length + pending.length + rejected.length;
@@ -584,7 +594,7 @@ function buildApprovalPrompt(review, { forWorkflow = false } = {}) {
     lines.push('');
     lines.push('### Resumo dos documentos aprovados');
     for (const doc of review.documents) {
-      lines.push(`- ${doc.name} (${doc.blocks.length} blocos, ${doc.tasks.length} tarefas)`);
+      lines.push(`- ${doc.relativePath ?? doc.name} (${doc.blocks.length} blocos, ${doc.tasks.length} tarefas)`);
     }
   }
 
@@ -597,9 +607,7 @@ function buildRevisionPrompt(review) {
     'O usuário revisou o plano/especificação e solicitou ajustes antes da execução.',
   ];
 
-  if (review.openspecChange) {
-    lines.push(`Spec OpenSpec vinculada: ${review.openspecChange.changeName} (${review.openspecChange.relativePath || 'openspec/changes/' + review.openspecChange.changeName})`);
-  }
+  lines.push(...openSpecReviewReferences(review));
 
   const commentsBlock = formatCommentsSection(review);
   if (commentsBlock) {
@@ -649,7 +657,7 @@ function buildPlanStepPrompt({ planSource = 'openspec', instructions = '', reque
   const baseInstructions = planSource === 'openspec'
     ? [
       'Modo Planejamento & Especificação (OpenSpec):',
-      '- Crie ou atualize a mudança em `openspec/changes/<nome-da-mudanca>/` com `proposal.md`, `design.md` e `tasks.md` (usando checklist `- [ ] ...` em `tasks.md`). Se o projeto não tiver `openspec/`, produza o plano completo estruturado em Markdown com seções `# Proposal`, `# Design` e `# Tasks` (com `- [ ] ...`).',
+      '- Crie ou atualize cada mudança necessária em `openspec/changes/<nome-da-mudanca>/` com `proposal.md`, `design.md` e `tasks.md` (usando checklist `- [ ] ...` em `tasks.md`). Se o projeto não tiver `openspec/`, produza o plano completo estruturado em Markdown com seções `# Proposal`, `# Design` e `# Tasks` (com `- [ ] ...`).',
       '- Apresente um resumo claro do plano na resposta final.',
       '- NÃO altere código de produção nesta etapa: o usuário vai revisar, comentar e aprovar o plano no checkpoint interativo antes das próximas etapas do workflow.',
     ].join('\n')
@@ -670,37 +678,61 @@ function buildPlanStepPrompt({ planSource = 'openspec', instructions = '', reque
   return parts.join('\n\n');
 }
 
-async function resolveOpenSpecChangeDocuments(projectDir, changeName = undefined, { preferLatest = false } = {}) {
-  if (!projectDir) return null;
+async function workspaceOpenSpecChanges(projectDir) {
   const inherited = await findOpenSpec(projectDir).catch(() => null);
   const groups = await getWorkspaceSpecs(projectDir, inherited).catch(() => []);
-  const candidates = [];
+  return groups.flatMap(group => (group.changes ?? []).map(change => ({
+    group,
+    change,
+    relativePath: path.relative(projectDir, path.join(group.directory, 'openspec', 'changes', change.name)).split(path.sep).join('/'),
+  })));
+}
 
-  for (const group of groups) {
-    for (const change of group.changes ?? []) {
-      if (changeName && change.name !== changeName) continue;
-      if (!change.files?.length) continue;
-      const changeDir = path.join(group.directory, 'openspec', 'changes', change.name);
-      let newestMtime = 0;
-      for (const file of change.files) {
-        const full = path.join(changeDir, file.name);
-        const stat = await fs.stat(full).catch(() => null);
-        if (stat && stat.mtimeMs > newestMtime) newestMtime = stat.mtimeMs;
-      }
-      candidates.push({
-        group,
-        change,
-        changeDir,
-        newestMtime,
-      });
+function specFingerprint(change) {
+  return createHash('sha256').update(JSON.stringify(change.files.map(({ name, content }) => [name, content]))).digest('hex');
+}
+
+async function snapshotOpenSpecChanges(projectDir) {
+  const changes = await workspaceOpenSpecChanges(projectDir);
+  return Object.fromEntries(changes.map(({ relativePath, change }) => [relativePath, specFingerprint(change)]));
+}
+
+async function resolveWorkflowOpenSpecDocuments(projectDir, { baseline = undefined, paths = undefined } = {}) {
+  const changes = await workspaceOpenSpecChanges(projectDir);
+  return changes
+    .filter(({ relativePath, change }) => change.files.length
+      && (paths ? paths.includes(relativePath) : baseline?.[relativePath] !== specFingerprint(change)))
+    .map(candidate => formatOpenSpecDocuments(candidate, true));
+}
+
+async function resolveOpenSpecChangeDocuments(projectDir, changeName = undefined, { preferLatest = false } = {}) {
+  if (!projectDir) return null;
+  const candidates = [];
+  for (const candidate of await workspaceOpenSpecChanges(projectDir)) {
+    const { group, change } = candidate;
+    if (changeName && change.name !== changeName) continue;
+    if (!change.files?.length) continue;
+    const changeDir = path.join(group.directory, 'openspec', 'changes', change.name);
+    let newestMtime = 0;
+    for (const file of change.files) {
+      const full = path.join(changeDir, file.name);
+      const stat = await fs.stat(full).catch(() => null);
+      if (stat && stat.mtimeMs > newestMtime) newestMtime = stat.mtimeMs;
     }
+    candidates.push({
+      ...candidate,
+      newestMtime,
+    });
   }
 
   if (!candidates.length) return null;
   if (preferLatest) {
     candidates.sort((a, b) => b.newestMtime - a.newestMtime);
   }
-  const chosen = candidates[0];
+  return formatOpenSpecDocuments(candidates[0]);
+}
+
+function formatOpenSpecDocuments(chosen, qualifyIds = false) {
   const order = ['proposal.md', 'design.md', 'tasks.md'];
   const sortedFiles = [...chosen.change.files].sort((a, b) => {
     const ai = order.indexOf(a.name.toLowerCase());
@@ -710,12 +742,9 @@ async function resolveOpenSpecChangeDocuments(projectDir, changeName = undefined
   });
 
   const documents = sortedFiles.map((file, idx) => ({
-    id: `openspec:${chosen.change.name}:${file.name}`,
+    id: `openspec:${qualifyIds ? chosen.relativePath : chosen.change.name}:${file.name}`,
     name: file.name,
-    relativePath: path.posix.join(
-      chosen.group.relativePath === '.' ? '' : chosen.group.relativePath.replace(/\\/g, '/'),
-      'openspec', 'changes', chosen.change.name, file.name,
-    ).replace(/^\/+/, ''),
+    relativePath: path.posix.join(chosen.relativePath, file.name),
     content: file.content,
     order: idx,
   }));
@@ -724,10 +753,7 @@ async function resolveOpenSpecChangeDocuments(projectDir, changeName = undefined
     openspecChange: {
       projectDir: chosen.group.directory,
       changeName: chosen.change.name,
-      relativePath: path.posix.join(
-        chosen.group.relativePath === '.' ? '' : chosen.group.relativePath.replace(/\\/g, '/'),
-        'openspec', 'changes', chosen.change.name,
-      ).replace(/^\/+/, ''),
+      relativePath: chosen.relativePath,
       newestMtime: chosen.newestMtime,
     },
     documents,
@@ -777,5 +803,8 @@ module.exports = {
   buildRevisionPrompt,
   buildPlanStepPrompt,
   resolveOpenSpecChangeDocuments,
+  resolveWorkflowOpenSpecDocuments,
+  snapshotOpenSpecChanges,
+  openSpecPriorityInstruction,
   finalizeReview,
 };

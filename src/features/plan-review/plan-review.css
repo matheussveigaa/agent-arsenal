@@ -109,6 +109,32 @@
   flex-shrink: 0;
 }
 
+.plan-review-spec-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px 16px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.plan-review-spec-controls label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted, #b5bdc9);
+}
+
+.plan-review-spec-controls select {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--bg-panel, #14171d);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  border-radius: 8px;
+  color: var(--text-primary, #f3f6fa);
+}
+
 .plan-review-tabs {
   display: flex;
   align-items: center;
@@ -156,9 +182,10 @@
 
 @media (max-width: 900px) {
   .plan-review-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 40%);
   }
-  .plan-review-sidebar {
+  .plan-review-body .plan-review-sidebar {
     border-left: none;
     border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
     max-height: 260px;

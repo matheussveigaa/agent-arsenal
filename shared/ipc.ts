@@ -284,6 +284,13 @@ export interface PlanReviewHistoryEntry {
   totalTasks: number;
 }
 
+export interface PlanOpenSpecChange {
+  projectDir: string;
+  changeName: string;
+  relativePath?: string;
+  newestMtime?: number;
+}
+
 export interface PlanReview {
   id: string;
   status: 'pending' | 'approved' | 'changes-requested' | 'cancelled';
@@ -294,7 +301,9 @@ export interface PlanReview {
   updatedAt: string;
   decidedAt?: string;
   decidedBy?: 'desktop' | 'telegram';
-  openspecChange?: { projectDir: string; changeName: string; relativePath?: string; newestMtime?: number };
+  openspecChange?: PlanOpenSpecChange;
+  openspecChanges?: (PlanOpenSpecChange & { relativePath: string })[];
+  firstOpenSpec?: string;
   workflowRunId?: string;
   workflowStepId?: string;
   workflowStepName?: string;
@@ -708,7 +717,7 @@ export interface ArsenalApi {
   openPlanReview(project: string, context: string, id: string, payload: PlanReviewOpenPayload): Promise<PlanReview>;
   updatePlanReview(project: string, context: string, id: string, action: PlanReviewUpdateAction): Promise<PlanReview>;
   runPlanSkillReview(project: string, context: string, id: string, options: { skill: { id: string; scope: string }; provider?: string; awaitCompletion?: boolean }): Promise<PlanReview>;
-  decidePlanReview(project: string, context: string, id: string, options: { decision: 'approve' | 'revise' | 'cancel'; note?: string; execute?: boolean }): Promise<PlanReviewDecisionResult>;
+  decidePlanReview(project: string, context: string, id: string, options: { decision: 'approve' | 'revise' | 'cancel'; note?: string; execute?: boolean; firstOpenSpec?: string; reviewId?: string }): Promise<PlanReviewDecisionResult>;
 
   // Sessões, orquestrador e provedores
   launch(options: LaunchOptions): Promise<AgentSession>;

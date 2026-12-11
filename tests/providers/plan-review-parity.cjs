@@ -150,6 +150,60 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
     assert.match(finished.stepStates.planejar.report, /Implementar API/);
   });
 
+  test(`revisa todas as specs do workflow e instrui o provedor a começar pela selecionada (${driver.id})`, { timeout: 30000 }, async t => {
+    const root = await tempDir(t, `arsenal-multi-spec-${driver.id}-`);
+    const cwd = path.join(root, 'project');
+    const oldChange = path.join(cwd, 'openspec', 'changes', 'spec-antiga');
+    await fs.mkdir(oldChange, { recursive: true });
+    await fs.writeFile(path.join(oldChange, 'proposal.md'), '# Especificação de outro trabalho');
+    const cli = await copyFixture(root, driver);
+    const storage = await memory.openProjectStorage(path.join(root, 'profile'), cwd);
+    const id = randomUUID();
+    const contextId = 'geral';
+    const run = await memory.startRun(storage, contextId, { id, agent: driver.displayName, mode: 'interactive', integrated: true, task: 'Revisar duas specs' });
+    const sessions = new Map();
+    const controller = createSessionController({ sessions, selectedMemory: () => storage, withMemory: (_storage, run) => run() });
+    const terminal = startOrchestrator({
+      command: process.execPath, prefix: [cli], cwd, driver, configuration: {},
+      newIdentity: driver.id === 'claude' ? randomUUID() : undefined,
+      saveWorkflow: async () => {},
+      onPlanReviewReady: ({ run, step, report }) => controller.openPlanReview(cwd, contextId, id, {
+        source: 'workflow', workflowRunId: run.id, workflowStepId: step.id,
+        openspecBaseline: run.openspecBaseline, markdown: report,
+      }),
+    });
+    t.after(() => terminal.kill());
+    sessions.set(id, {
+      mode: 'interactive', contextStorage: storage, contextId, workingDirectory: cwd,
+      conversation: {}, pty: terminal, savePlanReview: run.planReview,
+    });
+    const workflow = {
+      ...planWorkflow,
+      steps: [
+        { ...planWorkflow.steps[0], planSource: 'openspec', text: 'workflow-test: create-specs' },
+        planWorkflow.steps[1],
+      ],
+    };
+    const waiting = waitForIdle(terminal);
+    terminal.startWorkflow(prepareWorkflow(workflow, [], { buildPrompt: prompt => prompt }));
+    assert.equal((await waiting).status, 'awaiting-review');
+    const review = await controller.getPlanReview(cwd, contextId, id);
+    assert.deepEqual(review.openspecChanges.map(change => change.changeName), ['api-base', 'novo-painel']);
+    assert.equal(new Set(review.documents.map(doc => doc.id)).size, 5);
+    const reloaded = await controller.updatePlanReview(cwd, contextId, id, { type: 'reload-openspec' });
+    assert.deepEqual(reloaded.documents.map(doc => doc.id), review.documents.map(doc => doc.id));
+    await assert.rejects(controller.decidePlanReview(cwd, contextId, id, { decision: 'approve' }), /Selecione/);
+    const firstOpenSpec = reloaded.openspecChanges[1].relativePath;
+    const finished = waitForIdle(terminal);
+    const approved = await controller.decidePlanReview(cwd, contextId, id, { decision: 'approve', firstOpenSpec });
+    assert.equal(approved.review.firstOpenSpec, firstOpenSpec);
+    assert.equal((await finished).status, 'completed');
+    const events = (await fs.readFile(path.join(root, 'events.log'), 'utf8')).trim().split('\n').map(line => JSON.parse(line).value);
+    const implementation = events.find(event => event.workflowAction === 'implement-approved').prompt;
+    assert.match(implementation, /^Ordem de implementação definida pelo usuário: execute primeiro a especificação em `openspec\/changes\/novo-painel`/);
+    assert.match(implementation, /openspec\/changes\/api-base/);
+  });
+
   test(`paridade entre provedores: revisão OpenSpec standalone sincroniza com Telegram e aprova bidirecionalmente (${driver.id})`, { timeout: 30000 }, async t => {
     const root = await tempDir(t, `arsenal-plan-tg-${driver.id}-`);
     const profile = path.join(root, 'profile');

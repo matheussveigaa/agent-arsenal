@@ -235,6 +235,43 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         await waitFor(() => app.run('document.querySelector(".plan-review-footer-actions .context-action:enabled") !== null'));
         await app.run('document.querySelector(".plan-review-footer-actions .approval-deny").click()');
         await waitFor(() => app.run('!document.querySelector(".plan-skill-review-box")'));
+
+        const workflowId = 'e2e-multi-spec-review';
+        const workflow = {
+          id: workflowId, name: 'Revisar duas specs', start: 'planejar',
+          steps: [
+            { id: 'planejar', name: 'Planejar', kind: 'plan-review', planSource: 'openspec',
+              text: 'workflow-test: create-specs', transitions: [{ event: 'approved', target: 'implementar' }] },
+            { id: 'implementar', name: 'Implementar', kind: 'text', text: 'workflow-test: implement-approved', transitions: [] },
+          ],
+        };
+        // Use the session selected in the same desktop UI as the chat composer.
+        const sessionId = await app.run('window.arsenal.snapshot().then(s => s.selection.agentId)');
+        assert.ok(sessionId);
+        await app.run(`window.arsenal.saveWorkflow(${JSON.stringify(workflow)})`);
+        await app.run(`window.arsenal.sendPrompt(${JSON.stringify(sessionId)}, 'Criar duas specs', [], ${JSON.stringify(workflowId)})`);
+        await waitFor(() => app.run('document.querySelector(".plan-review-spec-controls") !== null'));
+        const approve = '.plan-review-footer-actions .approval-allow';
+        assert.equal(await app.run(`document.querySelector('${approve}').disabled`), true);
+        await app.run(`(() => {
+          const selects = document.querySelectorAll('.plan-review-spec-controls select');
+          selects[0].value = 'openspec/changes/novo-painel';
+          selects[0].dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await waitFor(() => app.run('document.querySelector(".plan-review-content").textContent.includes("Proposta novo-painel")'));
+        await app.run(`(() => {
+          const priority = document.querySelectorAll('.plan-review-spec-controls select')[1];
+          priority.value = 'openspec/changes/novo-painel';
+          priority.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await waitFor(() => app.run(`document.querySelector('${approve}:enabled') !== null`));
+        await app.run(`document.querySelector('${approve}').click()`);
+        await waitFor(() => app.run('!document.querySelector(".plan-review-modal")'));
+        await waitFor(async () => (await fs.readFile(path.join(fixtureBin, 'events.log'), 'utf8'))
+          .split('\n').filter(Boolean).map(line => JSON.parse(line).value)
+          .some(event => event.workflowAction === 'implement-approved'
+            && event.prompt.includes('Ordem de implementação definida pelo usuário:')
+            && event.prompt.includes('execute primeiro a especificação em `openspec/changes/novo-painel`')));
       }
     }
 
