@@ -214,6 +214,28 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       assert.equal(actionAlignment.planMarginTop, '0px', `${provider}: botão de revisão não deve ter margin-top`);
       assert.equal(actionAlignment.sameRadius, true, `${provider}: botões devem compartilhar border-radius`);
       assert.equal(actionAlignment.sameFontSize, true, `${provider}: botões devem compartilhar font-size`);
+      if (provider === 'claude') {
+        await app.run('document.querySelector(".conversation-entry-plan-btn").click()');
+        await waitFor(() => app.run('document.querySelector(".plan-skill-review-box select")?.options.length > 1'));
+        await app.run(`(() => {
+          const select = document.querySelector('.plan-skill-review-box select');
+          const setValue = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+          setValue.call(select, Array.from(select.options).find(option => option.value).value);
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+        await app.run('document.querySelector(".plan-skill-review-box > button").click()');
+        await waitFor(() => app.run('Boolean(document.querySelector(".plan-skill-review-card"))'));
+        assert.match(await app.run('document.querySelector(".plan-skill-review-card").textContent'), /Executando/);
+        assert.equal(await app.run('document.querySelector(".plan-review-footer-actions .approval-allow").disabled'), true);
+        assert.equal(await app.run('document.querySelector(".plan-review-footer-actions .context-action").disabled'), true);
+        await fs.writeFile(path.join(fixtureBin, 'release-skill-review'), '');
+        await waitFor(() => app.run('document.querySelector(".plan-skill-review-card")?.textContent.includes("Parecer final da revisão")'));
+        assert.doesNotMatch(await app.run('document.querySelector(".plan-skill-review-card").textContent'), /Mensagem inicial/);
+        await app.run('document.querySelector(".plan-skill-review-card-actions button").click()');
+        await waitFor(() => app.run('document.querySelector(".plan-review-footer-actions .context-action:enabled") !== null'));
+        await app.run('document.querySelector(".plan-review-footer-actions .approval-deny").click()');
+        await waitFor(() => app.run('!document.querySelector(".plan-skill-review-box")'));
+      }
     }
 
     // 4. Workflows: SVG graph & dirty confirmation dialog

@@ -449,8 +449,8 @@ function buildSkillReviewPrompt(review, skillInstructions) {
     'Instruções obrigatórias do 2º review:',
     '- Analise criticamente o plano/especificação acima sob a ótica da skill informada.',
     '- Aponte lacunas, riscos técnicos, inconsistências entre proposal/design/tasks, casos de borda e sugestões objetivas de melhoria.',
-    '- Estruture o parecer em Markdown claro com itens acionáveis.',
-    '- NÃO modifique arquivos do repositório nem implemente código; devolva apenas o parecer de revisão.',
+    '- Entregue um único parecer final em Markdown, com itens acionáveis. Faça a análise antes de responder.',
+    '- Trabalhe com os documentos fornecidos. Não peça interação. Não modifique arquivos do repositório.',
   );
   return lines.join('\n').trim();
 }
@@ -635,7 +635,7 @@ function buildRevisionPrompt(review) {
     lines.push('### Insumos do 2º Review por Skill (incorporar nos ajustes)');
     for (const item of includedSkillReviews) {
       lines.push(`#### Skill: ${item.skillName}`);
-      lines.push(item.content.trim().slice(0, 4000));
+      lines.push(item.content.trim());
     }
   }
 

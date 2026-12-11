@@ -651,6 +651,7 @@ function createSessionController(deps) {
     if (typeof runSkillReviewWorker !== 'function') {
       throw new Error('Execução de 2º review por skill não está disponível neste ambiente.');
     }
+    if (current.status !== 'pending') throw new Error('A revisão desta especificação já foi encerrada.');
     const skillRef = options.skill;
     if (!skillRef?.id || !skillRef?.scope) {
       throw new Error('Selecione uma skill válida para executar o 2º review.');
@@ -691,10 +692,11 @@ function createSessionController(deps) {
         });
         const latest = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
         if (!latest || latest.id !== current.id) return;
-        const ok = result?.exitCode === 0 && typeof result?.report === 'string' && result.report.trim().length > 0;
+        const report = (result?.fullReport ?? result?.report)?.trim();
+        const ok = result?.exitCode === 0 && Boolean(report);
         const updated = completeSkillReviewEntry(latest, entryId, ok
-          ? { status: 'completed', content: result.report.trim() }
-          : { status: 'failed', content: result?.report?.trim() || '', error: result?.error || `A skill finalizou sem parecer (código ${result?.exitCode ?? 1}).` });
+          ? { status: 'completed', content: report }
+          : { status: 'failed', error: result?.error || `A skill finalizou sem parecer (código ${result?.exitCode ?? 1}).` });
         await persistPlanReview(storage, expected, contextId, id, updated);
       } catch (error) {
         const latest = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
@@ -763,6 +765,9 @@ function createSessionController(deps) {
     const current = await withMemory(storage, () => memory.readPlanReview(storage, contextId, id));
     if (!current) throw new Error('Nenhuma revisão de plano aberta nesta sessão.');
     const decision = options.decision;
+    if ((decision === 'approve' || decision === 'revise') && current.skillReviews?.some(item => item.status === 'running')) {
+      throw new Error('Aguarde o parecer final do 2º review antes de aprovar ou solicitar ajustes.');
+    }
     const decidedBy = options.decidedBy === 'telegram' ? 'telegram' : 'desktop';
     let working = current;
     if (typeof options.note === 'string' && options.note.trim()) {

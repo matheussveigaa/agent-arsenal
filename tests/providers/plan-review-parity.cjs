@@ -18,6 +18,7 @@ const {
 const { createTelegramBotService } = require('../../electron/services/telegram-bot.cjs');
 const { createTelegramConfigStore } = require('../../electron/services/telegram-config.cjs');
 const { createSessionController } = require('../../electron/services/session-controller.cjs');
+const { startSkillReviewWorker } = require('../../electron/services/skill-review-worker.cjs');
 const memory = require('../../electron/services/contexts.cjs');
 
 async function tempDir(t, prefix) {
@@ -312,6 +313,32 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
     const sessions = new Map();
     const promptsSent = [];
     const workerCalls = [];
+    const release = path.join(root, 'finish-review');
+    const started = path.join(root, 'review-started');
+    const preliminary = 'Mensagem inicial de progresso';
+    const finalReport = `### Parecer (${driver.id})\n${'Detalhes da análise.\n'.repeat(410)}- Definir TTL máximo e estratégia de fallback em design.md.`;
+    const cli = path.join(root, 'review-provider.cjs');
+    await fs.writeFile(cli, `
+      const fs = require('node:fs');
+      const [provider, started, release, preliminary, finalReport, ...args] = process.argv.slice(2);
+      const send = value => console.log(JSON.stringify(value));
+      if (provider === 'codex' && (!args.includes('--skip-git-repo-check') || !args.includes('approval_policy="never"'))) process.exit(2);
+      if (provider === 'claude' && (!args.includes('--tools') || args.includes('--input-format'))) process.exit(2);
+      if (provider === 'antigravity' && (!args.includes('--disable-slash-commands') || args.includes('acp'))) process.exit(2);
+      if (provider === 'codex') send({ type: 'item.completed', item: { type: 'agent_message', phase: 'commentary', text: preliminary } });
+      else if (provider === 'claude') send({ type: 'assistant', message: { content: [{ type: 'text', text: preliminary }] } });
+      else send({ event: 'step_update', step_update: { state: 'DONE', tool_name: preliminary } });
+      fs.writeFileSync(started, 'ready');
+      const timer = setInterval(() => {
+        if (!fs.existsSync(release)) return;
+        clearInterval(timer);
+        if (provider === 'codex') {
+          send({ type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text: finalReport } });
+          send({ type: 'turn.completed' });
+        } else if (provider === 'claude') send({ type: 'result', result: finalReport });
+        else send({ event: 'result', result: { status: 'SUCCESS', response: finalReport } });
+      }, 10);
+    `);
 
     await memory.startRun(storage, 'geral', {
       id: sessionId,
@@ -370,10 +397,8 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
       prepareSessionTransfer: async () => {},
       runSkillReviewWorker: async payload => {
         workerCalls.push(payload);
-        return {
-          exitCode: 0,
-          report: `### Parecer (${payload.driverId})\n- Definir TTL máximo e estratégia de fallback em design.md.`,
-        };
+        return startSkillReviewWorker({ ...payload, driver, command: process.execPath,
+          prefix: [cli, driver.id, started, release, preliminary, finalReport], timeoutMs: 5000 });
       },
     });
 
@@ -382,17 +407,34 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
       changeName: 'audit-spec',
     });
 
-    const afterSkill = await controller.runPlanSkillReview(project, 'geral', sessionId, {
+    const completion = controller.runPlanSkillReview(project, 'geral', sessionId, {
       skill: { id: 'spec-auditor', scope: 'project' },
       awaitCompletion: true,
     });
+    try {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (await fs.access(started).then(() => true, () => false)) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      await fs.access(started);
+      const pending = await controller.getPlanReview(project, 'geral', sessionId);
+      assert.equal(pending.skillReviews[0].status, 'running');
+      assert.equal(pending.skillReviews[0].content, '');
+      for (const decision of ['approve', 'revise']) {
+        await assert.rejects(controller.decidePlanReview(project, 'geral', sessionId, { decision }), /Aguarde o parecer final/);
+      }
+      assert.equal(promptsSent.length, 0);
+    } finally {
+      await fs.writeFile(release, 'ready');
+    }
+    const afterSkill = await completion;
 
     assert.equal(workerCalls.length, 1);
     assert.equal(workerCalls[0].driverId, driver.id);
     assert.match(workerCalls[0].prompt, /invalidação de cache/);
     assert.equal(afterSkill.skillReviews.length, 1);
     assert.equal(afterSkill.skillReviews[0].status, 'completed');
-    assert.match(afterSkill.skillReviews[0].content, /TTL máximo/);
+    assert.equal(afterSkill.skillReviews[0].content, finalReport);
 
     const toggled = await controller.updatePlanReview(project, 'geral', sessionId, {
       type: 'toggle-skill-review',
@@ -406,5 +448,6 @@ for (const driver of [new ClaudeCodeDriver(), new CodexDriver(), new Antigravity
     assert.equal(promptsSent.length, 1);
     assert.match(promptsSent[0], /Insumos do 2º Review por Skill/);
     assert.match(promptsSent[0], /TTL máximo/);
+    assert.ok(!promptsSent[0].includes(preliminary));
   });
 }

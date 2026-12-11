@@ -28,7 +28,10 @@ class CodexDriver extends CLIDriver {
   workerEvent(event) {
     if (event?.type === 'thread.started') return { nativeId: event.thread_id, model: event.model, effort: event.effort };
     if (event?.type === 'item.completed') {
-      if (event.item?.type === 'agent_message') return { kind: 'assistant', output: event.item.text, report: event.item.text };
+      if (event.item?.type === 'agent_message') {
+        const { text, phase } = event.item;
+        return { kind: 'assistant', output: text, report: phase === 'commentary' ? undefined : text };
+      }
       if (event.item?.type === 'command_execution') {
         const { command, exit_code, status } = event.item;
         if (status === 'declined') return { kind: 'notice', output: 'O Codex recusou a execução de um comando.' };
