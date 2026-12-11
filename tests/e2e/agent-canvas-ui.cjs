@@ -73,8 +73,10 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
 
     const click = (selector, label) => app.run(`[...document.querySelectorAll(${JSON.stringify(selector)})]
       .find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
-    const card = task => `[...document.querySelectorAll('.agent-canvas-card')].find(button =>
+    const card = task => `[...document.querySelectorAll('.agent-canvas-card-select')].find(button =>
       button.querySelector('strong').textContent === ${JSON.stringify(task)})`;
+    const embedded = task => app.run(`Boolean((${card(task)})?.closest('.agent-canvas-card')
+      .querySelector('.agent-canvas-chat .terminal-host .conversation-history'))`);
     const state = task => app.run(`${card(task)}?.querySelector('.agent-status').textContent`);
     const history = text => app.run(`document.querySelector('.conversation-history')?.textContent.includes(${JSON.stringify(text)})`);
     const fill = (selector, text) => app.run(`(() => {
@@ -84,7 +86,11 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     })()`);
     async function launch(title) {
       await fill('#session-task', title);
-      await waitFor(() => app.run('document.querySelector(".launch .primary:enabled") !== null'));
+      await waitFor(async () => {
+        if (await app.run('document.querySelector(".launch .primary:enabled") !== null')) return true;
+        const reason = await app.run('document.querySelector(".launch-blocked-hint")?.textContent');
+        throw new Error(`${title}: ${reason || 'lançamento indisponível'}`);
+      });
       await app.run('document.querySelector(".launch .primary").click()');
       await waitFor(() => history(title));
     }
@@ -92,13 +98,12 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await waitFor(() => app.run('Boolean(document.querySelector(".projects summary"))'));
     await app.run('document.querySelector(".projects summary").click(); document.querySelector(".projects-menu > button").click()');
     await waitFor(() => app.run('document.querySelector(".projects summary")?.textContent.includes("Projeto Canvas")'));
-    await click('.heading-actions button', 'Canvas');
-    await waitFor(() => app.run('document.querySelector(".agent-canvas")?.textContent.includes("Nenhuma sessão em andamento")'));
+    assert.equal(await app.run('Boolean(document.querySelector(".terminal-toolbar .context-action"))'), false);
+    assert.equal(await app.run('document.querySelector(".heading-actions").textContent.includes("Canvas")'), false);
 
     for (const driver of ['claude', 'codex', 'antigravity']) {
       const title = 'Sessão Canvas ' + driver;
       const task = 'scope-hold ' + driver;
-      await click('.canvas-workspace-heading button', 'Voltar à árvore');
       await click('.launch .switch button', 'Orquestrador');
       await app.run(`document.querySelector(".harness-logo.${driver}").closest("button").click()`);
       const request = driver === 'antigravity' ? title + '\napproval-test {"command":"mkdir test-example"}' : title;
@@ -106,22 +111,29 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await app.run('document.querySelector(".terminal-delegate").click()');
       await waitFor(() => app.run('Boolean(document.querySelector(".delegate-dialog #session-task"))'));
       await launch(task);
-      await click('.heading-actions button', 'Canvas');
+      await click('.terminal-toolbar button', 'Canvas');
       await waitFor(async () => {
         if (await state(task) === 'Em execução') return true;
         const board = await app.run('document.querySelector(".canvas-workspace")?.innerText');
         throw new Error(`${task}: ${board}`);
       });
-      assert(await app.run(`${card(task)}.closest('.agent-canvas-branch').querySelector('.agent-canvas-root strong')
-        .textContent === ${JSON.stringify(title)} && ${card(task)}.querySelector('.session-provider-icon.${driver}') !== null`));
-      await app.run(`${card(task)}.focus()`);
-      await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      assert(await app.run(`document.querySelectorAll('.agent-canvas-card').length === 2
+        && Boolean(${card(title)}) && ${card(task)}.querySelector('.session-provider-icon.${driver}') !== null
+        && document.querySelector('.terminal-mount').hidden
+        && ${card(task)}.closest('.agent-canvas-card').getBoundingClientRect().width > 300`));
+      assert(await embedded(task));
+      await app.send('Page.bringToFront');
+      await app.run(`${card(title)}.focus()`);
+      assert(await app.run(`document.activeElement === ${card(title)}`));
+      await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
       await app.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-      await waitFor(() => history(task));
-      assert.equal(await app.run('Boolean(document.querySelector(".orchestrator-composer"))'), false);
-
-      await app.run(`${card(title)}.click()`);
-      await waitFor(() => history(title));
+      await waitFor(async () => {
+        if (await history(title)) return true;
+        const board = await app.run('document.querySelector(".agent-canvas")?.innerText');
+        throw new Error(`${title}: ${board}`);
+      });
+      assert(await embedded(title));
+      assert.equal(await embedded(task), false);
       await waitFor(() => state(title).then(status => status === 'Aguardando aprovação'));
       await click('.conversation-approval button', driver === 'codex' ? 'Negar' : 'Permitir uma vez');
       await waitFor(() => state(title).then(status => status === 'Disponível'));
@@ -132,34 +144,26 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
 
       await app.run(`${card(task)}.click()`);
       await waitFor(() => history(task));
+      assert(await embedded(task));
+      assert.equal(await app.run('Boolean(document.querySelector(".orchestrator-composer"))'), false);
       await fs.writeFile(path.join(bin, 'release-scope-' + driver), '');
       await waitFor(() => history('Subagente de escopo liberado'));
-      await waitFor(() => app.run(`!${card(task)}`));
-      await click('.agent-canvas-toolbar button', 'Todas');
       await waitFor(() => state(task).then(status => /Repasse|Concluído/.test(status ?? '')));
-      console.log(`${driver}: vínculo, atualização, repasse e envio pelo Canvas`);
+      assert(await embedded(task));
+      await click('.agent-canvas-toolbar button', 'Voltar ao chat');
+      await waitFor(() => app.run('document.activeElement.textContent.trim() === "Canvas" && !document.querySelector(".canvas-workspace")'));
+      assert(await history(task));
+      console.log(`${driver}: escopo, chat no cartão, aprovação, envio e repasse`);
     }
 
     await app.send('Emulation.setDeviceMetricsOverride', { width: 430, height: 720, deviceScaleFactor: 1, mobile: false });
-    await app.run('document.querySelector(".canvas-back").click()');
-    await click('.agent-canvas-toolbar button', 'Todas');
-    await click('.agent-canvas-toolbar button', 'Enquadrar');
-    await waitFor(() => app.run('Number(document.querySelector(".agent-canvas-graph").style.zoom) < 1'));
-    await click('.agent-canvas-toolbar button', 'Enquadrar');
-    const mobileCard = card('scope-hold claude');
-    const offset = await app.run(`(() => {
+    await click('.terminal-toolbar button', 'Canvas');
+    await waitFor(() => embedded('scope-hold antigravity'));
+    assert(await app.run(`(() => {
       const map = document.querySelector('.agent-canvas-viewport');
-      map.scrollLeft = map.scrollWidth;
-      return map.scrollLeft;
-    })()`);
-    assert(offset > 0, 'O mapa permite rolagem horizontal em janela estreita');
-    await app.run(`${mobileCard}.focus({ preventScroll: true }); ${mobileCard}.click()`);
-    await waitFor(() => app.run('document.activeElement.matches(".canvas-back")'));
-    assert(await app.run('getComputedStyle(document.querySelector(".canvas-workspace")).visibility === "hidden"'));
-    await app.run('document.querySelector(".canvas-back").click()');
-    await waitFor(() => app.run(`document.activeElement === ${mobileCard}`));
-    assert.equal(await app.run('document.querySelector(".agent-canvas-viewport").scrollLeft'), offset);
-    await click('.canvas-workspace-heading button', 'Voltar à árvore');
+      return map.scrollWidth <= map.clientWidth && map.scrollHeight > map.clientHeight;
+    })()`), 'O Canvas cabe na largura e tem rolagem vertical em janela estreita');
+    await click('.agent-canvas-toolbar button', 'Voltar ao chat');
     await waitFor(() => app.run('document.activeElement.textContent.trim() === "Canvas" && !document.querySelector(".canvas-workspace")'));
   } finally {
     app?.close();

@@ -2,8 +2,9 @@ import { GithubSkillsImport } from '../features/skills/github-skills';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, ChevronRight, Circle, Code2, Cpu, FileText, FolderOpen, GitBranch, GitFork, Layers3, Network, Plug, Plus, Search, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
-import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, sessionTitle, type AgentSession as Session } from '../features/orchestrator/agents';
+import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, type AgentSession as Session } from '../features/orchestrator/agents';
 import { AgentCanvas } from '../features/orchestrator/agent-canvas';
+import { canvasGroup } from '../features/orchestrator/agent-canvas-model';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
 import { Projects, type ProjectItem } from '../features/projects/projects';
 import { Specifications, type SpecProject } from '../features/specifications/specifications';
@@ -86,13 +87,12 @@ export function App() {
   const [delegateModal, setDelegateModal] = useState(false);
   const [hiddenModal, setHiddenModal] = useState(false);
   const [terminalCollapsed, setTerminalCollapsed] = useState(false);
-  const [canvasView, setCanvasView] = useState(false);
-  const [canvasConversation, setCanvasConversation] = useState(false);
+  const [canvasScope, setCanvasScope] = useState<string>();
+  const [canvasChatTarget, setCanvasChatTarget] = useState<HTMLDivElement | null>(null);
   const canvasCard = useRef<HTMLButtonElement | null>(null);
-  const canvasTreeButton = useRef<HTMLButtonElement>(null);
+  const canvasCloseButton = useRef<HTMLButtonElement>(null);
   const canvasEntryButton = useRef<HTMLButtonElement>(null);
   const focusCanvasToggle = useRef(false);
-  const showCanvas = canvasView && page === 'workspace' && Boolean(snapshot.project);
   const [pendingPurge, setPendingPurge] = useState<{ sessions: Session[]; host: Document; error?: string }>();
   const [integrated, setIntegrated] = useState(true);
   const [isolateWorktree, setIsolateWorktree] = useState(false);
@@ -328,21 +328,14 @@ export function App() {
 
   async function openCanvasConversation(id: string, card: HTMLButtonElement) {
     canvasCard.current = card;
-    if (await openFromHistory(id, () => canvasCard.current === card)) {
+    if (id !== current?.id && await openFromHistory(id, () => canvasCard.current === card && card.isConnected)) {
       setRawConversation('');
-      setCanvasConversation(true);
     }
-  }
-
-  function backToCanvas() {
-    const card = canvasCard.current;
-    setCanvasConversation(false);
-    requestAnimationFrame(() => (card?.isConnected && !card.disabled ? card : canvasTreeButton.current)?.focus({ preventScroll: true }));
   }
 
   function changeCanvasView(open: boolean) {
     focusCanvasToggle.current = true;
-    setCanvasView(open);
+    setCanvasScope(open ? currentCanvasScope : undefined);
   }
 
   async function restoreHiddenSessions(ids: string[]) {
@@ -459,6 +452,11 @@ export function App() {
   const sessionGroups = useMemo(() => groupSessions(visibleSessions), [visibleSessions]);
   const current = visibleSessions.find(session => session.id === active)
     ?? visibleSessions.filter(session => !session.archived).at(-1) ?? visibleSessions[0];
+  const currentCanvasGroup = current && canvasGroup(allContextSessionGroups, current);
+  const currentCanvasScope = currentCanvasGroup && JSON.stringify([
+    snapshot.project, contexts.selected, currentCanvasGroup.id || current.id,
+  ]);
+  const showCanvas = Boolean(page === 'workspace' && snapshot.project && canvasScope && canvasScope === currentCanvasScope);
   const hasConversation = current?.integrated || current?.mode === 'background-subagent';
   const hasComposer = Boolean(current?.integrated && current.mode === 'interactive' && !current.archived && current.exitCode === undefined);
   const hasTerminalUsage = !hasConversation && current?.driver === 'antigravity';
@@ -501,13 +499,11 @@ export function App() {
   const currentContext = contexts.groups.find(group => group.id === contexts.selected);
   useLayoutEffect(() => {
     canvasCard.current = null;
-    setCanvasConversation(false);
-  }, [showCanvas, snapshot.project, contexts.selected]);
-  useLayoutEffect(() => {
+    if (!showCanvas && canvasScope) setCanvasScope(undefined);
     if (!focusCanvasToggle.current) return;
     focusCanvasToggle.current = false;
-    (showCanvas ? canvasTreeButton : canvasEntryButton).current?.focus();
-  }, [showCanvas]);
+    (showCanvas ? canvasCloseButton : canvasEntryButton).current?.focus({ preventScroll: true });
+  }, [showCanvas, canvasScope]);
 
   async function resume(session: Session, fresh: boolean, switchToIntegrated = false) {
     setBusy(true);
@@ -786,7 +782,7 @@ export function App() {
   </nav><SidebarUpdateFooter updater={updater}/></aside>
   <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'mcp' ? 'MCP' : page === 'workflows' ? 'WORKFLOWS' : page === 'telegram' ? 'TELEGRAM' : page === 'telemetry' ? 'TELEMETRIA' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
   <UpdateBanner updater={updater}/>
-  <div className={'workspace-panes' + (showCanvas ? ' canvas-mode' + (canvasConversation ? ' canvas-conversation-open' : '') : '')}><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project} openRequest={codeRequest}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'mcp' ? 'Servidores MCP' : page === 'workflows' ? 'Workflows' : page === 'telegram' ? 'Controle remoto via Telegram' : page === 'telemetry' ? 'Telemetria e armazenamento' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'mcp' ? 'Cadastre, teste e sincronize servidores MCP automaticamente entre Claude Code, Codex e Antigravity.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : page === 'telegram' ? 'Opere suas sessões, provedores, aprovações e git status pelo celular.' : page === 'telemetry' ? 'Acompanhe o consumo de memória da máquina, uso por provedor, espaço em disco e localização das pastas do aplicativo.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions"><button ref={canvasEntryButton} type="button" className="context-action" onClick={() => changeCanvasView(true)}><Network size={15}/> Canvas</button>{worktreeInspection?.available && <button className="context-action" onClick={() => setWorktreesModal(true)}><GitBranch size={15}/> Worktrees</button>}<button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
+  <div className={'workspace-panes' + (showCanvas ? ' canvas-mode' : '')}><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project} openRequest={codeRequest}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'mcp' ? 'Servidores MCP' : page === 'workflows' ? 'Workflows' : page === 'telegram' ? 'Controle remoto via Telegram' : page === 'telemetry' ? 'Telemetria e armazenamento' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'mcp' ? 'Cadastre, teste e sincronize servidores MCP automaticamente entre Claude Code, Codex e Antigravity.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : page === 'telegram' ? 'Opere suas sessões, provedores, aprovações e git status pelo celular.' : page === 'telemetry' ? 'Acompanhe o consumo de memória da máquina, uso por provedor, espaço em disco e localização das pastas do aplicativo.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions">{worktreeInspection?.available && <button className="context-action" onClick={() => setWorktreesModal(true)}><GitBranch size={15}/> Worktrees</button>}<button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
   {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
   {page === 'mcp' && <McpManager project={snapshot.project}/>}
   {page === 'telegram' && <TelegramSettings harnesses={snapshot.harnesses}/>}
@@ -838,7 +834,7 @@ export function App() {
         </div>
       </div>
     </section>}
-    {!showCanvas && contextSwitcher}
+    {contextSwitcher}
     {!snapshot.project && <ProjectRequired/>}
     <div className="dashboard">{snapshot.project && !delegateModal && launchForm}
   {page === 'workspace' && snapshot.project && contexts.memory && <MemoryPanel key={snapshot.project + ":" + contexts.memory.id} project={snapshot.project} memory={contexts.memory}/>}
@@ -848,17 +844,11 @@ export function App() {
   </div>{page === 'memory' && <MemoryLibrary key={snapshot.project ?? ''} project={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} memory={contexts.memory} loading={contexts.loading}/>}
   {page === 'workspace' || page === 'memory' ? null : page === 'skills' ? <><GithubSkillsImport disabled={busy} onImport={async repository => { const result = await window.arsenal.importGithubSkills(repository); setSnapshot(result.snapshot); return result; }} />{snapshot.skills.length === 0 ? <EmptyState title="Nenhuma skill disponível">Importe skills do GitHub para usá-las na próxima sessão.</EmptyState> : <div className="cards">{snapshot.skills.map(s => <article className="panel skill" key={`${s.scope}:${s.id}`}><div className="skill-top"><div className="icon-box"><Blocks size={18}/></div><span className="badge">{s.scope}</span></div><h3>{s.name}</h3><p>{s.description || 'Skill local disponível neste workspace.'}</p><div className="skill-meta">{s.category} <span>·</span> {s.repository ?? s.id}</div>{s.usable ? <button className="skill-apply" disabled={busy} onClick={() => useSkill(s)}>Usar em uma sessão</button> : <p className="skill-unavailable">Sem instruções para sessão</p>}</article>)}</div>}</> : null}
   </div></div>
-  {showCanvas && <div className="canvas-workspace">
-    <div className="canvas-workspace-heading">
-      <h1>Canvas</h1>
-      <button ref={canvasTreeButton} type="button" className="context-action" onClick={() => changeCanvasView(false)}>
-        <GitBranch size={15} aria-hidden="true"/> Voltar à árvore
-      </button>
-    </div>
+  {showCanvas && current && currentCanvasGroup && <div className="canvas-workspace">
     {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
-    {contextSwitcher}
-    <AgentCanvas key={JSON.stringify([snapshot.project, contexts.selected])} groups={allContextSessionGroups}
-      currentId={current?.id} closing={closing} activity={activity} select={(id, card) => void openCanvasConversation(id, card)}/>
+    <AgentCanvas group={currentCanvasGroup} currentId={current.id} closing={closing} activity={activity}
+      chatTarget={setCanvasChatTarget} closeButton={canvasCloseButton} close={() => changeCanvasView(false)}
+      select={(id, card) => void openCanvasConversation(id, card)}/>
   </div>}
   {snapshot.project && <WorktreesManagerModal project={snapshot.project} open={worktreesModal} onClose={() => setWorktreesModal(false)}/>}
   {pendingDelete?.session.project === snapshot.project && pendingDelete && (() => {
@@ -888,8 +878,9 @@ export function App() {
     </ConfirmDialog>;
   })()}
   <TerminalLayout collapsed={terminalCollapsed} onCollapsedChange={setTerminalCollapsed} onError={setError}
-    sidePane={showCanvas ? { open: canvasConversation, back: backToCanvas,
-      title: current ? sessionTitle(current) : 'Nenhuma sessão selecionada', conversation: Boolean(hasConversation) } : undefined}>{host => (
+    embedded={showCanvas} embeddedTarget={canvasChatTarget}
+    toolbarAction={page === 'workspace' && currentCanvasScope && <button ref={canvasEntryButton} type="button"
+      className="context-action" onClick={() => changeCanvasView(true)}><Network size={15} aria-hidden="true"/> Canvas</button>}>{host => (
   <section className="terminal-panel">
     {current && handoffDraft?.id === current.id && createPortal(<div className="delegate-backdrop">
       <div className="delegate-dialog" role="dialog" aria-modal="true" aria-label="Editar repasse da sessão">
