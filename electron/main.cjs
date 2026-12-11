@@ -4,13 +4,14 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const pty = require('node-pty');
 const chokidar = require('chokidar');
-const { createDrivers, approvalAdapter, antigravityQuotaArgs, claudeQuotaArgs } = require('./providers/registry.cjs');
+const { createDrivers, antigravityQuotaArgs, claudeQuotaArgs } = require('./providers/registry.cjs');
 const { trackAntigravityTerminal } = require('./providers/antigravity/terminal.cjs');
 const { SkillRegistry } = require('./services/registry.cjs');
 const { resolveSkills, buildSkillRequest } = require('./services/session-skills.cjs');
 const { findOpenSpec } = require('./services/openspec.cjs');
 const memory = require('./services/contexts.cjs');
 const { startWorker } = require('./services/worker-transport.cjs');
+const { startSkillReviewWorker } = require('./services/skill-review-worker.cjs');
 const { createProjectStore } = require('./services/projects.cjs');
 const { modelCatalog, launchOptions, configuredArgs, reportedModel, codexInitializeRequest,
   lightweightRole, remainingQuota, subagentOptions } = require('./providers/models.cjs');
@@ -407,26 +408,7 @@ async function runSkillReviewWorker({ driverId, cwd, prompt, configuration = /**
     command = shim.command;
     prefix = shim.commandArgs;
   }
-  const freshId = driver.id === 'claude' ? crypto.randomUUID() : undefined;
-  const baseArgs = driver.reportOnlyArgs(driver.getPromptArgs(prompt, freshId));
-  const modelOptions = { model: configuration?.model, effort: configuration?.effort };
-  const configured = configuredArgs(baseArgs, driver.id, modelOptions);
-  const adapter = approvalAdapter(driver.id, {
-    args: configured,
-    cwd,
-    configuration,
-    prompt,
-    reportOnlyArgs: args => driver.reportOnlyArgs(args),
-  });
-  const providerArgs = adapter?.args ?? configured;
-  return new Promise(resolve => {
-    const worker = startWorker(command, [...prefix, ...providerArgs], cwd, driver, adapter, commandApprovals, undefined, () => false);
-    const timeout = setTimeout(() => { worker.kill(); }, 180000);
-    worker.onExit(result => {
-      clearTimeout(timeout);
-      resolve(result);
-    });
-  });
+  return startSkillReviewWorker({ command, prefix, driver, cwd, prompt, configuration });
 }
 
 controller = createSessionController({

@@ -169,6 +169,7 @@ export function PlanReviewModal({
   const includedSkillReviewsCount = skillReviews.filter(item => item.status === 'completed' && item.includeInRevision).length;
   const isPending = review.status === 'pending';
   const isWorkflow = Boolean(review.workflowRunId);
+  const awaitingSkillReview = runningSkill || runningSkillCount > 0;
   const canRequestRevision = counts.commentCount > 0 || Boolean(noteDraft.trim()) || counts.rejectedTasks > 0 || includedSkillReviewsCount > 0;
 
   async function triggerSkillReview() {
@@ -177,11 +178,11 @@ export function PlanReviewModal({
     setRunningSkill(true);
     setError('');
     try {
-      const next = await window.arsenal.runPlanSkillReview(project, contextId, sessionId, {
-        skill: { id: picked.id, scope: picked.scope },
-      });
-      onUpdated(next);
       setActiveTab('skill-reviews');
+      await window.arsenal.runPlanSkillReview(project, contextId, sessionId, {
+        skill: { id: picked.id, scope: picked.scope },
+        awaitCompletion: true,
+      });
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
@@ -589,7 +590,7 @@ export function PlanReviewModal({
                 <select
                   aria-label="Selecionar skill para 2º review"
                   value={selectedSkillValue}
-                  disabled={runningSkill || !usableSkills.length}
+                  disabled={awaitingSkillReview || !usableSkills.length}
                   onChange={event => setSelectedSkillValue(event.target.value)}
                 >
                   <option value="">{usableSkills.length ? 'Selecione uma skill…' : 'Nenhuma skill disponível'}</option>
@@ -609,11 +610,11 @@ export function PlanReviewModal({
                 <button
                   type="button"
                   className="context-action"
-                  disabled={runningSkill || !selectedSkillValue}
+                  disabled={awaitingSkillReview || !selectedSkillValue}
                   onClick={() => void triggerSkillReview()}
                 >
-                  {runningSkill ? <LoaderCircle size={13} className="spin" /> : <Play size={13} />}
-                  {runningSkill ? 'Iniciando…' : 'Executar 2º review'}
+                  {awaitingSkillReview ? <LoaderCircle size={13} className="spin" /> : <Play size={13} />}
+                  {awaitingSkillReview ? 'Aguardando parecer final…' : 'Executar 2º review'}
                 </button>
                 {skillReviews.length > 0 && (
                   <div className="plan-skill-mini-list">
@@ -707,7 +708,7 @@ export function PlanReviewModal({
                 <button
                   type="button"
                   className="context-action"
-                  disabled={busy || !canRequestRevision}
+                  disabled={busy || awaitingSkillReview || !canRequestRevision}
                   title={canRequestRevision ? 'Enviar todas as anotações em um único turno para revisar o plano' : 'Adicione ao menos um comentário, nota geral ou tarefa rejeitada'}
                   onClick={() => void decide('revise')}
                 >
@@ -716,7 +717,7 @@ export function PlanReviewModal({
                 <button
                   type="button"
                   className="approval-allow"
-                  disabled={busy}
+                  disabled={busy || awaitingSkillReview}
                   onClick={() => void decide('approve')}
                 >
                   <CheckCircle2 size={14} /> {isWorkflow ? 'Aprovar e avançar workflow' : 'Aprovar e executar'}
