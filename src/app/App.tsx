@@ -96,6 +96,7 @@ export function App() {
   const [canvasForm, setCanvasForm] = useState<CanvasOrigin>();
   const subagent = canvasForm ? canvasForm.kind === 'subagent' : workspaceSubagent;
   const [canvasPending, setCanvasPending] = useState<CanvasOrigin & { id: string; starting: boolean }>();
+  const [canvasReveal, setCanvasReveal] = useState<{ id: string; launch?: boolean }>();
   const [canvasRevision, setCanvasRevision] = useState(0);
   const [canvasNotice, setCanvasNotice] = useState('');
   const [canvasResumeFallback, setCanvasResumeFallback] = useState<{ session: Session; fresh: boolean; integrated: boolean }>();
@@ -428,8 +429,7 @@ export function App() {
           setCanvasView(destination);
           setCanvasSelection(session.id);
           setChatPanel(undefined);
-          requestAnimationFrame(() => document.querySelector<HTMLElement>(
-            `[data-session-id="${CSS.escape(session.id)}"] .agent-canvas-card-select`)?.focus({ preventScroll: true }));
+          setCanvasReveal({ id: session.id, launch: true });
         }
         setCanvasNotice(!placed ? 'Sessão aberta. Não foi possível salvar a posição do nó.'
           : stays ? '' : `Sessão aberta em ${projectName(origin.project)} / ${origin.context}.`);
@@ -583,6 +583,7 @@ export function App() {
     if (previous.project !== snapshot.project || previous.context !== contexts.selected) {
       setCanvasView('all');
       setCanvasSelection('');
+      setCanvasReveal(undefined);
       setCanvasConversationId(undefined);
     } else if (canvasSelection && !canvasSelected && !contexts.loading) {
       setCanvasSelection('');
@@ -997,6 +998,14 @@ export function App() {
       view={canvasView} selected={canvasSelected} conversation={canvasConversation} revision={canvasRevision}
       pending={canvasPending?.project === snapshot.project && canvasPending.context === contexts.selected && canvasPending.view === canvasView ? canvasPending : undefined}
       activity={activity} closing={closing} selectContext={selectContext} selectView={setCanvasView}
+      reveal={canvasReveal} onRevealed={() => setCanvasReveal(undefined)}
+      attentionSessions={visibleSessions}
+      navigate={(session, destination, chat) => {
+        setCanvasView(destination);
+        setCanvasReveal({ id: session.id });
+        if (chat) openCanvasConversation(session.id);
+        else selectCanvasSession(session.id);
+      }}
       select={selectCanvasSession} openChat={openCanvasConversation}
       closeChat={closeCanvasConversation} chatTarget={setCanvasChatTarget} terminalTarget={mountCanvasTerminal}
       launch={openCanvasLaunch} openHidden={() => setHiddenModal(true)} hide={session => void hideCanvasNode(session)} stop={setPendingClose}
