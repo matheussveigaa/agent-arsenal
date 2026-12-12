@@ -9,6 +9,9 @@ import './agents.css';
 
 export type AgentSession = {
   id: string;
+  canvasId?: string;
+  canvasRole?: 'terminal' | 'orchestrator';
+  startedAt?: string;
   driver: string;
   name: string;
   mode: 'interactive' | 'background-subagent';

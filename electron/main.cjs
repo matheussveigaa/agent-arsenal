@@ -26,6 +26,7 @@ const { conversationLog } = require('./services/conversation-log.cjs');
 const { tokenSnapshot, conversationTokenTotals, claudeUsageLimits, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./services/workflows.cjs');
 const { createSessionController } = require('./services/session-controller.cjs');
+const { createCanvasLaunchJournal } = require('./services/canvas-launch.cjs');
 const { createCronScheduler } = require('./services/cron-scheduler.cjs');
 const { createTelegramConfigStore } = require('./services/telegram-config.cjs');
 const { createTelegramBotService } = require('./services/telegram-bot.cjs');
@@ -618,7 +619,28 @@ ipcMain.handle('session:approval', (_, expected, contextId, id, requestId, allow
 ipcMain.handle('session:autonomous', (_, expected, contextId, id, enabled) => controller.setAutonomous(expected, contextId, id, enabled));
 ipcMain.handle('session:caveman', (_, expected, contextId, id, mode) => controller.setCavemanMode(expected, contextId, id, mode));
 ipcMain.handle('session:answer', (_, expected, contextId, id, requestId, answers) => controller.answerQuestion(expected, contextId, id, requestId, answers));
-ipcMain.handle('session:launch', (_, options) => controller.launch(options));
+const launchFromCanvas = createCanvasLaunchJournal(path.join(app.getPath('userData'), 'canvas-launches'),
+  (options, id) => controller.launch({ ...options, reservedId: id }),
+  async (options, liveOnly) => {
+    const id = options.canvasOperation;
+    const live = sessions.get(id);
+    if (live?.directory === options.project && live.contextId === (options.contextId ?? 'geral')) {
+      return { ...live.description, exitCode: live.exitCode };
+    }
+    if (liveOnly) return undefined;
+    const storage = selectedMemory(options.project);
+    const contextId = options.contextId ?? 'geral';
+    const saved = (await memory.getContext(storage, contextId)).agents.find(agent => agent.id === id);
+    if (!saved) throw new Error('A confirmação do lançamento está pendente. Consulte a mesma operação.');
+    return {
+      id, canvasId: saved.canvasId, canvasRole: saved.canvasRole, name: saved.agent, driver: saved.driver,
+      project: options.project, contextId, mode: saved.mode, integrated: saved.integrated, archived: true,
+      startedAt: saved.startedAt, task: saved.task, title: saved.title, parentId: saved.parentId, parentName: saved.parentName,
+      exitCode: saved.exitCode, interrupted: saved.interrupted, worktree: saved.worktree, nativeResume: saved.nativeResume,
+    };
+  });
+ipcMain.handle('session:launch', (_, options) => options?.canvasOperation === undefined
+  ? controller.launch({ ...options, reservedId: undefined }) : launchFromCanvas(options));
 ipcMain.handle('harness:diagnostic', (_, id) => {
   if (!Object.hasOwn(drivers, id)) throw new Error('Provedor não reconhecido.');
   return drivers[id].diagnostic();
@@ -637,7 +659,8 @@ async function launchSession(options, directory, contextStorage, restore, workfl
   const restoredWorktree = restore?.previous.worktree?.path;
   const existingWorktree = restoredWorktree && fs.existsSync(restoredWorktree) ? restoredWorktree : undefined;
   const newWorktree = !existingWorktree && (options.isolateWorktree === true || workflowChild?.isolateWorktree === true);
-  const inheritedWorktree = parent.worktree?.path && fs.existsSync(parent.worktree.path) ? parent.worktree.path : undefined;
+  const inheritedWorktree = !restore?.useProjectDirectory && parent.worktree?.path && fs.existsSync(parent.worktree.path)
+    ? parent.worktree.path : undefined;
   const resources = newWorktree ? { read: [], write: [] }
     : subagentResources(existingWorktree ?? inheritedWorktree ?? directory, scope);
   const abort = AbortSignal.any([parent.subagentQueue.signal, ...(signal ? [signal] : [])]);
@@ -678,7 +701,10 @@ async function startSession(options, directory, contextStorage, restore, workflo
   const selections = options.skills ?? (options.skillId ? [{ id: options.skillId, scope: options.skillScope }] : background && restore ? restore.previous.skills ?? [] : []);
   const skills = resolveSkills(selections.length ? await registry.load(directory) : [], selections);
   if ((background || skills.length) && !task) throw new Error('Informe uma tarefa para a sessão.');
-  const id = restore && !background ? restore.previous.id : crypto.randomUUID();
+  const id = restore && !background ? restore.previous.id : options.reservedId ?? crypto.randomUUID();
+  const canvasId = restore?.previous.canvasId ?? restore?.previous.id ?? id;
+  const canvasRole = restore?.previous.canvasRole ?? (options.canvasRole === 'terminal' || options.canvasRole === 'orchestrator' ? options.canvasRole : undefined);
+  const startedAt = restore && !background ? restore.previous.startedAt : new Date().toISOString();
   const mode = background ? 'background-subagent' : 'interactive';
   const previousId = restore?.previous.id ?? id;
   let sessionWorktree = undefined;
@@ -701,7 +727,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
       repoRoot: created.repoRoot,
     };
     createdWorktree = sessionWorktree;
-  } else if (background && parent?.worktree?.path && fs.existsSync(parent.worktree.path)) {
+  } else if (background && !restore?.useProjectDirectory && parent?.worktree?.path && fs.existsSync(parent.worktree.path)) {
     sessionWorktree = parent.worktree;
   }
   const workingDirectory = sessionWorktree?.path || directory;
@@ -775,7 +801,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
   const title = task || previousTask ? undefined : restore?.previous.title
     ?? (firstRequest && (firstRequest.text.trim() || 'Considere as imagens anexadas.').slice(0, 500));
   const run = await memory.startRun(contextStorage, context.id, {
-    id, agent: driver.displayName, driver: driver.id, mode, task: task || previousTask || '',
+    id, canvasId, canvasRole, agent: driver.displayName, driver: driver.id, mode, task: task || previousTask || '',
     ...configuration, usage, title,
     integrated, workflowChild: workflowChild ? true : undefined,
     subagentScope: options.subagentScope,
@@ -784,7 +810,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
     parentName: parentRecord?.name, taskId: options.taskId ?? workflowChild?.taskId ?? restore?.previous.taskId,
     skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName,
     skills: skills.length ? skills.map(({ id, scope }) => ({ id, scope })) : restore?.previous.skills,
-    startedAt: restore && !background ? restore.previous.startedAt : undefined,
+    startedAt,
   });
   activeMemoryRuns.set(id, { storage: contextStorage, contextId: context.id, directory });
   const complete = async (code, report) => {
@@ -961,6 +987,11 @@ async function startSession(options, directory, contextStorage, restore, workflo
       return Promise.all(writes);
     },
   };
+  record.description = { id, canvasId, canvasRole, startedAt, driver: driver.id, name: driver.displayName, mode, integrated,
+    project: directory, contextId: context.id, ...configuration, worktree: sessionWorktree,
+    nativeResume: Boolean(nativeResume ? savedIdentity : !integrated && newIdentity),
+    task: record.task, title: record.title, parentId: parentRecord?.id, parentName: parentRecord?.name,
+    skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName, terminalKey: crypto.randomUUID() };
   activeMemoryRuns.get(id).session = record;
   sessions.set(id, record);
   const updated = () => emit({ type: 'conversation-changed', id });
@@ -1079,12 +1110,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
     void queueHandoffs(id, record).catch(error => console.warn('Handoff queue:', error.message));
   }
   contextChanged();
-  return { id, driver: driver.id, name: driver.displayName, mode, integrated, project: directory, contextId: context.id,
-    ...configuration,
-    worktree: sessionWorktree,
-    nativeResume: Boolean(nativeResume ? savedIdentity : !integrated && newIdentity),
-    task: record.task, title: record.title, parentId: parentRecord?.id, parentName: parentRecord?.name,
-    skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName, terminalKey: crypto.randomUUID() };
+  return record.description;
 }
 ipcMain.on('session:attach', (_, id) => {
   const session = sessions.get(id);

@@ -628,6 +628,8 @@ export interface SubagentScope {
 }
 
 export interface LaunchOptions extends SessionModel {
+  canvasOperation?: string;
+  canvasRole?: 'terminal' | 'orchestrator';
   driver: string;
   integrated?: boolean;
   mode: string;
@@ -643,6 +645,8 @@ export interface LaunchOptions extends SessionModel {
 }
 
 export interface ResumeOptions {
+  canvas?: boolean;
+  useProjectDirectory?: boolean;
   project: string;
   contextId: string;
   id: string;

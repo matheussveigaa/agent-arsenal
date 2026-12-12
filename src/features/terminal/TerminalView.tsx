@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Terminal as XTerminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SerializeAddon } from '@xterm/addon-serialize';
@@ -7,7 +8,25 @@ import type { AgentSession as Session } from '../orchestrator/agents';
 import { ErrorAlert } from '../../shared/ui/ui';
 import { findTerminalMatches, TerminalSearch } from './terminal-search';
 
-export function Terminal({ session, active, host }: { session: Session; active: boolean; host: Document }) {
+export function DockedTerminal({ session, active, host, target, canvas }: {
+  session: Session; active: boolean; host: Document; target?: HTMLElement; canvas: boolean;
+}) {
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [container] = useState(() => document.createElement('div'));
+  useLayoutEffect(() => {
+    if (target) target.appendChild(container);
+    else if (anchor.current) anchor.current.after(container);
+    container.style.display = target ? 'flex' : 'contents';
+    return () => container.remove();
+  }, [container, target]);
+  return <><span ref={anchor} hidden/>{createPortal(
+    <Terminal session={session} active={Boolean(target) || active} host={target?.ownerDocument ?? host}
+      autoFocus={!canvas}/>, container)}</>;
+}
+
+export function Terminal({ session, active, host, autoFocus = true }: {
+  session: Session; active: boolean; host: Document; autoFocus?: boolean;
+}) {
   const pane = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -203,9 +222,10 @@ export function Terminal({ session, active, host }: { session: Session; active: 
     }
     syncScrollRef.current();
     const owner = host.defaultView ?? window;
+    if (!autoFocus) return;
     const frame = owner.requestAnimationFrame(() => terminal.current?.focus());
     return () => owner.cancelAnimationFrame(frame);
-  }, [active, host]);
+  }, [active, host, autoFocus]);
 
   useEffect(() => {
     if (!menu) return;
@@ -216,7 +236,13 @@ export function Terminal({ session, active, host }: { session: Session; active: 
     return () => host.removeEventListener('pointerdown', onPointerDown);
   }, [menu, host]);
 
-  return <div ref={pane} className="terminal terminal-output-pane" style={{ display: active ? 'flex' : 'none' }}>
+  return <div ref={pane} className="terminal terminal-output-pane" style={{ display: active ? 'flex' : 'none' }}
+    onKeyDownCapture={event => {
+      if (autoFocus || (event.key !== 'F6' && (event.key !== 'Escape' || !event.ctrlKey || !event.shiftKey))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pane.current?.closest('article')?.querySelector<HTMLButtonElement>('.agent-canvas-card-select')?.focus();
+    }}>
     {active && (searching
       ? <TerminalSearch search={search} close={() => { setSearching(false); matchCache.current = undefined; terminal.current?.clearSelection(); terminal.current?.focus(); }}/>
       : <button className="terminal-find" type="button" title="Ctrl+F" onClick={() => { setMenu(null); setSearching(true); }}>Buscar na saída</button>)}

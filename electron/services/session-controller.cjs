@@ -197,6 +197,13 @@ function createSessionController(deps) {
       }
       if (activeMemoryRuns.has(options.id)) throw new Error('A gravação da sessão anterior ainda está sendo concluída.');
       const previous = await memory.readAgent(contextStorage, options.contextId, options.id);
+      if (options.canvas && !options.fresh && !previous.nativeId) throw new Error('Histórico nativo indisponível para retomada.');
+      if (options.canvas && previous.worktree?.path && !fs.statSync(previous.worktree.path, { throwIfNoEntry: false })?.isDirectory()) {
+        if (!options.useProjectDirectory || !fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
+          throw new Error('[canvas-worktree] A worktree desta sessão está indisponível.');
+        }
+        previous.worktree = undefined;
+      }
       if (previous.workflowChild) throw new Error('Retome esta etapa pelo workflow do orquestrador.');
       const driver = previous.driver || Object.values(drivers).find(candidate => candidate.displayName === previous.agent)?.id;
       if (previous.mode === 'background-subagent' && previous.exitCode === 0) throw new Error('O subagente já foi concluído.');
@@ -216,7 +223,7 @@ function createSessionController(deps) {
         integrated: previous.integrated === true || switchToIntegrated,
         parentId: previous.parentId,
         prompt: background ? previous.task : '',
-      }, directory, contextStorage, { previous, fresh: options.fresh === true });
+      }, directory, contextStorage, { previous, fresh: options.fresh === true, useProjectDirectory: options.canvas && options.useProjectDirectory });
       return background ? start : start();
     });
     const session = typeof reservation === 'function' ? await reservation() : reservation;
