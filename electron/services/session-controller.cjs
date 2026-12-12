@@ -1,5 +1,6 @@
 const { EventEmitter } = require('node:events');
 const { randomUUID } = require('node:crypto');
+const { normalizeCustomSessionTitle, SESSION_TITLE_LIMIT, summarizeSessionTitle } = require('../../shared/session-title.mjs');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const fs = require('node:fs');
@@ -233,6 +234,26 @@ function createSessionController(deps) {
     return session;
   }
 
+  async function renameAgent(expected, contextId, id, value) {
+    const title = normalizeCustomSessionTitle(value);
+    if (!title) throw new Error(`Informe um título de até ${SESSION_TITLE_LIMIT} caracteres.`);
+    const storage = selectedMemory(expected);
+    await withMemory(storage, async () => {
+      if (deletingSessions.has(id)) throw new Error('A sessão está sendo excluída.');
+      const active = activeMemoryRuns.get(id);
+      const current = active?.session ?? sessions.get(id);
+      if (active?.storage === storage && active.contextId === contextId && active.rename) {
+        await active.rename(title);
+      } else {
+        await memory.renameAgent(storage, contextId, id, title);
+      }
+      if (current?.contextStorage === storage && current.contextId === contextId && current.description) {
+        current.description.customTitle = title;
+      }
+    });
+    contextChanged();
+  }
+
   async function deleteAgent(expected, contextId, id) {
     const storage = selectedMemory(expected);
     const { current: session, record } = await withMemory(storage, async () => {
@@ -351,7 +372,7 @@ function createSessionController(deps) {
       }
     }
     if (!session.task && !session.title) {
-      session.title = (message || 'Considere as imagens anexadas.').slice(0, 500);
+      session.title = summarizeSessionTitle(message || 'Considere as imagens anexadas.') || undefined;
       await session.saveTitle(session.title).then(contextChanged, error => {
         console.warn('Session title:', error.message);
       });
@@ -942,6 +963,7 @@ function createSessionController(deps) {
     readConversationGit,
     launch,
     resumeAgent,
+    renameAgent,
     deleteAgent,
     sendPrompt,
     controlWorkflow,

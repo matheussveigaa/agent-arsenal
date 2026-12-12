@@ -94,6 +94,18 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     const sessionId = title => app.run(`${card(title)}?.dataset.sessionId`);
     const geometry = title => app.run(`[${card(title)}?.getAttribute('style'),
       document.querySelector('.agent-canvas-world')?.style.transform]`);
+    const rename = async (title, replacement) => {
+      await app.run(`${card(title)}.querySelector('[aria-label="Renomear sessão"]').click()`);
+      await waitFor(() => app.run('document.activeElement.matches("dialog[open] input")'));
+      assert.equal(await app.run('document.activeElement.value'), title);
+      await app.run(`(() => {
+        const input = document.activeElement;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(replacement)});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await click('dialog[open] button', 'Salvar título');
+      await waitFor(() => sessionId(replacement));
+    };
     const history = text => app.run(`[...document.querySelectorAll('.agent-canvas-chat .conversation-history')]
       .some(history => history.textContent.includes(${JSON.stringify(text)}))`);
     const fill = (selector, text) => app.run(`(() => {
@@ -102,7 +114,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
     const key = async (key, code, windowsVirtualKeyCode) => {
-      await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode });
+      await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode, ...(key === 'Enter' ? { text: '\r' } : {}) });
       await app.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
     };
     const dragHeader = async title => {
@@ -130,8 +142,11 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
           }));
         })()`);
       } else await click('.agent-canvas-toolbar button', 'Novo');
-      await click('.agent-canvas-menu button', kind);
       await waitFor(() => app.run('Boolean(document.querySelector("dialog[open] .launch"))'));
+      assert.equal(await app.run('document.querySelector("dialog[open] .ui-modal-heading h2").textContent'), 'Nova sessão');
+      assert.equal(await app.run('Boolean(document.querySelector(".agent-canvas-menu"))'), false);
+      await click('dialog[open] [aria-label="Tipo de sessão"] button', kind);
+      assert.equal(await app.run('document.querySelector(\'dialog[open] [aria-label="Tipo de sessão"] [aria-pressed="true"]\').textContent'), kind);
       await app.run(`document.querySelector("dialog[open] .harness-logo.${driver}").closest("button").click()`);
       if (kind === 'Orquestrador') await app.run(`(() => {
         const control = document.querySelector('dialog .orchestrator-mode input');
@@ -157,6 +172,16 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await click('.sidebar nav button', 'Canvas');
     await waitFor(() => app.run('Boolean(document.querySelector(".agent-canvas-toolbar .primary:enabled"))'));
     assert.equal(await app.run('document.querySelectorAll(".agent-canvas-card").length'), 0);
+    await app.run('document.querySelector(".agent-canvas-toolbar .primary").focus()');
+    await key('Enter', 'Enter', 13);
+    await waitFor(() => app.run('Boolean(document.querySelector("dialog[open] .launch"))'));
+    assert(await app.run(`Array.from(document.querySelectorAll('dialog[open] [aria-label="Tipo de sessão"] button'))
+      .some(button => button.textContent === 'Subagente' && button.disabled)`));
+    await fill('dialog[open] #session-task', 'Rascunho preservado');
+    await click('dialog[open] [aria-label="Tipo de sessão"] button', 'Terminal');
+    assert.equal(await app.run('document.querySelector("dialog[open] #session-task").value'), 'Rascunho preservado');
+    await key('Escape', 'Escape', 27);
+    await waitFor(() => app.run('!document.querySelector("dialog[open]") && document.activeElement.matches(".agent-canvas-toolbar .primary")'));
 
     if (installed) {
       const driver = process.argv.find(argument => argument.startsWith('--provider='))?.split('=')[1];
@@ -189,7 +214,8 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
           throw new Error('Confirmação simulada perdida depois do spawn.');
         });
       })()`);
-      await launch('Terminal', driver, terminal, { dropConfirmation: true,
+      const detail = '. ' + 'Guarde todos os detalhes no histórico da sessão. '.repeat(4);
+      await launch('Terminal', driver, terminal, { dropConfirmation: true, prompt: terminal + detail,
         point: driver === 'claude' ? { x: 108, y: 92 } : undefined });
       const terminalId = await sessionId(terminal);
       assert.equal(await app.run(`document.querySelectorAll('[data-session-id="${terminalId}"]').length`), 1);
@@ -210,10 +236,9 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await waitFor(async () => await sessionId(terminal) === terminalId);
 
       await launch('Orquestrador', driver, title, {
-        prompt: driver === 'antigravity' ? title + '\napproval-test {"command":"mkdir test-example"}' : title,
+        prompt: title + detail + (driver === 'antigravity' ? '\napproval-test {"command":"mkdir test-example"}' : ''),
       });
       const parentId = await sessionId(title);
-      launched.push({ driver, title, parentId });
       await click('.agent-canvas-folders button', title);
       await launch('Subagente', driver, task);
       const childId = await sessionId(task);
@@ -229,6 +254,11 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       const beforeChat = await geometry(title);
       await action(title, 'Conversa');
       await waitFor(() => history(title));
+      assert(await app.run(`${card(title)}.contains(document.querySelector('.agent-canvas-chat .conversation-history'))
+        && ${card(title)}.contains(document.querySelector('.agent-canvas-chat .orchestrator-composer'))
+        && !document.querySelector('.agent-canvas-conversation')`));
+      await app.run(`${card(task)}.querySelector('.agent-canvas-card-select').click()`);
+      assert(await app.run(`${card(title)}.contains(document.querySelector('.agent-canvas-chat'))`));
       await waitFor(() => state(title).then(value => value === 'Aguardando aprovação'));
       await click('.agent-canvas-chat .conversation-approval button', driver === 'codex' ? 'Negar' : 'Permitir uma vez');
       await waitFor(() => state(title).then(value => value === 'Disponível'));
@@ -242,9 +272,20 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await app.run('document.querySelector(".agent-canvas-chat .conversation-question button[type=submit]").click()');
       await waitFor(() => state(title).then(value => value === 'Disponível'));
 
-      await app.run('document.querySelector(".agent-canvas-conversation-resize").focus()');
+      await app.run(`${card(title)}.querySelector('.agent-canvas-resize').focus()`);
       await key('ArrowLeft', 'ArrowLeft', 37);
-      await app.run('document.querySelector("[aria-label=\\"Fechar conversa\\"]").click()');
+      await waitFor(async () => (await geometry(title))[0] !== beforeChat[0]);
+      assert(await app.run(`${card(title)}.contains(document.querySelector('.agent-canvas-chat'))`));
+      await key('ArrowRight', 'ArrowRight', 39);
+      await waitFor(async () => (await geometry(title))[0] === beforeChat[0]);
+      await fill('.agent-canvas-chat .orchestrator-composer textarea', 'Rascunho do nó');
+      await app.run(`document.querySelector('.agent-canvas-chat [aria-label="Saída do CLI"]').click()`);
+      await waitFor(() => app.run(`${card(title)}.contains(document.activeElement)
+        && document.activeElement.classList.contains('xterm-helper-textarea') && !document.querySelector('.agent-canvas-chat')`));
+      await action(title, 'Conversa');
+      await waitFor(() => app.run(`document.querySelector('.agent-canvas-chat .orchestrator-composer textarea')?.value === 'Rascunho do nó'`));
+      await fill('.agent-canvas-chat .orchestrator-composer textarea', '');
+      await action(title, 'Fechar conversa');
       assert.deepEqual(await geometry(title), beforeChat);
       assert(await app.run(`${card(title)}.contains(document.activeElement)`));
 
@@ -263,20 +304,35 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       assert.equal(await app.run('Boolean(document.querySelector(".agent-canvas-chat .orchestrator-composer"))'), false);
       await click('.agent-canvas-folders button', 'Todas as instâncias');
       await waitFor(async () => await sessionId(title) === parentId && await sessionId(task) === childId);
+      const customTitle = 'Mapa de agentes ' + driver;
+      await rename(title, customTitle);
+      assert.equal(await sessionId(customTitle), parentId);
+      assert(await app.run(`Array.from(document.querySelectorAll('.agent-canvas-folder')).some(button =>
+        button.textContent.trim() === ${JSON.stringify(customTitle)} && getComputedStyle(button.querySelector('span')).whiteSpace === 'nowrap')`));
+      launched.push({ driver, title: customTitle, parentId });
       console.log(`${driver}: lançamento, recuperação da confirmação, PTY, pastas, chat e repasse`);
     }
 
-    const narrowTitle = 'Sessão Canvas antigravity';
+    const narrowTitle = 'Mapa de agentes antigravity';
     await app.send('Emulation.setDeviceMetricsOverride', { width: 540, height: 720, deviceScaleFactor: 1, mobile: false });
-    const beforeOverlay = await geometry(narrowTitle);
+    await app.run(`document.querySelector('[aria-label="Enquadrar todos"]').click()`);
+    const beforeInlineChat = await geometry(narrowTitle);
+    const viewportWidth = await app.run('document.querySelector(".agent-canvas-viewport").clientWidth');
     await action(narrowTitle, 'Conversa');
-    await waitFor(() => app.run('Boolean(document.querySelector(".agent-canvas-conversation"))'));
+    await waitFor(() => app.run('Boolean(document.querySelector(".agent-canvas-chat .orchestrator-composer"))'));
     assert(await app.run(`(() => {
-      const panel = document.querySelector('.agent-canvas-conversation');
-      return getComputedStyle(panel).position === 'absolute' && panel.getBoundingClientRect().right <= innerWidth;
+      const node = ${card(narrowTitle)};
+      const panel = node.querySelector('.agent-canvas-chat');
+      const bounds = node.getBoundingClientRect();
+      const chatBounds = panel.getBoundingClientRect();
+      return chatBounds.width <= bounds.width && chatBounds.height < bounds.height
+        && bounds.right >= chatBounds.right && !document.querySelector('.agent-canvas-conversation')
+        && document.querySelector('.agent-canvas-viewport').clientWidth === ${viewportWidth};
     })()`));
+    await app.run('document.querySelector(".agent-canvas-chat").focus()');
     await key('Escape', 'Escape', 27);
-    assert.deepEqual(await geometry(narrowTitle), beforeOverlay);
+    await waitFor(() => app.run('!document.querySelector(".agent-canvas-chat")'));
+    assert.deepEqual(await geometry(narrowTitle), beforeInlineChat);
     assert(await app.run(`${card(narrowTitle)}.contains(document.activeElement)`));
 
     const hiddenTerminal = 'Terminal Canvas antigravity';
@@ -304,10 +360,12 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await action(title, 'Conversa');
       await waitFor(() => history(`Resposta urgente (canvas-${driver}) por`));
       assert.equal(await app.run('Boolean(document.querySelector(".agent-canvas-chat .orchestrator-composer"))'), false);
+      await app.run(`document.querySelector('.agent-canvas-chat [aria-label="Saída do CLI"]').click()`);
+      await waitFor(() => app.run(`Boolean(${card(title)}.querySelector('.agent-canvas-chat .archived-output'))`));
       await click('.agent-canvas-chat .terminal-actions button', 'Reabrir com memória');
       await waitFor(() => app.run('Boolean(document.querySelector(".agent-canvas-chat .orchestrator-composer"))'));
       assert.equal(await sessionId(title), parentId);
-      await app.run(`document.querySelector('[aria-label="Fechar conversa"]').click()`);
+      await action(title, 'Fechar conversa');
     }
     assert.equal(await sessionId(narrowTitle), savedSession);
     assert.deepEqual(await geometry(narrowTitle), savedGeometry);

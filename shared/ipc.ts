@@ -727,6 +727,7 @@ export interface ArsenalApi {
   launch(options: LaunchOptions): Promise<AgentSession>;
   resumeAgent(options: ResumeOptions): Promise<AgentSession>;
   deleteAgent(project: string, context: string, id: string): Promise<void>;
+  renameAgent(project: string, context: string, id: string, title: string): Promise<void>;
   readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>;
   readConversationGit(project: string, context: string, id: string, includePulls: boolean): Promise<ConversationGit>;
   readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>;

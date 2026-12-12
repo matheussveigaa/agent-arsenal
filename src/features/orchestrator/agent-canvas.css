@@ -6,8 +6,11 @@
 .agent-canvas-sidebar :is(summary, button) { width: 100%; text-align: left; overflow-wrap: anywhere; }
 .agent-canvas-sidebar summary { padding: 8px 4px; cursor: pointer; color: var(--text-secondary); }
 .agent-canvas-sidebar svg { display: inline-block; vertical-align: middle; }
-.agent-canvas-folders { display: grid; gap: 4px; padding-inline-start: 8px; }
+.agent-canvas-folders { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding-inline-start: 8px; }
 .agent-canvas-folders button { padding: 6px; border-radius: var(--radius-sm); }
+.agent-canvas-folder { display: flex; align-items: center; gap: 6px; }
+.agent-canvas-folder svg { flex: none; }
+.agent-canvas-folder span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .agent-canvas-folders button:hover, .agent-canvas-folders [aria-current] { background: var(--bg-elevated); }
 .agent-canvas-folders [aria-current] { color: var(--accent); }
 .agent-canvas-project { width: 100%; min-width: 0; margin-bottom: 8px; }
@@ -29,6 +32,7 @@
 .agent-canvas-card-actions { padding: 0 8px 5px; }
 .agent-canvas-card-actions button, .agent-canvas-previous { font-size: 11px; }
 .agent-canvas-output { display: flex; flex: 1; min-height: 0; overflow: hidden; border-top: 1px solid var(--border-default); }
+.agent-canvas-output[hidden] { display: none; }
 .agent-canvas-output > *, .agent-canvas-terminal > *, .agent-canvas-terminal .terminal-output-pane { flex: 1; min-width: 0; min-height: 0; }
 .agent-canvas-terminal { display: flex; }
 .agent-canvas-terminal > div { display: flex; }
@@ -36,15 +40,9 @@
 .agent-canvas-previous { padding: 3px 16px 3px 8px; max-height: 35%; overflow: auto; }
 .agent-canvas-resize { position: absolute; right: 0; bottom: 0; width: 18px; height: 18px; cursor: nwse-resize; background: linear-gradient(135deg, transparent 62%, var(--border-strong) 63%); }
 .agent-canvas-marker { padding: 10px 14px; width: 140px; color: var(--text-secondary); pointer-events: none; }
-.agent-canvas-menu { position: absolute; z-index: var(--z-dropdown); width: 216px; display: grid; gap: 6px; padding: 8px; }
-.agent-canvas-menu small { color: var(--text-secondary); }
-.agent-canvas-conversation { position: relative; z-index: 2; display: flex; flex-direction: column; width: min(var(--canvas-chat-width), 48%); min-width: 0; border-left: 1px solid var(--border-strong); background: var(--bg-panel); }
-.agent-canvas-conversation > header { display: flex; justify-content: space-between; align-items: center; padding: 8px; gap: 10px; }
-.agent-canvas-conversation > header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.agent-canvas-conversation-resize { position: absolute; top: 0; bottom: 0; left: -4px; width: 8px; cursor: col-resize; touch-action: none; z-index: 3; }
-.agent-canvas-chat { flex: 1; min-height: 0; overflow: hidden; }
+.agent-canvas-chat { flex: 1; min-width: 0; min-height: 0; overflow: hidden; border-top: 1px solid var(--border-default); }
+.agent-canvas-chat .terminal-panel { overflow-y: auto; overscroll-behavior: contain; }
+.agent-canvas-chat .terminal-body.has-conversation { min-height: 90px; }
+.agent-canvas-chat .orchestrator-composer-area { padding: 5px 8px; }
 .agent-canvas-chat .terminal-head > div:first-child, .agent-canvas-chat .terminal-status-footer { display: none; }
 .agent-canvas-chat .terminal-head { justify-content: flex-end; }
-@container (max-width: 800px) {
-  .agent-canvas-conversation { position: absolute; inset: 0 0 0 auto; width: min(var(--canvas-chat-width), 100%); box-shadow: 0 0 18px var(--bg-app); }
-}

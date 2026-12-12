@@ -8,6 +8,15 @@ export type CanvasLayout = { camera: CanvasCamera; nodes: Record<string, CanvasR
 export type CanvasLaunchKind = 'terminal' | 'orchestrator' | 'subagent';
 export type CanvasOrigin = { project: string; context: string; view: string; kind: CanvasLaunchKind; point?: CanvasPoint; parent?: string };
 export const canvasId = (session: AgentSession) => session.canvasId ?? session.id;
+
+export function canvasSessionInView(id: string | undefined, sessions: AgentSession[], nodes: AgentSession[]) {
+  const session = sessions.find(entry => entry.id === id);
+  return session && nodes.some(node => canvasId(node) === canvasId(session)) ? session : undefined;
+}
+
+export function canDelegateFromCanvas(origin: CanvasOrigin, parentIds: string[]) {
+  return origin.parent ? parentIds.includes(origin.parent) : origin.view === 'all' && parentIds.length > 0;
+}
 const defaultCamera = { x: 24, y: 24, zoom: 1 };
 const initialSize = { width: 420, height: 285 };
 const keyFor = (project: string, context: string, view: string) =>
