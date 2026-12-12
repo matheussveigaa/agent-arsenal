@@ -1,6 +1,7 @@
-import { GitBranch, Network, Plus, TerminalSquare, Trash2 } from 'lucide-react';
+import { GitBranch, Network, PencilLine, Plus, TerminalSquare, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { ErrorAlert } from '../../shared/ui/ui';
+import { ErrorAlert, Modal } from '../../shared/ui/ui';
+import { normalizeCustomSessionTitle, SESSION_TITLE_LIMIT, summarizeSessionTitle } from '../../../shared/session-title.mjs';
 import { TerminalSearch, textMatches } from '../terminal/terminal-search';
 import type { Delivery } from './orchestrator';
 import { providerIcons, type SessionModel } from './session-models';
@@ -25,6 +26,7 @@ export type AgentSession = {
   contextId: string;
   task: string;
   title?: string;
+  customTitle?: string;
   parentId?: string;
   parentName?: string;
   exitCode?: number;
@@ -38,9 +40,50 @@ export type AgentSession = {
 };
 
 export function sessionTitle(session: AgentSession) {
-  const task = session.task || session.title;
-  return task?.trim().split(/\r?\n/, 1)[0].trim()
+  return normalizeCustomSessionTitle(session.customTitle) || summarizeSessionTitle(session.title || session.task || '')
     || (session.integrated ? 'Nova conversa' : 'Terminal interativo');
+}
+
+export function RenameSessionDialog({ session, host, close }: { session: AgentSession; host: Document; close(): void }) {
+  const [title, setTitle] = useState(() => sessionTitle(session));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const input = useRef<HTMLInputElement>(null);
+  const normalized = normalizeCustomSessionTitle(title);
+  useEffect(() => {
+    const owner = host.defaultView;
+    const frame = owner?.requestAnimationFrame(() => { input.current?.focus(); input.current?.select(); });
+    return () => { if (frame !== undefined) owner?.cancelAnimationFrame(frame); };
+  }, [host]);
+
+  async function save() {
+    if (!normalized || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await window.arsenal.renameAgent(session.project, session.contextId, session.id, normalized);
+      close();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+      setBusy(false);
+    }
+  }
+
+  return <Modal title="Renomear sessão" icon={<PencilLine size={17} aria-hidden="true"/>} host={host}
+    className="session-rename-dialog" onClose={() => { if (!busy) close(); }}>
+    <form className="grid gap-3" onSubmit={event => { event.preventDefault(); void save(); }}>
+      <label className="ui-field">Título
+        <input ref={input} value={title} disabled={busy} onChange={event => setTitle(event.currentTarget.value)}
+          aria-describedby="session-title-limit"/>
+      </label>
+      <p id="session-title-limit" className="hint">Até {SESSION_TITLE_LIMIT} caracteres.</p>
+      {error && <ErrorAlert>{error}</ErrorAlert>}
+      <div className="ui-actions">
+        <button type="button" className="ui-secondary" disabled={busy} onClick={close}>Cancelar</button>
+        <button type="submit" className="primary ui-compact" disabled={busy || !normalized}>{busy ? 'Salvando…' : 'Salvar título'}</button>
+      </div>
+    </form>
+  </Modal>;
 }
 
 export function SessionProviderIcon({ session }: { session: AgentSession }) {

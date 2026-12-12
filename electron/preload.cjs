@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('arsenal', {
   rememberSelection: (project, context, agent) => ipcRenderer.invoke('project:remember', project, context, agent),
   setTerminalHidden: (project, id, hidden) => ipcRenderer.invoke('terminal:visibility', project, id, hidden),
   deleteAgent: (project, context, id) => ipcRenderer.invoke('agent:delete', project, context, id),
+  renameAgent: (project, context, id, title) => ipcRenderer.invoke('agent:rename', project, context, id, title),
   readAgentArchive: (project, context, id) => ipcRenderer.invoke('agent:archive', project, context, id),
   readConversationGit: (project, context, id, includePulls) => ipcRenderer.invoke('agent:conversation-git', project, context, id, includePulls),
   readConversation: (project, context, id, before) => ipcRenderer.invoke('agent:conversation', project, context, id, before),

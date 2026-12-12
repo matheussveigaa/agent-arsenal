@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, ClipboardCheck, Clo
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
-import { subagentModelLabel, type AgentSession } from './agents';
+import { sessionTitle, subagentModelLabel, type AgentSession } from './agents';
 import { ActivityGroup, type ActivityEntry } from './conversation-activity';
 import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
 import { applyFileMention, extractFileMentionCandidates, findFileMention, formatCodeFileTarget, segmentFileMentions } from './file-mentions';
@@ -487,7 +487,7 @@ function ResumePicker({ sessions, resume, close }: {
   sessions: AgentSession[]; resume(id: string): void; close(): void;
 }) {
   const [query, setQuery] = useState('');
-  const matches = sessions.filter(session => `${session.name} ${session.task ?? ''}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const matches = sessions.filter(session => `${session.name} ${sessionTitle(session)} ${session.task ?? ''}`.toLowerCase().includes(query.trim().toLowerCase()));
   return <div className="conversation-panel" aria-label="Retomar conversa" onKeyDown={event => {
     if (event.key === 'Escape') { event.stopPropagation(); close(); }
     if (event.key === 'Enter' && event.target instanceof HTMLInputElement && matches.length) resume(matches[0].id);
@@ -495,7 +495,7 @@ function ResumePicker({ sessions, resume, close }: {
     <label>Buscar conversa <input autoFocus value={query} onChange={event => setQuery(event.target.value)}/></label>
     <button type="button" onClick={close}>Fechar</button>
     {matches.length ? <ul>{matches.map(session => <li key={session.id}>
-      <button type="button" onClick={() => resume(session.id)}>{session.name} · {session.task || session.id.slice(0, 8)}</button>
+      <button type="button" onClick={() => resume(session.id)}>{session.name} · {sessionTitle(session)}</button>
     </li>)}</ul> : <p>Nenhuma conversa disponível neste contexto.</p>}
   </div>;
 }

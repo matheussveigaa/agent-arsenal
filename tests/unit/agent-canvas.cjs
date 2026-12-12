@@ -20,11 +20,67 @@ function load(name, imports) {
   return module.exports;
 }
 
-const agents = load('agents.tsx', {});
-const { canvasFolders, canvasSessions, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas } =
+const titles = require('../../shared/session-title.mjs');
+const agents = load('agents.tsx', { '../../../shared/session-title.mjs': titles });
+const { canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas } =
   load('agent-canvas-model.ts', { './agents': agents });
 
+test('Uma execução anterior abre no mesmo nó lógico sem tomar o nó de outra sessão', () => {
+  const previous = { id: 'old' };
+  const reopened = { id: 'new', canvasId: 'old' };
+  const other = { id: 'other' };
+  const sessions = [previous, reopened, other];
+  assert.equal(canvasSessionInView('old', sessions, [reopened, other]), previous);
+  assert.equal(canvasSessionInView('new', sessions, [reopened, other]), reopened);
+  assert.equal(canvasSessionInView('other', sessions, [reopened]), undefined);
+  assert.equal(canvasSessionInView('old', [reopened, other], [reopened]), undefined);
+});
+
+test('Modal Novo oferece subagentes conforme os orquestradores disponíveis na vista de origem', () => {
+  const all = { project: 'repo', context: 'geral', view: 'all', kind: 'orchestrator' };
+  assert.equal(canDelegateFromCanvas(all, []), false);
+  assert.equal(canDelegateFromCanvas(all, ['other']), true);
+  assert.equal(canDelegateFromCanvas({ ...all, view: 'terminals' }, ['other']), false);
+  assert.equal(canDelegateFromCanvas({ ...all, view: 'leader', parent: 'leader' }, ['other']), false);
+  assert.equal(canDelegateFromCanvas({ ...all, view: 'leader', parent: 'leader' }, ['leader', 'other']), true);
+  assert.equal(canDelegateFromCanvas({ ...all, parent: 'leader' }, ['leader']), true);
+});
+
 for (const driver of ['claude', 'codex', 'antigravity', 'future-provider']) {
+  test(`Títulos curtos e manuais mantêm a tarefa da sessão de ${driver}`, async t => {
+    const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'arsenal-canvas-title-'));
+    t.after(() => fs.promises.rm(temporary, { recursive: true, force: true }));
+    const directory = path.join(temporary, 'project');
+    await fs.promises.mkdir(directory);
+    const storage = await memory.openProjectStorage(path.join(temporary, 'profile'), directory);
+    const id = randomUUID();
+    const task = 'Melhorar o Canvas do projeto. ' + 'Detalhes e referências da tarefa. '.repeat(7);
+    const title = titles.summarizeSessionTitle(task);
+    const session = { id, driver, integrated: true, task };
+    assert.equal(agents.sessionTitle(session), 'Melhorar o Canvas do projeto');
+    assert.equal(agents.sessionTitle({ ...session, title }), title);
+    assert.equal(agents.sessionTitle({ ...session, customTitle: 'Mapa de agentes' }), 'Mapa de agentes');
+    assert.equal(agents.sessionTitle({ ...session, task: '' }), 'Nova conversa');
+    const run = await memory.startRun(storage, 'geral', { id, agent: driver, driver, mode: 'interactive', task, title });
+    const active = new Map([[id, { storage, contextId: 'geral', rename: run.rename }]]);
+    const controller = createSessionController({
+      sessions: new Map(), activeMemoryRuns: active, deletingSessions: new Set(), selectedMemory: () => storage,
+      withMemory: (_, action) => action(),
+    });
+    await assert.rejects(controller.renameAgent(directory, 'geral', id, ' '), /56 caracteres/);
+    await controller.renameAgent(directory, 'geral', id, '  Mapa\n de agentes  ');
+    await run.title('Título automático posterior');
+    await run.finish(0, 'Saída preservada');
+    const original = await memory.readAgentRecord(storage, 'geral', id);
+    assert.equal(original.task, task);
+    assert.equal(original.title, 'Título automático posterior');
+    assert.equal(original.customTitle, 'Mapa de agentes');
+    active.clear();
+    await controller.renameAgent(directory, 'geral', id, 'Mapa arquivado');
+    assert.equal((await memory.getContext(storage, 'geral')).agents[0].customTitle, 'Mapa arquivado');
+    assert.equal((await memory.readAgentRecord(storage, 'geral', id)).result, 'Saída preservada');
+  });
+
   test(`Canvas de ${driver} agrega instâncias, mantém vínculos e agrupa retomadas`, () => {
     const root = { id: 'parent', driver, mode: 'interactive', archived: true, integrated: true };
     const live = { id: 'live', driver, mode: 'background-subagent', parentId: root.id, archived: true, live: true };
@@ -57,6 +113,15 @@ for (const driver of ['claude', 'codex', 'antigravity', 'future-provider']) {
     assert.equal(canvasStatus({ ...root, exitCode: 1 }, idle).tone, 'error');
   });
 }
+
+test('Resumo remove links e mantém o limite inclusive com Unicode', () => {
+  assert.equal(titles.summarizeSessionTitle('# Melhorar o Canvas https://example.com'), 'Melhorar o Canvas');
+  assert.equal(titles.summarizeSessionTitle('Revisar o [painel do Canvas](https://example.com). Restante da tarefa.'), 'Revisar o painel do Canvas');
+  const result = titles.summarizeSessionTitle('🎨'.repeat(90));
+  assert.equal(Array.from(result).length, titles.SESSION_TITLE_LIMIT);
+  assert.equal(result.at(-1), '…');
+  assert.equal(titles.normalizeCustomSessionTitle('🎨'.repeat(57)), '');
+});
 
 test('O quadro preserva geometria e câmera por vista, contexto e projeto', () => {
   const settings = new Map();

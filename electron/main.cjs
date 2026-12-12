@@ -2,6 +2,7 @@ const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell } = r
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const { summarizeSessionTitle } = require('../shared/session-title.mjs');
 const pty = require('node-pty');
 const chokidar = require('chokidar');
 const { createDrivers, antigravityQuotaArgs, claudeQuotaArgs } = require('./providers/registry.cjs');
@@ -563,6 +564,7 @@ ipcMain.handle('session:refresh-limits', (event, expected, contextId, id) => {
   controller.refreshSessionLimits(expected, contextId, id);
 });
 ipcMain.handle('agent:delete', (_, expected, contextId, id) => controller.deleteAgent(expected, contextId, id));
+ipcMain.handle('agent:rename', (_, expected, contextId, id, title) => controller.renameAgent(expected, contextId, id, title));
 ipcMain.handle('agent:resume', (_, options) => controller.resumeAgent(options));
 ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId, selections = [], options) => {
   await controller.sendPrompt(id, text, attachments, workflowId, selections, options);
@@ -635,7 +637,7 @@ const launchFromCanvas = createCanvasLaunchJournal(path.join(app.getPath('userDa
     return {
       id, canvasId: saved.canvasId, canvasRole: saved.canvasRole, name: saved.agent, driver: saved.driver,
       project: options.project, contextId, mode: saved.mode, integrated: saved.integrated, archived: true,
-      startedAt: saved.startedAt, task: saved.task, title: saved.title, parentId: saved.parentId, parentName: saved.parentName,
+      startedAt: saved.startedAt, task: saved.task, title: saved.title, customTitle: saved.customTitle, parentId: saved.parentId, parentName: saved.parentName,
       exitCode: saved.exitCode, interrupted: saved.interrupted, worktree: saved.worktree, nativeResume: saved.nativeResume,
     };
   });
@@ -798,11 +800,12 @@ async function startSession(options, directory, contextStorage, restore, workflo
   const workflow = integrated && restore ? restoreWorkflow(await memory.readWorkflow(contextStorage, context.id, id)) : undefined;
   const firstRequest = previousConversation.find(entry => entry?.kind === 'user'
     && typeof entry.text === 'string' && (entry.text.trim() || entry.images?.length));
-  const title = task || previousTask ? undefined : restore?.previous.title
-    ?? (firstRequest && (firstRequest.text.trim() || 'Considere as imagens anexadas.').slice(0, 500));
+  const title = summarizeSessionTitle(restore?.previous.title || task || previousTask
+    || (firstRequest && (firstRequest.text.trim() || 'Considere as imagens anexadas.')) || '') || undefined;
+  const customTitle = restore?.previous.customTitle;
   const run = await memory.startRun(contextStorage, context.id, {
     id, canvasId, canvasRole, agent: driver.displayName, driver: driver.id, mode, task: task || previousTask || '',
-    ...configuration, usage, title,
+    ...configuration, usage, title, customTitle,
     integrated, workflowChild: workflowChild ? true : undefined,
     subagentScope: options.subagentScope,
     worktree: sessionWorktree,
@@ -812,7 +815,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
     skills: skills.length ? skills.map(({ id, scope }) => ({ id, scope })) : restore?.previous.skills,
     startedAt,
   });
-  activeMemoryRuns.set(id, { storage: contextStorage, contextId: context.id, directory });
+  activeMemoryRuns.set(id, { storage: contextStorage, contextId: context.id, directory, rename: run.rename });
   const complete = async (code, report) => {
     try {
       await run.finish(code, report, Boolean(record?.interrupted) && (!background || code !== 0));
@@ -946,7 +949,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
     subagentQueue: background ? undefined : new AbortController(),
     conversation: integrated || background ? conversationLog(previousConversation) : undefined,
     name: driver.displayName, driver: driver.id, task: (task || previousTask || '').slice(0, 500), finished: new Promise(resolve => { resolveFinished = resolve; }),
-    title, saveTitle: run.title, savePlanReview: run.planReview,
+    title, saveTitle: run.title, rename: run.rename, savePlanReview: run.planReview,
     saveModel: (settings, nativeId) => run.model(settings, nativeId, record.conversation.history().slice()),
     invocation: { command, prefix: isShim ? commandArgs.slice(0, 1) : [] },
     async saveProvider(target, settings, nativeId, usage, effective) {
@@ -990,7 +993,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
   record.description = { id, canvasId, canvasRole, startedAt, driver: driver.id, name: driver.displayName, mode, integrated,
     project: directory, contextId: context.id, ...configuration, worktree: sessionWorktree,
     nativeResume: Boolean(nativeResume ? savedIdentity : !integrated && newIdentity),
-    task: record.task, title: record.title, parentId: parentRecord?.id, parentName: parentRecord?.name,
+    task: record.task, title: record.title, customTitle, parentId: parentRecord?.id, parentName: parentRecord?.name,
     skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName, terminalKey: crypto.randomUUID() };
   activeMemoryRuns.get(id).session = record;
   sessions.set(id, record);

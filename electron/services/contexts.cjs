@@ -260,6 +260,7 @@ async function getContext(project, id, scope) {
         reportPath: entry.reportSaved === true ? path.join(sessionDir, entry.id + '.report.txt') : undefined,
         task: typeof entry.task === 'string' ? entry.task.slice(0, 500) : '',
         title: typeof entry.title === 'string' ? entry.title.slice(0, 500) : undefined,
+        customTitle: typeof entry.customTitle === 'string' ? entry.customTitle.slice(0, 112) : undefined,
     driver: ['codex', 'claude', 'antigravity'].includes(entry.driver) ? entry.driver
       : entry.agent === 'OpenAI Codex' ? 'codex' : entry.agent === 'Claude Code' ? 'claude' : entry.agent === 'Antigravity' ? 'antigravity' : null,
         skillName: typeof entry.skillName === 'string' ? entry.skillName : undefined,
@@ -467,6 +468,10 @@ async function startRun(project, id, run) {
       entry.title = title;
       await write(file, JSON.stringify(entry, null, 2));
     }),
+    rename: customTitle => serialize(async () => {
+      await renameAgent(project, id, run.id, customTitle);
+      entry.customTitle = customTitle;
+    }),
     usage: usage => serialize(async () => {
       await write(file, JSON.stringify({ ...entry, usage }, null, 2));
       entry.usage = usage;
@@ -586,6 +591,12 @@ async function readAgentRecord(project, id, agentId) {
   const record = JSON.parse(content);
   if (record.id !== agentId) throw new Error('Registro de agente inválido.');
   return record;
+}
+
+async function renameAgent(project, id, agentId, customTitle) {
+  const record = await readAgentRecord(project, id, agentId);
+  const file = path.join(base(project, id), 'sessions', agentId + '.json');
+  await write(file, JSON.stringify({ ...record, customTitle }, null, 2));
 }
 
 async function readAgent(project, id, agentId) {
@@ -741,4 +752,4 @@ function buildContextPrompt(context, id, task, options = {}) {
   return prompt;
 }
 
-module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, readAgent, readAgentRecord, readConversation, readWorkflow, readPlanReview, savePlanReview, archiveOutput, contextExcerpt, handoffPrompt, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };
+module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, renameAgent, readAgent, readAgentRecord, readConversation, readWorkflow, readPlanReview, savePlanReview, archiveOutput, contextExcerpt, handoffPrompt, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };
