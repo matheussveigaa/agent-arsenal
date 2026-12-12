@@ -92,6 +92,9 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       .find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
     const state = title => app.run(`${card(title)}?.querySelector('.agent-status').textContent`);
     const sessionId = title => app.run(`${card(title)}?.dataset.sessionId`);
+    const removed = (title, id) => waitFor(async () => !(await sessionId(title)) &&
+      await app.run(`window.arsenal.readAgentArchive(${JSON.stringify(project)}, 'geral', ${JSON.stringify(id)})
+        .then(() => false, error => error.message.includes('Agente não encontrado'))`));
     const geometry = title => app.run(`[${card(title)}?.getAttribute('style'),
       document.querySelector('.agent-canvas-world')?.style.transform]`);
     const rename = async (title, replacement, keyboard = false) => {
@@ -328,8 +331,18 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       const renamedTask = 'Subagente Canvas ' + driver;
       await rename(task, renamedTask);
       task = renamedTask;
+      const deleteButton = `${card(task)}.querySelector('.session-delete')`;
+      await app.run(`${deleteButton}.focus()`);
+      await key('Enter', 'Enter', 13);
+      await waitFor(() => app.run('document.activeElement.textContent === "Cancelar" && Boolean(document.querySelector("dialog[open].session-delete-dialog"))'));
+      await key('Escape', 'Escape', 27);
+      await waitFor(() => app.run(`document.activeElement === ${deleteButton}`));
+      assert.equal(await sessionId(task), childId);
+      await key('Enter', 'Enter', 13);
+      await click('dialog[open].session-delete-dialog button', 'Excluir permanentemente');
+      await removed(task, childId);
       await click('.agent-canvas-folders button', 'Todas as instâncias');
-      await waitFor(async () => await sessionId(title) === parentId && await sessionId(task) === childId);
+      await waitFor(async () => await sessionId(title) === parentId);
       const customTitle = 'Mapa de agentes ' + driver;
       await rename(title, customTitle);
       assert.equal(await sessionId(customTitle), parentId);
@@ -397,6 +410,27 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     assert.deepEqual(await geometry(narrowTitle), savedGeometry);
     assert.equal(await sessionId(hiddenTerminal), undefined);
     assert(hiddenId);
+
+    await app.send('Emulation.setDeviceMetricsOverride', { width: 540, height: 720, deviceScaleFactor: 1, mobile: false });
+    for (const { driver, title, parentId } of launched) {
+      await click('.agent-canvas-folders button', title);
+      const row = `document.querySelector('[data-sidebar-session-id="${parentId}"]')`;
+      await app.run(`${row}.focus()`);
+      await key('ContextMenu', 'ContextMenu', 93);
+      await waitFor(() => app.run(`(() => {
+        const menu = document.querySelector('.agent-canvas-sidebar-menu');
+        const bounds = menu?.getBoundingClientRect();
+        return menu?.contains(document.activeElement) && bounds.right <= innerWidth && bounds.bottom <= innerHeight;
+      })()`));
+      await key('ArrowDown', 'ArrowDown', 40);
+      assert.equal(await app.run('document.activeElement.textContent.trim()'), 'Excluir sessão');
+      await key('Enter', 'Enter', 13);
+      await waitFor(() => app.run('document.querySelector("dialog[open].session-delete-dialog")?.textContent.includes("A execução em andamento será encerrada.")'));
+      await click('dialog[open].session-delete-dialog button', 'Excluir permanentemente');
+      await removed(title, parentId);
+      assert(await app.run(`!${row} && document.querySelector('.agent-canvas-folders [aria-current="true"]').textContent === 'Todas as instâncias'`));
+      console.log(`${driver}: exclusão pelo card e pelo menu lateral confirmada`);
+    }
 
   } finally {
     app?.close();

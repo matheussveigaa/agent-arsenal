@@ -63,6 +63,34 @@ test('Modal Novo oferece subagentes conforme os orquestradores disponíveis na v
 });
 
 for (const driver of ['claude', 'codex', 'antigravity', 'future-provider']) {
+  test(`Excluir a sessão de ${driver} mantém seu subagente disponível no Canvas`, async t => {
+    const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'arsenal-canvas-delete-'));
+    t.after(() => fs.promises.rm(temporary, { recursive: true, force: true }));
+    const directory = path.join(temporary, 'project');
+    await fs.promises.mkdir(directory);
+    const storage = await memory.openProjectStorage(path.join(temporary, 'profile'), directory);
+    const parentId = randomUUID();
+    const childId = randomUUID();
+    for (const session of [{ id: parentId, mode: 'interactive' }, { id: childId, parentId, mode: 'background-subagent' }]) {
+      const run = await memory.startRun(storage, 'geral', { ...session, agent: driver, driver, task: 'Sessão de teste' });
+      await run.finish(0, '');
+    }
+    const forgotten = [];
+    const controller = createSessionController({
+      sessions: new Map(), activeMemoryRuns: new Map(), deletingSessions: new Map(),
+      selectedMemory: () => storage, withMemory: (_, action) => action(),
+      stopSession: async () => {}, projectStore: () => ({
+        forgetSession: async (project, id) => forgotten.push([project, id]),
+      }),
+    });
+
+    await controller.deleteAgent(directory, 'geral', parentId);
+    assert.deepEqual(forgotten, [[directory, parentId]]);
+    await assert.rejects(memory.readAgentRecord(storage, 'geral', parentId), /não encontrado/);
+    const { agents: saved } = await memory.getContext(storage, 'geral');
+    assert.deepEqual(canvasSessions(saved, agents.groupSessions(saved), parentId).map(session => session.id), [childId]);
+  });
+
   test(`Títulos curtos e manuais mantêm a tarefa da sessão de ${driver}`, async t => {
     const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'arsenal-canvas-title-'));
     t.after(() => fs.promises.rm(temporary, { recursive: true, force: true }));

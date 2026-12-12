@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom';
 import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, ChevronRight, Circle, Code2, Cpu, FileText, FolderOpen, GitBranch, GitFork, Layers3, Network, Plug, Plus, Search, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, RenameSessionDialog, sessionTitle, type AgentSession as Session } from '../features/orchestrator/agents';
 import { AgentCanvas } from '../features/orchestrator/agent-canvas';
-import { canDelegateFromCanvas, canvasId, canvasSessionInView, canvasSessions, placeCanvasNode, readCanvasLayout, writeCanvasLayout,
+import { canDelegateFromCanvas, canvasFolders, canvasId, canvasSessionInView, canvasSessions, placeCanvasNode, readCanvasLayout, writeCanvasLayout,
   type CanvasLaunchKind, type CanvasOrigin, type CanvasPoint } from '../features/orchestrator/agent-canvas-model';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
 import { Projects, projectName, type ProjectItem } from '../features/projects/projects';
@@ -587,8 +587,12 @@ export function App() {
     } else if (canvasSelection && !canvasSelected && !contexts.loading) {
       setCanvasSelection('');
     }
+    if (deletedSessions.has(canvasView) && !canvasFolders(canvasGroups).some(group => group.id === canvasView)) {
+      setCanvasView('all');
+    }
     if (canvasConversationId && !canvasConversation && !contexts.loading) setCanvasConversationId(undefined);
-  }, [page, snapshot.project, contexts.selected, contexts.loading, canvasView, canvasSelection, canvasSelected, canvasConversationId, canvasConversation]);
+  }, [page, snapshot.project, contexts.selected, contexts.loading, canvasView, canvasSelection, canvasSelected, canvasConversationId,
+    canvasConversation, deletedSessions, canvasGroups]);
 
   function openCanvasLaunch(point?: CanvasPoint, parent?: string, task = '') {
     if (!snapshot.project || canvasLaunching.current) return;
@@ -996,7 +1000,7 @@ export function App() {
       select={selectCanvasSession} openChat={openCanvasConversation}
       closeChat={closeCanvasConversation} chatTarget={setCanvasChatTarget} terminalTarget={mountCanvasTerminal}
       launch={openCanvasLaunch} openHidden={() => setHiddenModal(true)} hide={session => void hideCanvasNode(session)} stop={setPendingClose}
-      rename={(session, host) => setRenameTarget({ session, host })}/>
+      rename={(session, host) => setRenameTarget({ session, host })} onDelete={requestDelete}/>
       : <ProjectRequired/>}
   </div>}
   {snapshot.project && <WorktreesManagerModal project={snapshot.project} open={worktreesModal} onClose={() => setWorktreesModal(false)}/>}

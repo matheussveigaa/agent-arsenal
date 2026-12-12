@@ -19,6 +19,8 @@
   background: var(--bg-elevated); color: var(--text-primary);
 }
 .agent-canvas-sidebar-menu button { width: 100%; }
+.agent-canvas-sidebar-menu .agent-canvas-delete { color: var(--danger-text); }
+.agent-canvas-sidebar-menu .agent-canvas-delete:enabled:hover { background: var(--danger-bg); }
 .agent-canvas-sidebar-menu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .agent-canvas-folders button:hover, .agent-canvas-folders [aria-current] { background: var(--bg-elevated); }
 .agent-canvas-folders [aria-current] { color: var(--accent); }
