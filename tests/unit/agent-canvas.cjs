@@ -22,8 +22,24 @@ function load(name, imports) {
 
 const titles = require('../../shared/session-title.mjs');
 const agents = load('agents.tsx', { '../../../shared/session-title.mjs': titles });
-const { canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas } =
+const { canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
+  canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas } =
   load('agent-canvas-model.ts', { './agents': agents });
+
+test('Menu da sessão permanece dentro da janela e lista os nós da pasta ativa', () => {
+  const size = { width: 150, height: 40 };
+  const viewport = { width: 440, height: 600 };
+  assert.deepEqual(canvasSidebarMenuPosition({ x: 430, y: 598 }, size, viewport), { x: 290, y: 560 });
+  assert.deepEqual(canvasSidebarMenuPosition({ x: 25, y: 30 }, size, viewport), { x: 25, y: 30 });
+  assert.deepEqual(canvasSidebarMenuPosition({ x: -20, y: 12 }, size, { width: 80, height: 20 }), { x: 0, y: 0 });
+  const root = { id: 'leader' };
+  const worker = { id: 'worker', parentId: 'leader' };
+  const terminal = { id: 'terminal' };
+  assert.deepEqual(canvasSidebarSessions('all', [root, worker, terminal]), []);
+  assert.deepEqual(canvasSidebarSessions('leader', [root, worker]), [worker]);
+  assert.deepEqual(canvasSidebarSessions('leader', [worker]), [worker]);
+  assert.deepEqual(canvasSidebarSessions('terminals', [terminal]), [terminal]);
+});
 
 test('Uma execução anterior abre no mesmo nó lógico sem tomar o nó de outra sessão', () => {
   const previous = { id: 'old' };

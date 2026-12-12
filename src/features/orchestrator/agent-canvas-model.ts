@@ -26,6 +26,19 @@ export function canvasFolders(groups: SessionGroup[]) {
   return groups.filter(group => !group.root || group.root.integrated || group.root.canvasRole === 'orchestrator' || group.children.length);
 }
 
+export function canvasSidebarSessions(view: string, nodes: AgentSession[]) {
+  if (view === 'all') return [];
+  return view === 'terminals' ? nodes : nodes.filter(session => session.id !== view);
+}
+
+export function canvasSidebarMenuPosition(point: CanvasPoint, size: { width: number; height: number },
+  viewport: { width: number; height: number }): CanvasPoint {
+  return {
+    x: Math.max(0, Math.min(point.x, viewport.width - size.width)),
+    y: Math.max(0, Math.min(point.y, viewport.height - size.height)),
+  };
+}
+
 export function canvasSessions(sessions: AgentSession[], groups: SessionGroup[], view: string) {
   const folder = canvasFolders(groups).find(group => group.id === view);
   const entries = view === 'all' ? sessions : view === 'terminals'
