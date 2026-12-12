@@ -1,8 +1,10 @@
 import { Folder, Maximize, Minus, Network, Plus, PencilLine } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent, type PointerEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { ArchivedOutput, isSessionRunning, SessionProviderIcon, sessionTitle, type AgentSession, type SessionGroup } from './agents';
 import {
-  canvasFolders, canvasId, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas,
+  canvasFolders, canvasId, canvasSidebarMenuPosition, canvasSidebarSessions, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas,
   type CanvasPoint, type CanvasRect,
 } from './agent-canvas-model';
 import type { SessionActivity } from './orchestrator';
@@ -53,8 +55,41 @@ export function AgentCanvas({
     chatTarget(node);
   }, [chatTarget]);
   const [saveFailed, setSaveFailed] = useState(false);
+  const [sidebarMenu, setSidebarMenu] = useState<{ id: string; trigger: HTMLButtonElement; point: CanvasPoint }>();
+  const sidebarMenuRef = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState(() => readCanvasLayout(project, context, view));
   const { camera } = layout;
+  const menuSession = sidebarMenu && sessions.find(session => session.id === sidebarMenu.id);
+  const sidebarSessions = canvasSidebarSessions(view, visible);
+
+  useLayoutEffect(() => {
+    const element = sidebarMenuRef.current;
+    const owner = element?.ownerDocument.defaultView;
+    if (!element || !owner || !sidebarMenu) return;
+    const point = canvasSidebarMenuPosition(sidebarMenu.point, element.getBoundingClientRect(),
+      { width: owner.innerWidth, height: owner.innerHeight });
+    element.style.left = point.x + 'px';
+    element.style.top = point.y + 'px';
+    element.querySelector('button')?.focus({ preventScroll: true });
+  }, [sidebarMenu, menuSession?.id]);
+
+  useEffect(() => {
+    if (!sidebarMenu) return;
+    const host = sidebarMenu.trigger.ownerDocument;
+    const sidebar = sidebarMenu.trigger.closest('.agent-canvas-sidebar');
+    const close = () => setSidebarMenu(undefined);
+    const dismissOutside = (event: MouseEvent) => {
+      if (!sidebarMenuRef.current?.contains(event.target as Node)) close();
+    };
+    host.addEventListener('pointerdown', dismissOutside);
+    sidebar?.addEventListener('scroll', close, true);
+    host.defaultView?.addEventListener('resize', close);
+    return () => {
+      host.removeEventListener('pointerdown', dismissOutside);
+      sidebar?.removeEventListener('scroll', close, true);
+      host.defaultView?.removeEventListener('resize', close);
+    };
+  }, [sidebarMenu]);
 
   useLayoutEffect(() => {
     setLayout(previous => visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)), previous));
@@ -129,6 +164,42 @@ export function AgentCanvas({
     target?.focus({ preventScroll: true });
   }
 
+  function sidebarActions(session?: AgentSession) {
+    if (!session || closing.includes(session.id)) return {};
+    const { id } = session;
+    function open(trigger: HTMLButtonElement, point?: CanvasPoint) {
+      const bounds = trigger.getBoundingClientRect();
+      setSidebarMenu({ id, trigger, point: point ?? { x: bounds.left, y: bounds.bottom } });
+    }
+    return {
+      'aria-haspopup': 'menu' as const,
+      'aria-expanded': sidebarMenu?.id === id,
+      onContextMenu: (event: ReactMouseEvent<HTMLButtonElement>) => {
+        event.preventDefault();
+        open(event.currentTarget, { x: event.clientX, y: event.clientY });
+      },
+      onKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+        if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+        event.preventDefault();
+        open(event.currentTarget);
+      },
+    };
+  }
+
+  function closeSidebarMenu() {
+    sidebarMenu?.trigger.focus({ preventScroll: true });
+    setSidebarMenu(undefined);
+  }
+
+  const sidebarRows = sidebarSessions.length > 0 && <div className="agent-canvas-folder-sessions">
+    {sidebarSessions.map(session => <button key={canvasId(session)} type="button" className="agent-canvas-folder"
+      data-sidebar-session-id={session.id} title={sessionTitle(session)}
+      aria-current={selected && canvasId(selected) === canvasId(session) ? 'true' : undefined}
+      onClick={() => select(session.id)} {...sidebarActions(session)}>
+      <SessionProviderIcon session={session}/> <span>{sessionTitle(session)}</span>
+    </button>)}
+  </div>;
+
   return <section className="agent-canvas panel" aria-label="Canvas">
     <aside className="agent-canvas-sidebar" aria-label="Projetos e sessões">
       {projectPicker}
@@ -137,14 +208,32 @@ export function AgentCanvas({
         {item.id === context && <div className="agent-canvas-folders">
           <button aria-current={view === 'all' ? 'true' : undefined} onClick={() => selectView('all')}>Todas as instâncias</button>
           <button aria-current={view === 'terminals' ? 'true' : undefined} onClick={() => selectView('terminals')}>Terminais independentes</button>
-          {canvasFolders(groups).map(group => <button key={group.id} className="agent-canvas-folder" title={group.root ? sessionTitle(group.root) : group.name}
-            aria-current={view === group.id ? 'true' : undefined} onClick={() => selectView(group.id)}>
-            <Folder size={14} aria-hidden="true"/> <span>{group.root ? sessionTitle(group.root) : 'Orquestrador indisponível'}</span>
-          </button>)}
+          {view === 'terminals' && sidebarRows}
+          {canvasFolders(groups).map(group => <Fragment key={group.id}>
+            <button className="agent-canvas-folder" type="button" title={group.root ? sessionTitle(group.root) : group.name}
+              data-sidebar-session-id={group.root?.id}
+              aria-current={view === group.id ? 'true' : undefined} onClick={() => selectView(group.id)} {...sidebarActions(group.root)}>
+              <Folder size={14} aria-hidden="true"/> <span>{group.root ? sessionTitle(group.root) : 'Orquestrador indisponível'}</span>
+            </button>
+            {view === group.id && sidebarRows}
+          </Fragment>)}
           <button disabled={!hiddenCount} onClick={openHidden}>Ocultos ({hiddenCount})</button>
         </div>}
       </details>)}
     </aside>
+    {sidebarMenu && menuSession && createPortal(
+      <div className="agent-canvas-sidebar-menu" role="menu" aria-label={sessionTitle(menuSession)} ref={sidebarMenuRef}
+        onKeyDown={event => {
+          if (event.key !== 'Escape' && event.key !== 'Tab') return;
+          event.preventDefault();
+          closeSidebarMenu();
+        }}>
+        <button type="button" role="menuitem" className="context-action" disabled={closing.includes(menuSession.id)}
+          onClick={() => {
+            closeSidebarMenu();
+            rename(menuSession, sidebarMenu.trigger.ownerDocument);
+          }}><PencilLine size={13} aria-hidden="true"/> Renomear sessão</button>
+      </div>, sidebarMenu.trigger.ownerDocument.body)}
     <div className="agent-canvas-main">
       <header className="agent-canvas-toolbar">
         <h1><Network size={17} aria-hidden="true"/> Canvas</h1>
@@ -231,8 +320,6 @@ export function AgentCanvas({
                     openChat(session.id);
                   }
                 }}>{isConversationOpen ? (canChat ? 'Fechar conversa' : 'Fechar detalhes') : (canChat ? 'Conversa' : 'Detalhes')}</button>
-                <button type="button" className="context-action" title="Renomear sessão" aria-label="Renomear sessão"
-                  disabled={closing.includes(session.id)} onClick={event => rename(session, event.currentTarget.ownerDocument)}><PencilLine size={13} aria-hidden="true"/></button>
                 <button type="button" className="context-action" disabled={closing.includes(session.id)} onClick={() => hide(session)}>Ocultar nó</button>
                 {isSessionRunning(session) && !session.archived && <button type="button" className="context-action"
                   disabled={closing.includes(session.id)} onClick={() => stop(session)}>Encerrar sessão</button>}

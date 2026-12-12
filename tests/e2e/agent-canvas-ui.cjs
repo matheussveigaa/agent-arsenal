@@ -94,8 +94,29 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     const sessionId = title => app.run(`${card(title)}?.dataset.sessionId`);
     const geometry = title => app.run(`[${card(title)}?.getAttribute('style'),
       document.querySelector('.agent-canvas-world')?.style.transform]`);
-    const rename = async (title, replacement) => {
-      await app.run(`${card(title)}.querySelector('[aria-label="Renomear sessão"]').click()`);
+    const rename = async (title, replacement, keyboard = false) => {
+      const id = await sessionId(title);
+      const row = `document.querySelector('[data-sidebar-session-id="${id}"]')`;
+      assert(await app.run(`Boolean(${row}) && !${card(title)}.querySelector('[aria-label="Renomear sessão"]')`));
+      if (keyboard) {
+        await app.run(`${row}.focus()`);
+        await key('ContextMenu', 'ContextMenu', 93);
+        await waitFor(() => app.run('document.activeElement.matches(".agent-canvas-sidebar-menu [role=menuitem]")'));
+        await key('Escape', 'Escape', 27);
+        assert(await app.run(`document.activeElement === ${row} && !document.querySelector('.agent-canvas-sidebar-menu')`));
+        await key('ContextMenu', 'ContextMenu', 93);
+      } else {
+        await app.run(`${row}.dispatchEvent(new MouseEvent('contextmenu', {
+          bubbles: true, cancelable: true, button: 2, clientX: 120, clientY: innerHeight - 1,
+        }))`);
+      }
+      await waitFor(() => app.run(`(() => {
+        const menu = document.querySelector('.agent-canvas-sidebar-menu');
+        const bounds = menu?.getBoundingClientRect();
+        return menu?.getAttribute('aria-label') === ${JSON.stringify(title)}
+          && bounds.bottom <= innerHeight && bounds.right <= innerWidth;
+      })()`));
+      await click('.agent-canvas-sidebar-menu button', 'Renomear sessão');
       await waitFor(() => app.run('document.activeElement.matches("dialog[open] input")'));
       assert.equal(await app.run('document.activeElement.value'), title);
       await app.run(`(() => {
@@ -104,7 +125,8 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()`);
       await click('dialog[open] button', 'Salvar título');
-      await waitFor(() => sessionId(replacement));
+      await waitFor(async () => await sessionId(replacement) === id);
+      assert(await app.run(`document.activeElement === ${row}`));
     };
     const history = text => app.run(`[...document.querySelectorAll('.agent-canvas-chat .conversation-history')]
       .some(history => history.textContent.includes(${JSON.stringify(text)}))`);
@@ -202,7 +224,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     for (const driver of ['claude', 'codex', 'antigravity']) {
       const terminal = 'Terminal Canvas ' + driver;
       const title = 'Sessão Canvas ' + driver;
-      const task = 'scope-hold ' + driver;
+      let task = 'scope-hold ' + driver;
       await main.run(`(() => {
         const { ipcMain } = process.mainModule.require('electron');
         const original = ipcMain._invokeHandlers.get('session:launch');
@@ -291,6 +313,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
 
       await click('.agent-canvas-folders button', 'Terminais independentes');
       assert.equal(await sessionId(terminal), terminalId);
+      await rename(terminal, 'Shell Canvas ' + driver, true);
       assert.equal(await sessionId(title), undefined);
       await fs.writeFile(path.join(bin, 'release-scope-' + driver), '');
       await waitFor(() => app.run(`window.arsenal.readAgentArchive(${JSON.stringify(project)}, 'geral', ${JSON.stringify(childId)})
@@ -302,6 +325,9 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await waitFor(() => history('Subagente de escopo liberado'));
       await waitFor(() => state(task).then(value => /Repasse|Concluído/.test(value ?? '')));
       assert.equal(await app.run('Boolean(document.querySelector(".agent-canvas-chat .orchestrator-composer"))'), false);
+      const renamedTask = 'Subagente Canvas ' + driver;
+      await rename(task, renamedTask);
+      task = renamedTask;
       await click('.agent-canvas-folders button', 'Todas as instâncias');
       await waitFor(async () => await sessionId(title) === parentId && await sessionId(task) === childId);
       const customTitle = 'Mapa de agentes ' + driver;
@@ -335,7 +361,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     assert.deepEqual(await geometry(narrowTitle), beforeInlineChat);
     assert(await app.run(`${card(narrowTitle)}.contains(document.activeElement)`));
 
-    const hiddenTerminal = 'Terminal Canvas antigravity';
+    const hiddenTerminal = 'Shell Canvas antigravity';
     const hiddenId = await sessionId(hiddenTerminal);
     await action(hiddenTerminal, 'Ocultar nó');
     await waitFor(async () => !(await sessionId(hiddenTerminal)));
