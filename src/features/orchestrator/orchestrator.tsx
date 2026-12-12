@@ -426,6 +426,16 @@ export function useConversation(session?: AgentSession) {
   return result?.key === key ? result : undefined;
 }
 
+export function useConversationPreview(id: string, saved?: ConversationPreview) {
+  const [live, setLive] = useState<{ id: string; preview: ConversationPreview }>();
+  useEffect(() => window.arsenal.onEvent(event => {
+    if (event.id === id && event.type === 'conversation-preview' && event.preview) {
+      setLive({ id, preview: event.preview });
+    }
+  }), [id]);
+  return live?.id === id ? live.preview : saved;
+}
+
 function QuestionCard({ question, respond }: { question: Question; respond(answers: string[][] | null): Promise<void> }) {
   const groupId = useId();
   const [selected, setSelected] = useState<string[][]>(() => question.prompts.map(() => []));
@@ -510,7 +520,6 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   onOpenPlanReview?: () => void;
   onQuickApprovePlanReview?: () => void;
 }) {
-  const [preview, setPreview] = useState<ConversationPreview>();
   const [following, setFollowing] = useState(true);
   const [responding, setResponding] = useState<string>();
   const [answered, setAnswered] = useState<string>();
@@ -521,10 +530,7 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const [historyError, setHistoryError] = useState('');
   const scroll = useRef<HTMLDivElement>(null);
   const autoScrolling = useRef(false);
-  useEffect(() => window.arsenal.onEvent(event => {
-    if (event.id === session.id && event.type === 'conversation-preview' && event.preview) setPreview(event.preview);
-  }), [session.id]);
-  const live = preview ?? conversation?.preview;
+  const live = useConversationPreview(session.id, conversation?.preview);
 
   useLayoutEffect(() => {
     if (historyPage && scroll.current) scroll.current.scrollTop = 0;

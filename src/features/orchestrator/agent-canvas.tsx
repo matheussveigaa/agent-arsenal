@@ -1,25 +1,25 @@
 import { Bell, Ellipsis, Expand, Shrink, Workflow, Undo2, MessageCircle, Maximize, Minus, Network, Plus, PencilLine, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { CanvasSidebar } from './canvas-sidebar';
 import { ArchivedOutput, DeleteSessionButton, isSessionRunning, SessionProviderIcon, sessionTitle, type AgentSession, type SessionGroup } from './agents';
 import {
-  arrangeCanvas, canvasAttention, canvasCurve, canvasDetail, canvasLinks, centerCanvas,
+  arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasLinks, centerCanvas,
   canvasId, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas,
   type CanvasPoint, type CanvasRect,
 } from './agent-canvas-model';
-import type { SessionActivity } from './orchestrator';
+import { useConversation, useConversationPreview, type SessionActivity } from './orchestrator';
 import './agent-canvas.css';
 
 function closeOutside(event: React.FocusEvent<HTMLDetailsElement>) {
   const next = event.relatedTarget as Element | null;
-  if (next?.closest?.('dialog') || event.currentTarget.contains(next)) return;
+  if (next?.closest?.('dialog, [role="dialog"]') || event.currentTarget.contains(next)) return;
   event.currentTarget.open = false;
 }
 
 type Drag = { start: CanvasPoint; original: CanvasPoint; id?: string; size?: CanvasRect };
 
 export function AgentCanvas(props: {
-  reveal?: { id: string; launch?: boolean };
+  reveal?: { id: string; launch?: boolean; chat?: boolean };
   onRevealed(): void;
   attentionSessions: AgentSession[];
   navigate(session: AgentSession, destination: string, chat?: boolean): void;
@@ -34,7 +34,7 @@ export function AgentCanvas(props: {
   hiddenIds: Set<string>;
   view: string;
   selected?: AgentSession;
-  conversation?: AgentSession;
+  conversations: ReadonlyMap<string, AgentSession>;
   activity: Record<string, SessionActivity>;
   closing: string[];
   revision: number;
@@ -42,9 +42,9 @@ export function AgentCanvas(props: {
   selectContext(id: string): void;
   selectView(id: string): void;
   select(id: string): void;
-  openChat(id: string): void;
-  closeChat(): void;
-  chatTarget(node: HTMLDivElement | null): void;
+  openChat(session: AgentSession): void;
+  closeChat(session: AgentSession): void;
+  renderChat(session: AgentSession): ReactNode;
   terminalTarget(id: string, node: HTMLDivElement | null): void;
   launch(point?: CanvasPoint): void;
   openHidden(): void;
@@ -53,17 +53,11 @@ export function AgentCanvas(props: {
   rename(session: AgentSession, host: Document): void;
   onDelete(session: AgentSession, host: Document): void;
 }) {
-  const { project, context, loading, sessions, visible, view, selected, conversation, activity, closing, revision,
-    pending, select, openChat, closeChat, chatTarget, terminalTarget, reveal, onRevealed, attentionSessions,
+  const { project, context, loading, sessions, visible, view, selected, conversations, activity, closing, revision,
+    pending, select, openChat, closeChat, renderChat, terminalTarget, reveal, onRevealed, attentionSessions,
     navigate, launch, hide, stop, rename, onDelete } = props;
   const viewport = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag>();
-  const conversationTrigger = useRef<HTMLButtonElement>();
-  const conversationPanel = useRef<HTMLDivElement | null>(null);
-  const mountConversation = useCallback((node: HTMLDivElement | null) => {
-    conversationPanel.current = node;
-    chatTarget(node);
-  }, [chatTarget]);
   const [saveFailed, setSaveFailed] = useState(false);
   const [layout, setLayout] = useState(() => readCanvasLayout(project, context, view));
   const { camera } = layout;
@@ -82,7 +76,9 @@ export function AgentCanvas(props: {
   const related = new Set(links.filter(edge => edge.parent === selection || edge.child === selection)
     .flatMap(edge => [edge.parent, edge.child]));
 
-  function toggleFocus(id?: string) {
+  function toggleFocus(session?: AgentSession) {
+    const id = session && canvasId(session);
+    if (session) openChat(session);
     const element = viewport.current;
     const node = element?.querySelector<HTMLElement>('[data-logical-id="' + CSS.escape(id ?? focused ?? '') + '"]');
     const before = node?.getBoundingClientRect();
@@ -111,7 +107,7 @@ export function AgentCanvas(props: {
     const parent = links.find(link => link.child === id)?.parent;
     const next = centerCanvas(layout.nodes[id], board.clientWidth, board.clientHeight, camera,
       reveal.launch, parent ? layout.nodes[parent] : undefined);
-    setFocusId(conversation?.id === session.id && canvasDetail(next.zoom) !== 'full' ? id : undefined);
+    setFocusId(reveal.chat && canvasDetail(next.zoom) !== 'full' ? id : undefined);
     setSmooth(true);
     setLayout(previous => ({ ...previous, camera: next }));
     onRevealed();
@@ -120,14 +116,14 @@ export function AgentCanvas(props: {
     const node = board.querySelector<HTMLElement>('[data-logical-id="' + CSS.escape(id) + '"]');
     const row = board.closest('.agent-canvas')?.querySelector<HTMLElement>(
       '[data-sidebar-session-id="' + CSS.escape(session.id) + '"]');
-    const target = conversation?.id === session.id ? node?.querySelector<HTMLElement>('.agent-canvas-chat')
+    const target = reveal.chat ? node?.querySelector<HTMLElement>('.agent-canvas-chat')
       : !reveal.launch && row ? row : node?.querySelector<HTMLElement>('.agent-canvas-card-select');
     if (target && target === row) {
       row.closest("details")?.setAttribute("open", "");
       row.scrollIntoView({ block: "nearest" });
     }
     target?.focus({ preventScroll: true });
-  }, [reveal, visible, layout.nodes, camera, links, conversation, onRevealed]);
+  }, [reveal, visible, layout.nodes, camera, links, onRevealed]);
 
   useLayoutEffect(() => {
     setLayout(previous => visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)), previous));
@@ -141,22 +137,6 @@ export function AgentCanvas(props: {
   useLayoutEffect(() => {
     if (!loading) setSaveFailed(!writeCanvasLayout(project, context, view, layout));
   }, [project, context, view, loading, layout]);
-
-  useEffect(() => {
-    if (conversation) conversationPanel.current?.focus({ preventScroll: true });
-  }, [conversation?.id]);
-
-  useEffect(() => {
-    const panel = conversationPanel.current;
-    if (!panel) return;
-    const handleEscape = (event: KeyboardEvent) => {
-      if (focused || event.key !== 'Escape' || event.defaultPrevented) return;
-      event.stopPropagation();
-      dismissConversation();
-    };
-    panel.addEventListener('keydown', handleEscape);
-    return () => panel.removeEventListener('keydown', handleEscape);
-  }, [conversation?.id, closeChat, focused]);
 
   useEffect(() => {
     if (!smooth) return;
@@ -213,14 +193,18 @@ export function AgentCanvas(props: {
     });
   }
 
-  function dismissConversation() {
-    closeChat();
-    const target = conversationTrigger.current?.isConnected ? conversationTrigger.current : viewport.current;
-    target?.focus({ preventScroll: true });
+  function openInline(session: AgentSession, card: HTMLElement | null) {
+    openChat(session);
+    requestAnimationFrame(() => card?.querySelector<HTMLElement>('.agent-canvas-chat')?.focus({ preventScroll: true }));
+  }
+
+  function dismissConversation(session: AgentSession, card: HTMLElement | null) {
+    closeChat(session);
+    card?.querySelector<HTMLElement>('.canvas-chat-toggle')?.focus({ preventScroll: true });
   }
 
   return <section className="agent-canvas panel" aria-label="Canvas" onKeyDownCapture={event => {
-      if (event.key !== 'Escape' || event.defaultPrevented || (event.target as HTMLElement).closest('dialog, .agent-canvas-sidebar-menu, .canvas-search')) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || (event.target as HTMLElement).closest('dialog, [role="dialog"], .agent-canvas-sidebar-menu, .canvas-search')) return;
       const menu = (event.target as HTMLElement).closest<HTMLDetailsElement>('.canvas-popover[open]');
       if (menu) {
         menu.open = false;
@@ -342,7 +326,7 @@ export function AgentCanvas(props: {
             if (!rect) return null;
             const { tone, label } = canvasStatus(session, activity[session.id]);
             const active = selected && canvasId(selected) === id;
-            const isConversationOpen = conversation && canvasId(conversation) === id;
+            const conversation = conversations.get(id);
             const title = sessionTitle(session);
             const canChat = session.integrated || session.mode === 'background-subagent';
             const previous = sessions.filter(entry => canvasId(entry) === id && entry.id !== session.id);
@@ -355,36 +339,31 @@ export function AgentCanvas(props: {
               data-session-id={session.id} data-logical-id={id} data-selected={active || undefined} aria-label={title}>
               <button type="button" className="agent-canvas-card-select"
                 title={compact ? 'Clique duas vezes para ampliar · Enter para abrir' : title}
-                onDoubleClick={() => { if (!maximized) toggleFocus(id); }}
-                onClick={event => { select(session.id); if (compact && !event.detail) toggleFocus(id); }}
+                onDoubleClick={() => { if (!maximized) toggleFocus(session); }}
+                onClick={event => { select(session.id); if (compact && !event.detail) toggleFocus(session); }}
                 onPointerDown={event => begin(event, rect, id)}>
                 <SessionProviderIcon session={session}/><strong title={title}>{title}</strong>
                 <span className={`agent-status tone-${tone}`}>{attention === 'question'
                   ? <MessageCircle size={13}/> : <i aria-hidden="true"/>}{label}</span>
               </button>
-              {compact && detail === 'summary' && <div className="canvas-summary">
-                <strong>{session.skillName || session.effective?.model || session.model || session.name}
-                  {!!activity[session.id]?.queued && ' · ' + activity[session.id].queued + ' na fila'}</strong>
-                <p>{session.task?.startsWith(title + '. ') ? session.task.slice(title.length + 2) : session.task || label}</p>
-              </div>}
+              {compact && detail === 'summary' && <CanvasSummary session={session} title={title}
+                label={label} queued={activity[session.id]?.queued}/>}
               <div className="agent-canvas-card-actions">
                 <button className="context-action canvas-expand" type="button"
                   aria-label={maximized ? 'Sair do modo foco' : 'Modo foco'} title={maximized ? 'Sair do modo foco (Esc)' : 'Modo foco'}
-                  onClick={() => { select(session.id); toggleFocus(maximized ? undefined : id); }}>
+                  onClick={() => { select(session.id); toggleFocus(maximized ? undefined : session); }}>
                   {maximized ? <Shrink size={15}/> : <Expand size={15}/>}
                 </button>
-                {!session.archived && !isConversationOpen && <button type="button" className="context-action" title="F6 volta ao cabeçalho" onClick={event => {
+                {!session.archived && !conversation && <button type="button" className="context-action" title="F6 volta ao cabeçalho" onClick={event => {
                   select(session.id);
                   const terminal = event.currentTarget.closest('article')?.querySelector<HTMLElement>('.xterm-helper-textarea');
                   terminal?.focus({ preventScroll: true });
                 }}>{session.integrated || session.mode === 'background-subagent' ? 'Focar saída' : 'Focar terminal'}</button>}
-                <button type="button" className="context-action" aria-expanded={Boolean(isConversationOpen)} onClick={event => {
-                  if (isConversationOpen) dismissConversation();
-                  else {
-                    conversationTrigger.current = event.currentTarget;
-                    openChat(session.id);
-                  }
-                }}>{isConversationOpen ? (canChat ? 'Fechar conversa' : 'Fechar detalhes') : (canChat ? 'Conversa' : 'Detalhes')}</button>
+                <button type="button" className="context-action canvas-chat-toggle" aria-expanded={Boolean(conversation)} onClick={event => {
+                  const card = event.currentTarget.closest('article');
+                  if (conversation) dismissConversation(session, card);
+                  else openInline(session, card);
+                }}>{conversation ? (canChat ? 'Fechar conversa' : 'Fechar detalhes') : (canChat ? 'Conversa' : 'Detalhes')}</button>
                 <details className="canvas-popover canvas-more" onBlur={closeOutside}>
                   <summary aria-label="Mais ações" title="Mais ações"><Ellipsis size={17}/></summary>
                   <div>
@@ -395,17 +374,21 @@ export function AgentCanvas(props: {
                   </div>
                 </details>
               </div>
-              <div className="agent-canvas-output" hidden={Boolean(isConversationOpen)}>
+              <div className="agent-canvas-output" hidden={Boolean(conversation)}>
                 {session.archived ? <ArchivedOutput key={session.id} session={session}/>
                   : <CanvasTerminalSlot id={session.id} mount={terminalTarget}/>}
               </div>
-              {isConversationOpen && <div ref={mountConversation} className="agent-canvas-chat" tabIndex={-1}
-                role="region" aria-label={`Sessão ${sessionTitle(conversation)}`}/>}
+              {conversation && <div className="agent-canvas-chat terminal-dock" tabIndex={-1}
+                role="region" aria-label={`Sessão ${sessionTitle(conversation)}`} onKeyDown={event => {
+                  if (event.key !== 'Escape' || event.defaultPrevented || (event.target as HTMLElement).closest('dialog, [role="dialog"]')) return;
+                  event.stopPropagation();
+                  dismissConversation(session, event.currentTarget.closest('article'));
+                }}>
+                <div className="terminal-dock-content">{renderChat(conversation)}</div>
+              </div>}
               {!!previous.length && <details className="agent-canvas-previous"><summary>Execuções anteriores ({previous.length})</summary>
-                {previous.map(item => <button key={item.id} className="context-action" onClick={event => {
-                  conversationTrigger.current = event.currentTarget;
-                  openChat(item.id);
-                }}>{item.startedAt ? new Date(item.startedAt).toLocaleString() : item.id.slice(0, 8)}</button>)}
+                {previous.map(item => <button key={item.id} className="context-action"
+                  onClick={event => openInline(item, event.currentTarget.closest('article'))}>{item.startedAt ? new Date(item.startedAt).toLocaleString() : item.id.slice(0, 8)}</button>)}
               </details>}
               {!maximized && <button type="button" className="agent-canvas-resize" aria-label={`Redimensionar ${title}`}
                 onPointerDown={event => begin(event, rect, id, rect)}
@@ -426,6 +409,25 @@ export function AgentCanvas(props: {
       </div>
     </div>
   </section>;
+}
+
+function CanvasSummary({ session, title, label, queued }: {
+  session: AgentSession; title: string; label: string; queued?: number;
+}) {
+  const canChat = session.integrated || session.mode === 'background-subagent';
+  const { conversation } = useConversation(canChat ? session : undefined) ?? {};
+  const preview = useConversationPreview(session.id, conversation?.preview);
+  const activity = canvasChatActivity(conversation, preview);
+  const task = session.task?.startsWith(title + '. ') ? session.task.slice(title.length + 2) : session.task;
+  return <div className="canvas-summary">
+    <p className="canvas-summary-task">{task || label}</p>
+    {activity && <div className="canvas-chat-activity" aria-label="Atividade do chat">
+      <strong>{activity.label}</strong>
+      <p>{activity.text}</p>
+    </div>}
+    <div className="canvas-summary-meta">{session.skillName || session.effective?.model || session.model || session.name}
+      {!!queued && ' · ' + queued + ' na fila'}</div>
+  </div>;
 }
 
 function CanvasTerminalSlot({ id, mount }: { id: string; mount(id: string, node: HTMLDivElement | null): void }) {
