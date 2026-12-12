@@ -1,8 +1,8 @@
-import { Folder, Maximize, Minus, Network, Plus, PencilLine } from 'lucide-react';
+import { Folder, Maximize, Minus, Network, Plus, PencilLine, Trash2 } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { ArchivedOutput, isSessionRunning, SessionProviderIcon, sessionTitle, type AgentSession, type SessionGroup } from './agents';
+import { ArchivedOutput, DeleteSessionButton, isSessionRunning, SessionProviderIcon, sessionTitle, type AgentSession, type SessionGroup } from './agents';
 import {
   canvasFolders, canvasId, canvasSidebarMenuPosition, canvasSidebarSessions, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas,
   type CanvasPoint, type CanvasRect,
@@ -15,7 +15,7 @@ type Drag = { start: CanvasPoint; original: CanvasPoint; id?: string; size?: Can
 export function AgentCanvas({
   project, projectPicker, contexts, context, loading, groups, sessions, visible, hiddenCount, view, selected, conversation,
   activity, closing, revision, pending, selectContext, selectView, select, openChat, closeChat, chatTarget, terminalTarget,
-  launch, openHidden, hide, stop, rename,
+  launch, openHidden, hide, stop, rename, onDelete,
 }: {
   project: string;
   projectPicker: ReactNode;
@@ -45,6 +45,7 @@ export function AgentCanvas({
   hide(session: AgentSession): void;
   stop(session: AgentSession): void;
   rename(session: AgentSession, host: Document): void;
+  onDelete(session: AgentSession, host: Document): void;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag>();
@@ -224,15 +225,27 @@ export function AgentCanvas({
     {sidebarMenu && menuSession && createPortal(
       <div className="agent-canvas-sidebar-menu" role="menu" aria-label={sessionTitle(menuSession)} ref={sidebarMenuRef}
         onKeyDown={event => {
-          if (event.key !== 'Escape' && event.key !== 'Tab') return;
-          event.preventDefault();
-          closeSidebarMenu();
+          if (event.key === 'Escape' || event.key === 'Tab') {
+            event.preventDefault();
+            closeSidebarMenu();
+          } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')];
+            const index = items.indexOf(event.target as HTMLButtonElement);
+            const step = event.key === 'ArrowDown' ? 1 : -1;
+            items[(index + step + items.length) % items.length]?.focus({ preventScroll: true });
+          }
         }}>
         <button type="button" role="menuitem" className="context-action" disabled={closing.includes(menuSession.id)}
           onClick={() => {
             closeSidebarMenu();
             rename(menuSession, sidebarMenu.trigger.ownerDocument);
           }}><PencilLine size={13} aria-hidden="true"/> Renomear sessão</button>
+        <button type="button" role="menuitem" className="context-action agent-canvas-delete" disabled={closing.includes(menuSession.id)}
+          onClick={event => {
+            closeSidebarMenu();
+            onDelete(menuSession, event.currentTarget.ownerDocument);
+          }}><Trash2 size={13} aria-hidden="true"/> Excluir sessão</button>
       </div>, sidebarMenu.trigger.ownerDocument.body)}
     <div className="agent-canvas-main">
       <header className="agent-canvas-toolbar">
@@ -323,6 +336,7 @@ export function AgentCanvas({
                 <button type="button" className="context-action" disabled={closing.includes(session.id)} onClick={() => hide(session)}>Ocultar nó</button>
                 {isSessionRunning(session) && !session.archived && <button type="button" className="context-action"
                   disabled={closing.includes(session.id)} onClick={() => stop(session)}>Encerrar sessão</button>}
+                <DeleteSessionButton session={session} disabled={closing.includes(session.id)} onDelete={onDelete}/>
               </div>
               <div className="agent-canvas-output" hidden={Boolean(isConversationOpen)}>
                 {session.archived ? <ArchivedOutput key={session.id} session={session}/>
