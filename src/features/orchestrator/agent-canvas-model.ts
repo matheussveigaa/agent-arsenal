@@ -1,5 +1,5 @@
 import { sessionStatus, sessionStatusTone, type AgentSession, type SessionGroup } from './agents';
-import type { SessionActivity } from './orchestrator';
+import type { Conversation, ConversationPreview, SessionActivity } from './orchestrator';
 
 export type CanvasPoint = { x: number; y: number };
 export type CanvasRect = CanvasPoint & { width: number; height: number };
@@ -8,6 +8,24 @@ export type CanvasLayout = { camera: CanvasCamera; nodes: Record<string, CanvasR
 export type CanvasLaunchKind = 'terminal' | 'orchestrator' | 'subagent';
 export type CanvasOrigin = { project: string; context: string; view: string; kind: CanvasLaunchKind; point?: CanvasPoint; parent?: string };
 export const canvasId = (session: AgentSession) => session.canvasId ?? session.id;
+
+export function canvasChatActivity(conversation?: Conversation, live?: ConversationPreview) {
+  const preview = live ?? conversation?.preview;
+  const tool = preview?.tools.at(-1)?.title.trim();
+  if (tool) return { label: 'Em andamento', text: tool };
+  const draft = preview?.drafts.at(-1)?.text.trim();
+  if (draft) return { label: 'Respondendo', text: draft };
+  const entries = conversation?.entries ?? [];
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    const label = {
+      assistant: 'Resposta', user: 'Você', handoff: 'Repasse', tool: 'Atividade',
+      notice: 'Aviso', error: 'Erro', log: undefined,
+    }[entry.kind];
+    const text = (entry.summary || entry.text).trim();
+    if (label && text) return { label, text };
+  }
+}
 
 export function canvasSessionInView(id: string | undefined, sessions: AgentSession[], nodes: AgentSession[]) {
   const session = sessions.find(entry => entry.id === id);

@@ -21,7 +21,6 @@ export function TerminalLayout({
   collapsed: controlledCollapsed,
   onCollapsedChange,
   embedded = false,
-  embeddedTarget,
   toolbarAction,
 }: {
   children(host: Document): ReactNode;
@@ -29,7 +28,6 @@ export function TerminalLayout({
   collapsed?: boolean;
   onCollapsedChange?(collapsed: boolean): void;
   embedded?: boolean;
-  embeddedTarget?: HTMLElement | null;
   toolbarAction?: ReactNode;
 }) {
   const [height, setHeight] = useState(loadHeight);
@@ -92,11 +90,7 @@ export function TerminalLayout({
 
   useLayoutEffect(() => {
     if (embedded) reattach();
-    if (!popupRef.current) {
-      const target = (embedded && embeddedTarget) || mount.current;
-      if (target && host.parentElement !== target) target.appendChild(host);
-    }
-  }, [embedded, embeddedTarget, host]);
+  }, [embedded]);
 
   useEffect(() => window.arsenal.onEvent(event => {
     if (event.type === 'terminal-window-closed' && popupRef.current?.closed) reattach(false);

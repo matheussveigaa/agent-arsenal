@@ -22,7 +22,7 @@ function load(name, imports) {
 
 const titles = require('../../shared/session-title.mjs');
 const agents = load('agents.tsx', { '../../../shared/session-title.mjs': titles });
-const { arrangeCanvas, canvasAttention, canvasCurve, canvasDetail, canvasLinks, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
+const { arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasLinks, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
   canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas } =
   load('agent-canvas-model.ts', { './agents': agents });
 
@@ -30,6 +30,25 @@ const { sidebarTree, sidebarTitle, sections } = load('canvas-sidebar-model.ts', 
   './agents': agents, './agent-canvas-model': load('agent-canvas-model.ts', { './agents': agents }),
 });
 for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
+  test(driver + ' · prévia do Canvas acompanha atividade ao vivo e volta ao histórico', () => {
+    const conversation = { entries: [
+      { kind: 'user', text: 'Revisar alterações' },
+      { kind: 'assistant', text: 'Alterações revisadas por ' + driver },
+      { kind: 'log', text: 'Saída bruta' },
+    ] };
+    const tool = { id: 'a', title: 'Ler alterações' };
+    const draft = { id: 'b', text: 'Conferindo testes' };
+    assert.deepEqual(canvasChatActivity(conversation, { tools: [tool], drafts: [draft] }),
+      { label: 'Em andamento', text: tool.title });
+    assert.deepEqual(canvasChatActivity(conversation, { tools: [], drafts: [draft] }),
+      { label: 'Respondendo', text: draft.text });
+    assert.deepEqual(canvasChatActivity(conversation, { tools: [], drafts: [] }),
+      { label: 'Resposta', text: 'Alterações revisadas por ' + driver });
+    assert.deepEqual(canvasChatActivity({ entries: [{ kind: 'tool', text: 'Detalhes', summary: 'Ler arquivos' }] }),
+      { label: 'Atividade', text: 'Ler arquivos' });
+    assert.equal(canvasChatActivity({ entries: [] }), undefined);
+  });
+
   test(driver + ' · árvore do Canvas mantém contexto, prioridade, títulos e filtros', () => {
     const root = { id: 'root', canvasId: 'stable', integrated: true, mode: 'interactive', driver, title: 'Nova conversa', task: 'Revisão de código' };
     const child = { id: 'child', parentId: root.id, mode: 'background-subagent', driver, task: 'Inspeção visual' };
