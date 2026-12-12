@@ -13,6 +13,7 @@ export type AgentSession = {
   canvasId?: string;
   canvasRole?: 'terminal' | 'orchestrator';
   startedAt?: string;
+  endedAt?: string;
   driver: string;
   name: string;
   mode: 'interactive' | 'background-subagent';

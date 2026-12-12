@@ -149,7 +149,8 @@ export function App() {
     return window.arsenal.onEvent(event => {
       if (event.type === 'session-activity' && event.id && event.activity) {
         const { id, activity } = event;
-        setActivity(previous => ({ ...previous, [id]: activity }));
+        const changedAt = Date.now();
+        setActivity(previous => ({ ...previous, [id]: { ...activity, changedAt } }));
       }
       if (event.type === 'workspace-changed') void refresh();
       if (event.type === 'session-launched' && event.session) {
@@ -482,7 +483,8 @@ export function App() {
     return projectSessions.filter(session => session.contextId === contexts.selected)
       .map(session => {
         const entry = savedById.get(session.id);
-        return { ...session, title: entry?.title ?? session.title, customTitle: entry?.customTitle ?? session.customTitle,
+        return { ...session, startedAt: session.startedAt ?? entry?.startedAt, endedAt: entry?.endedAt,
+          title: entry?.title ?? session.title, customTitle: entry?.customTitle ?? session.customTitle,
           delivery: entry?.delivery, effective: entry?.effective, worktree: session.worktree ?? entry?.worktree };
       });
   }, [projectSessions, contexts.selected, saved]);
@@ -490,7 +492,7 @@ export function App() {
     const openedIds = new Set(openSessions.map(session => session.id));
     const names = new Map(saved.map(agent => [agent.id, agent.agent]));
     return saved.filter(agent => !openedIds.has(agent.id)).map(agent => ({
-      id: agent.id, canvasId: agent.canvasId, canvasRole: agent.canvasRole, startedAt: agent.startedAt,
+      id: agent.id, canvasId: agent.canvasId, canvasRole: agent.canvasRole, startedAt: agent.startedAt, endedAt: agent.endedAt,
       driver: agent.driver ?? '', name: agent.agent, title: agent.title, customTitle: agent.customTitle,
       integrated: agent.integrated, delivery: agent.delivery,
       mode: agent.mode === 'background-subagent' ? 'background-subagent' : 'interactive',
@@ -994,7 +996,7 @@ export function App() {
         }}>
         {snapshot.projects.map(item => <option key={item.directory} value={item.directory} disabled={!item.available}>{projectName(item.directory)}</option>)}
       </select>}
-      groups={canvasGroups} sessions={confirmedCanvasSessions} visible={canvasVisible} hiddenCount={hiddenCanvasIds.size}
+      groups={canvasGroups} sessions={confirmedCanvasSessions} visible={canvasVisible} hiddenIds={hiddenCanvasIds}
       view={canvasView} selected={canvasSelected} conversation={canvasConversation} revision={canvasRevision}
       pending={canvasPending?.project === snapshot.project && canvasPending.context === contexts.selected && canvasPending.view === canvasView ? canvasPending : undefined}
       activity={activity} closing={closing} selectContext={selectContext} selectView={setCanvasView}

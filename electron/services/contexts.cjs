@@ -250,6 +250,7 @@ async function getContext(project, id, scope) {
       runs.push({
         id: entry.id,
         startedAt: entry.startedAt,
+        endedAt: typeof entry.endedAt === 'string' ? entry.endedAt : undefined,
         canvasId: typeof entry.canvasId === 'string' && runId.test(entry.canvasId) ? entry.canvasId : undefined,
         canvasRole: entry.canvasRole === 'terminal' || entry.canvasRole === 'orchestrator' ? entry.canvasRole : undefined,
         agent: typeof entry.agent === 'string' ? entry.agent.slice(0, 100) : 'Agente',

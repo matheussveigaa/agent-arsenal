@@ -26,6 +26,40 @@ const { arrangeCanvas, canvasAttention, canvasCurve, canvasDetail, canvasLinks, 
   canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas } =
   load('agent-canvas-model.ts', { './agents': agents });
 
+const { sidebarTree, sidebarTitle, sections } = load('canvas-sidebar-model.ts', {
+  './agents': agents, './agent-canvas-model': load('agent-canvas-model.ts', { './agents': agents }),
+});
+for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
+  test(driver + ' · árvore do Canvas mantém contexto, prioridade, títulos e filtros', () => {
+    const root = { id: 'root', canvasId: 'stable', integrated: true, mode: 'interactive', driver, title: 'Nova conversa', task: 'Revisão de código' };
+    const child = { id: 'child', parentId: root.id, mode: 'background-subagent', driver, task: 'Inspeção visual' };
+    const shell = { id: 'shell', mode: 'interactive', driver, archived: true, startedAt: '2025-01-01', endedAt: '2026-12-10' };
+    const sessions = [root, child, shell];
+    const activity = { root: { running: false } };
+    const tree = (pins = [], query = '') => sidebarTree(sessions, agents.groupSessions(sessions), activity, pins, query, Date.parse('2026-12-12'));
+    assert.equal(sidebarTitle(root), 'Revisão de código');
+    assert.equal(sidebarTitle({ ...root, task: '' }), 'Conversa stable');
+    assert.equal(sidebarTitle({ ...root, customTitle: 'Preferida' }), 'Preferida');
+    assert.equal(tree().terminals, 1);
+    assert.equal(tree().count, 3);
+    assert.equal(sections[tree().trees.find(t => t.terminal).section], 'Recentes');
+    const branch = () => tree([], 'INSPECAO').trees[0];
+    assert.equal(branch().root.session.id, root.id);
+    assert.equal(branch().kids[0].session.id, child.id);
+    assert.equal(sections[branch().section], 'Em execução');
+    child.exitCode = 1;
+    assert.equal(sections[branch().section], 'Com erro');
+    activity.root.questions = 1;
+    assert.equal(sections[branch().section], 'Aguardando');
+    assert.equal(sections[tree(['stable'], 'revisao').trees[0].section], 'Fixadas');
+    assert.equal(sections[tree(['child'], 'revisao').trees[0].section], 'Fixadas');
+    assert.equal(tree([], 'inexistente').trees.length, 0);
+    child.exitCode = 0;
+    activity.root.questions = 0;
+    assert.equal(sections[branch().section], 'Anteriores');
+  });
+}
+
 test('Menu da sessão permanece dentro da janela e lista os nós da pasta ativa', () => {
   const size = { width: 150, height: 40 };
   const viewport = { width: 440, height: 600 };

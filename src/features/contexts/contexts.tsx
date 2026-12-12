@@ -8,6 +8,7 @@ import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../../sh
 
 export type ContextSummary = { id: string; name: string };
 type Run = { id: string; canvasId?: string; canvasRole?: 'terminal' | 'orchestrator'; startedAt?: string;
+  endedAt?: string;
   agent: string; mode: string; parentId?: string; task: string; exitCode?: number; live: boolean; interrupted: boolean; handoff: string; result: string; integrated?: boolean };
 export type SavedAgent = Omit<Run, 'handoff' | 'result'> & { driver: string | null; title?: string; customTitle?: string; skillName?: string; model?: string; effort?: string; effective?: SessionModel; parentName?: string; nativeResume: boolean; delivery?: Delivery; workflowChild?: boolean; worktree?: SessionWorktree };
 export type ContextMemory = ContextSummary & { location: string; notes: string; projectNotes: string; runs: Run[]; agents: SavedAgent[] };
