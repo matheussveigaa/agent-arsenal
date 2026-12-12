@@ -35,7 +35,7 @@ export type Conversation = ConversationPage & { running: boolean; queued: number
   usage?: TokenUsage; limits?: ProviderLimit[];
   effective?: SessionModel; changingModel?: boolean; changingProvider?: boolean; autonomous?: boolean; cavemanMode?: CavemanMode; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
   pendingMessages?: { id: string; message: string; imageCount?: number }[] };
-export type SessionActivity = { running: boolean; queued: number; approvals: number; questions?: number };
+export type SessionActivity = { changedAt?: number; running: boolean; queued: number; approvals: number; questions?: number };
 export type ChatSkillRef = { id: string; scope: string };
 type ChatSkill = ChatSkillRef & { name: string };
 export type ComposerDraft = { message: string; images: string[]; skills?: ChatSkillRef[] };
