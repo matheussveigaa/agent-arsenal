@@ -22,7 +22,7 @@ function load(name, imports) {
 
 const titles = require('../../shared/session-title.mjs');
 const agents = load('agents.tsx', { '../../../shared/session-title.mjs': titles });
-const { canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
+const { arrangeCanvas, canvasAttention, canvasCurve, canvasDetail, canvasLinks, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
   canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas } =
   load('agent-canvas-model.ts', { './agents': agents });
 
@@ -266,3 +266,40 @@ test('Lançamento diferencia erro confirmado e reserva sem confirmação', async
   await assert.rejects(launch(pending), /Confirmação pendente/);
   assert.equal(started, 1);
 });
+
+for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
+  test(driver + ': zoom, pendências e organização respeitam o nó lógico', () => {
+    const root = { driver, id: 'next', canvasId: 'root' };
+    const a = { driver, id: 'a', parentId: 'next' };
+    const b = { driver, id: 'b', parentId: 'root' };
+    const team = [a, root, b];
+    const node = { x: -2100, y: 3400, width: 460, height: 280 };
+    const camera = { x: 0, y: 0, zoom: .25 };
+    const layout = { camera, nodes: { root: node, a: node, b: node, hidden: node } };
+    const { nodes } = arrangeCanvas(layout, team, team);
+    assert.equal(nodes.hidden, node);
+    assert.equal(layout.nodes.a, node);
+    assert(nodes.a.x > nodes.root.x + node.width);
+    assert(nodes.a.y + node.height < nodes.b.y);
+    assert.equal(nodes.root.y, (nodes.a.y + nodes.b.y) / 2);
+    assert.equal(canvasLinks(team, team).length, 2);
+    assert.deepEqual(canvasLinks([a], team), []);
+    assert.equal(canvasCurve(nodes.root, nodes.a), 'M460,304 C516,304 516,140 572,140');
+    assert.match(canvasCurve(nodes.a, nodes.b), /^M802,280 C/);
+    assert.equal(canvasAttention(root, { approvals: 1, questions: 1 }), 'approval');
+    assert.equal(canvasAttention(root, { questions: 1 }), 'question');
+    assert.equal(canvasAttention({ ...root, exitCode: 0 }, { approvals: 1 }), undefined);
+    assert.deepEqual([.25, .5, 1].map(canvasDetail), ['mini', 'summary', 'full']);
+    const centered = centerCanvas(node, 900, 600, camera, true);
+    assert.equal(centered.x + (node.x + node.width / 2) * centered.zoom, 450);
+    assert.equal(centered.y + (node.y + node.height / 2) * centered.zoom, 300);
+    assert.equal(centerCanvas(node, 900, 600, centered, true), centered);
+    assert(centerCanvas(node, 300, 450, camera).zoom * node.width <= 300);
+    const pair = centerCanvas(nodes.a, 1150, 620, camera, true, nodes.root);
+    assert(pair.x >= 0 && pair.x + (nodes.a.x + nodes.a.width) * pair.zoom <= 1150);
+    assert.deepEqual(centerCanvas(nodes.a, 480, 360, camera, true, nodes.root),
+      centerCanvas(nodes.a, 480, 360, camera, true));
+    const grid = arrangeCanvas(layout, team.map(session => ({ ...session, parentId: undefined })), team);
+    assert(grid.nodes.root.x > grid.nodes.a.x && grid.nodes.b.y > grid.nodes.a.y);
+  });
+}

@@ -88,8 +88,17 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     })()`));
     const card = title => `[...document.querySelectorAll('.agent-canvas-card')].find(node =>
       node.getAttribute('aria-label') === ${JSON.stringify(title)})`;
-    const action = (title, label) => app.run(`[...${card(title)}.querySelectorAll('button')]
-      .find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
+    const more = async title => {
+      await app.run(`${card(title)}.querySelector('.canvas-more summary').click()`);
+      assert(await app.run(`${card(title)}.querySelector('.canvas-more').open`));
+    };
+    const action = async (title, label) => {
+      if (['Ocultar nó', 'Encerrar sessão'].includes(label)) await more(title);
+      await app.run(`[...${card(title)}.querySelectorAll('button')]
+        .find(button => button.textContent.trim() === ${JSON.stringify(label)}).click()`);
+    };
+    const tool = label => app.run(`document.querySelector('.canvas-dock [aria-label="${label}"]').click()`);
+    const focusCard = title => app.run(`${card(title)}.querySelector('.canvas-expand').click()`);
     const state = title => app.run(`${card(title)}?.querySelector('.agent-status').textContent`);
     const sessionId = title => app.run(`${card(title)}?.dataset.sessionId`);
     const removed = (title, id) => waitFor(async () => !(await sessionId(title)) &&
@@ -264,11 +273,69 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         prompt: title + detail + (driver === 'antigravity' ? '\napproval-test {"command":"mkdir test-example"}' : ''),
       });
       const parentId = await sessionId(title);
+      await click('.agent-canvas-folders button', 'Terminais independentes');
+      assert.equal(await sessionId(title), undefined);
+      await app.run('document.querySelector(".canvas-inbox summary").click()');
+      await waitFor(() => app.run(`[...document.querySelectorAll('.canvas-inbox button')].some(button =>
+        button.textContent.includes(${JSON.stringify(title)}) && button.getBoundingClientRect().width > 0)`));
+      await app.run(`[...document.querySelectorAll('.canvas-inbox button')].find(button =>
+        button.textContent.includes(${JSON.stringify(title)})).click()`);
+      await waitFor(() => app.run(`Boolean(${card(title)}?.querySelector('.conversation-approval'))`));
+      await action(title, 'Fechar conversa');
       await click('.agent-canvas-folders button', title);
       await launch('Subagente', driver, task);
       const childId = await sessionId(task);
       assert.equal(await app.run('document.querySelectorAll(".agent-canvas-card").length'), 2);
       assert(await app.run(`Boolean(${card(task)}.querySelector('.session-provider-icon.${driver}'))`));
+      await waitFor(() => app.run('Boolean(document.querySelector(".canvas-edges [data-highlight] .canvas-flow"))'));
+      await waitFor(() => app.run(`(() => {
+        const board = document.querySelector('.agent-canvas-viewport').getBoundingClientRect();
+        return ${card(title)}.getBoundingClientRect().left >= board.left && ${card(task)}.getBoundingClientRect().right <= board.right;
+      })()`));
+      const original = await geometry(title);
+      await app.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+      assert(await app.run(`['.canvas-flow', '.agent-canvas-card[data-tone="running"] .agent-status i']
+        .every(selector => getComputedStyle(document.querySelector(selector)).animationName === 'none')`));
+      await app.send('Emulation.setEmulatedMedia', { features: [] });
+      await tool('Organizar por equipe');
+      await waitFor(async () => (await geometry(task))[0].includes('left: 532px'));
+      await tool('Desfazer organização');
+      assert.deepEqual(await geometry(title), original);
+      for (let i = 0; i < 4; i++) await tool('Diminuir zoom');
+      assert(await app.run(`Boolean(${card(task)}.querySelector('.canvas-summary'))`));
+      const summaryMetrics = await app.run(`(() => {
+        const node = ${card(title)};
+        const heading = node.querySelector('.agent-canvas-card-select strong');
+        const status = node.querySelector('.agent-status');
+        return { width: heading.clientWidth, text: heading.scrollWidth, height: heading.clientHeight, lines: heading.scrollHeight,
+          gap: status.getBoundingClientRect().top - heading.getBoundingClientRect().bottom,
+          font: parseFloat(getComputedStyle(node.querySelector('.canvas-summary p')).fontSize) };
+      })()`);
+      assert(summaryMetrics.text <= summaryMetrics.width && summaryMetrics.lines <= summaryMetrics.height &&
+        summaryMetrics.gap >= 0 && summaryMetrics.font >= 19,
+        driver + ' ' + JSON.stringify(summaryMetrics));
+      for (let i = 0; i < 3; i++) await tool('Diminuir zoom');
+      assert.equal(await app.run('document.querySelector(".agent-canvas-world").dataset.detail'), 'mini');
+      const overview = await geometry(task);
+      await focusCard(task);
+      await waitFor(() => app.run(`${card(task)}.hasAttribute('data-maximized') && document.activeElement.matches('.canvas-expand')`));
+      await key('Escape', 'Escape', 27);
+      await waitFor(() => app.run('!document.querySelector("[data-maximized]")'));
+      assert.deepEqual(await geometry(task), overview);
+      await app.run(`document.querySelector('[data-sidebar-session-id="${childId}"]').click()`);
+      await waitFor(() => app.run(`(() => {
+        const board = document.querySelector('.agent-canvas-viewport').getBoundingClientRect();
+        const rect = ${card(task)}.getBoundingClientRect();
+        return Math.abs(rect.left + rect.right - board.left - board.right) < 2;
+      })()`));
+      assert.equal(await app.run('document.activeElement.dataset.sidebarSessionId'), childId);
+      await click('.agent-canvas-folders button', title);
+      await waitFor(() => app.run(`(() => {
+        const board = document.querySelector('.agent-canvas-viewport').getBoundingClientRect();
+        const rect = ${card(title)}.getBoundingClientRect();
+        return Math.abs(rect.left + rect.right - board.left - board.right) < 2;
+      })()`));
+      assert.equal(await app.run('document.activeElement.dataset.sidebarSessionId'), parentId);
       const initialGeometry = await geometry(title);
       await dragHeader(title);
       await waitFor(async () => (await geometry(title))[0] !== initialGeometry[0]);
@@ -276,9 +343,21 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await app.run(`${card(title)}.querySelector('.agent-canvas-resize').focus()`);
       await key('ArrowRight', 'ArrowRight', 39);
       await waitFor(async () => (await geometry(title))[0] !== draggedGeometry[0]);
-      const beforeChat = await geometry(title);
-      await action(title, 'Conversa');
+      const draggedSize = (await geometry(title))[0];
+      await waitFor(() => app.run('Boolean(document.querySelector(".canvas-inbox summary[data-waiting]"))'));
+      await app.run('document.querySelector(".canvas-inbox summary").click()');
+      await waitFor(() => app.run(`[...document.querySelectorAll('.canvas-inbox button')].some(button =>
+        button.textContent.includes(${JSON.stringify(title)}) && button.textContent.includes('Aguardando aprovação'))`));
+      await app.run(`[...document.querySelectorAll('.canvas-inbox button')].find(button =>
+        button.textContent.includes(${JSON.stringify(title)})).click()`);
       await waitFor(() => history(title));
+      const beforeChat = await geometry(title);
+      assert.equal(beforeChat[0], draggedSize);
+      await focusCard(title);
+      await waitFor(() => app.run('document.activeElement.matches(".canvas-expand")'));
+      await key('Escape', 'Escape', 27);
+      await waitFor(() => app.run('!document.querySelector("[data-maximized]")'));
+      assert.deepEqual(await geometry(title), beforeChat);
       assert(await app.run(`${card(title)}.contains(document.querySelector('.agent-canvas-chat .conversation-history'))
         && ${card(title)}.contains(document.querySelector('.agent-canvas-chat .orchestrator-composer'))
         && !document.querySelector('.agent-canvas-conversation')`));
@@ -291,6 +370,8 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await waitFor(() => history(`Resposta urgente (canvas-${driver}) por`));
       await send('question-test');
       await waitFor(() => state(title).then(value => value === 'Aguardando resposta'));
+      assert.equal(await app.run(`${card(title)}.dataset.tone`), 'question');
+      assert(await app.run(`document.querySelector('.canvas-inbox').textContent.includes('Aguardando resposta')`));
       await waitFor(() => app.run('Boolean(document.querySelector(".agent-canvas-chat .conversation-question input"))'));
       await app.run('document.querySelector(".agent-canvas-chat .conversation-question input").click()');
       await waitFor(() => app.run('Boolean(document.querySelector(".agent-canvas-chat .conversation-question button[type=submit]:enabled"))'));
@@ -331,6 +412,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       const renamedTask = 'Subagente Canvas ' + driver;
       await rename(task, renamedTask);
       task = renamedTask;
+      await more(task);
       const deleteButton = `${card(task)}.querySelector('.session-delete')`;
       await app.run(`${deleteButton}.focus()`);
       await key('Enter', 'Enter', 13);
@@ -355,6 +437,14 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     const narrowTitle = 'Mapa de agentes antigravity';
     await app.send('Emulation.setDeviceMetricsOverride', { width: 540, height: 720, deviceScaleFactor: 1, mobile: false });
     await app.run(`document.querySelector('[aria-label="Enquadrar todos"]').click()`);
+    const narrowOverview = await geometry(narrowTitle);
+    await focusCard(narrowTitle);
+    await waitFor(() => app.run('document.activeElement.matches(".canvas-expand")'));
+    await key('Escape', 'Escape', 27);
+    await waitFor(() => app.run('!document.querySelector("[data-maximized]")'));
+    assert.deepEqual(await geometry(narrowTitle), narrowOverview);
+    for (let i = 0; i < 10 && await app.run('document.querySelector(".agent-canvas-world").dataset.detail !== "full"'); i++) await tool('Aumentar zoom');
+    assert.equal(await app.run('document.querySelector(".agent-canvas-world").dataset.detail'), 'full');
     const beforeInlineChat = await geometry(narrowTitle);
     const viewportWidth = await app.run('document.querySelector(".agent-canvas-viewport").clientWidth');
     await action(narrowTitle, 'Conversa');

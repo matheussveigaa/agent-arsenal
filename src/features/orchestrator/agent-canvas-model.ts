@@ -100,9 +100,97 @@ export function zoomCanvas(camera: CanvasCamera, point: CanvasPoint, scale: numb
 export function canvasStatus(session: AgentSession, activity?: SessionActivity) {
   const tone = sessionStatusTone(session);
   if (tone === 'running' && activity) {
-    if (activity.approvals) return { tone: 'handoff', label: 'Aguardando aprovação' };
-    if (activity.questions) return { tone: 'handoff', label: 'Aguardando resposta' };
+    const attention = canvasAttention(session, activity);
+    if (attention === 'approval') return { tone: 'handoff', label: 'Aguardando aprovação' };
+    if (attention === 'question') return { tone: 'handoff', label: 'Aguardando resposta' };
     if (session.mode === 'interactive' && session.integrated && !activity.running) return { tone: 'history', label: 'Disponível' };
   }
   return { tone, label: sessionStatus(session) };
+}
+
+export function canvasDetail(zoom: number) {
+  return zoom < 0.38 ? 'mini' : zoom < 0.75 ? 'summary' : 'full';
+}
+
+export function canvasAttention(session: AgentSession, activity?: SessionActivity) {
+  if (sessionStatusTone(session) !== 'running') return;
+  if (activity?.approvals) return 'approval';
+  if (activity?.questions) return 'question';
+}
+
+export function centerCanvas(rect: CanvasRect, width: number, height: number, current: CanvasCamera,
+  onlyOutside = false, parent?: CanvasRect): CanvasCamera {
+  if (parent && onlyOutside) {
+    const x = Math.min(rect.x, parent.x), y = Math.min(rect.y, parent.y);
+    const pair = { x, y, width: Math.max(rect.x + rect.width, parent.x + parent.width) - x,
+      height: Math.max(rect.y + rect.height, parent.y + parent.height) - y };
+    const both = centerCanvas(pair, width, height, current, true);
+    if (both.zoom >= .75) return both;
+  }
+  const left = current.x + rect.x * current.zoom;
+  const top = current.y + rect.y * current.zoom;
+  if (onlyOutside && current.zoom >= .75 && left >= 0 && top >= 0 &&
+    left + rect.width * current.zoom <= width && top + rect.height * current.zoom <= height) return current;
+  const zoom = Math.max(.15, Math.min(1, (width - 32) / rect.width, (height - 32) / rect.height));
+  return { x: (width - rect.width * zoom) / 2 - rect.x * zoom,
+    y: (height - rect.height * zoom) / 2 - rect.y * zoom, zoom };
+}
+
+export function canvasLinks(visible: AgentSession[], sessions: AgentSession[]) {
+  const aliases = new Map(sessions.map(session => [session.id, canvasId(session)]));
+  const ids = new Set(visible.map(canvasId));
+  return visible.flatMap(session => {
+    const parent = session.parentId && (aliases.get(session.parentId) ?? session.parentId);
+    const child = canvasId(session);
+    return parent && parent !== child && ids.has(parent) ? [{ parent, child, session }] : [];
+  });
+}
+
+export function canvasCurve(a: CanvasRect, b: CanvasRect) {
+  const ax = a.x + a.width / 2, ay = a.y + a.height / 2;
+  const bx = b.x + b.width / 2, by = b.y + b.height / 2;
+  if (Math.abs(bx - ax) - (a.width + b.width) / 2 >= Math.abs(by - ay) - (a.height + b.height) / 2) {
+    const direction = Math.sign(bx - ax);
+    const start = ax + direction * a.width / 2, end = bx - direction * b.width / 2;
+    const mid = (start + end) / 2;
+    return `M${start},${ay} C${mid},${ay} ${mid},${by} ${end},${by}`;
+  }
+  const direction = Math.sign(by - ay);
+  const start = ay + direction * a.height / 2, end = by - direction * b.height / 2;
+  const mid = (start + end) / 2;
+  return `M${ax},${start} C${ax},${mid} ${bx},${mid} ${bx},${end}`;
+}
+
+// Keep each delegation tree together, preserving custom card sizes and hidden nodes.
+export function arrangeCanvas(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[]) {
+  const nodes = { ...layout.nodes };
+  const links = canvasLinks(visible, sessions);
+  const children = new Set(links.map(link => link.child));
+  const placed = new Set<string>();
+  let y = 0;
+  function place(id: string, x: number) {
+    const node = nodes[id];
+    if (!node || placed.has(id)) return;
+    placed.add(id);
+    const top = y;
+    for (const link of links) if (link.parent === id) place(link.child, x + node.width + 112);
+    y = Math.max(y, top + node.height + 48);
+    nodes[id] = { ...node, x, y: top + (y - top - 48 - node.height) / 2 };
+  }
+  const ids = visible.map(canvasId);
+  const parents = new Set(links.map(link => link.parent));
+  for (const id of ids.filter(id => !children.has(id) && parents.has(id))) place(id, 0);
+  for (const id of children) place(id, 0);
+  const standalone = ids.filter(id => !placed.has(id) && nodes[id]);
+  const columns = Math.ceil(Math.sqrt(standalone.length));
+  for (let i = 0; i < standalone.length; i += columns) {
+    let x = 0, height = 0;
+    for (const id of standalone.slice(i, i + columns)) {
+      nodes[id] = { ...nodes[id], x, y };
+      x += nodes[id].width + 48;
+      height = Math.max(height, nodes[id].height);
+    }
+    y += height + 48;
+  }
+  return { ...layout, nodes };
 }
