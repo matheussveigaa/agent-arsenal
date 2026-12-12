@@ -7,7 +7,8 @@ import type { SessionWorktree } from '../../../shared/ipc';
 import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../../shared/ui/ui';
 
 export type ContextSummary = { id: string; name: string };
-type Run = { id: string; agent: string; mode: string; parentId?: string; task: string; exitCode?: number; live: boolean; interrupted: boolean; handoff: string; result: string; integrated?: boolean };
+type Run = { id: string; canvasId?: string; canvasRole?: 'terminal' | 'orchestrator'; startedAt?: string;
+  agent: string; mode: string; parentId?: string; task: string; exitCode?: number; live: boolean; interrupted: boolean; handoff: string; result: string; integrated?: boolean };
 export type SavedAgent = Omit<Run, 'handoff' | 'result'> & { driver: string | null; title?: string; skillName?: string; model?: string; effort?: string; effective?: SessionModel; parentName?: string; nativeResume: boolean; delivery?: Delivery; workflowChild?: boolean; worktree?: SessionWorktree };
 export type ContextMemory = ContextSummary & { location: string; notes: string; projectNotes: string; runs: Run[]; agents: SavedAgent[] };
 export type AgentArchive = { output: string; result: string; handoff: string; record: string };

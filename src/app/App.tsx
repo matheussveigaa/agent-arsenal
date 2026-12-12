@@ -1,12 +1,13 @@
 import { GithubSkillsImport } from '../features/skills/github-skills';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, ChevronRight, Circle, Code2, Cpu, FileText, FolderOpen, GitBranch, GitFork, Layers3, Network, Plug, Plus, Search, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, type AgentSession as Session } from '../features/orchestrator/agents';
 import { AgentCanvas } from '../features/orchestrator/agent-canvas';
-import { canvasGroup } from '../features/orchestrator/agent-canvas-model';
+import { canvasId, canvasSessions, placeCanvasNode, readCanvasLayout, writeCanvasLayout,
+  type CanvasLaunchKind, type CanvasOrigin, type CanvasPoint } from '../features/orchestrator/agent-canvas-model';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
-import { Projects, type ProjectItem } from '../features/projects/projects';
+import { Projects, projectName, type ProjectItem } from '../features/projects/projects';
 import { Specifications, type SpecProject } from '../features/specifications/specifications';
 import { TerminalLayout } from '../features/terminal/terminal-layout';
 import { TerminalSessions } from '../features/terminal/terminal-sessions';
@@ -25,9 +26,9 @@ import { CodeViewer, type CodeFileRequest, type GitOriginalResult, type Workspac
 import { SessionWorktreeBar, WorktreesManagerModal } from '../features/worktrees/worktrees';
 import { PlanReviewModal } from '../features/plan-review/plan-review';
 import { SidebarUpdateFooter, UpdateBanner, useUpdater } from '../features/updater/update-banner';
-import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../shared/ui/ui';
+import { ConfirmDialog, EmptyState, ErrorAlert, Modal, ProjectRequired } from '../shared/ui/ui';
 import { SubagentScopeFields } from '../shared/ui/subagent-scope';
-import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, PlanReview, Skill, Snapshot, SubagentScope, WorktreeInspection } from '../../shared/ipc';
+import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, LaunchOptions, PlanReview, Skill, Snapshot, SubagentScope, WorktreeInspection } from '../../shared/ipc';
 
 declare global {
   interface Window {
@@ -37,10 +38,11 @@ declare global {
 const empty: Snapshot = { project: null, harnesses: [], skills: [], openspecPath: null, projects: [], hiddenTerminals: [], selection: {} };
 const brandIconUrl = new URL('../../resources/icon-512.png', import.meta.url).href;
 
-import { Terminal } from '../features/terminal/TerminalView';
+import { DockedTerminal } from '../features/terminal/TerminalView';
 
 const navigation = [
   { id: 'workspace', label: 'Central de agentes', Icon: TerminalSquare },
+  { id: 'canvas', label: 'Canvas', Icon: Network },
   { id: 'code', label: 'Código', Icon: Code2 },
   { id: 'memory', label: 'Memórias', Icon: BookOpen },
   { id: 'specs', label: 'Especificações', Icon: Layers3 },
@@ -87,12 +89,28 @@ export function App() {
   const [delegateModal, setDelegateModal] = useState(false);
   const [hiddenModal, setHiddenModal] = useState(false);
   const [terminalCollapsed, setTerminalCollapsed] = useState(false);
-  const [canvasScope, setCanvasScope] = useState<string>();
+  const [canvasView, setCanvasView] = useState('all');
+  const [canvasSelection, setCanvasSelection] = useState('');
+  const [canvasConversation, setCanvasConversation] = useState(false);
+  const [canvasForm, setCanvasForm] = useState<CanvasOrigin>();
+  const [canvasPending, setCanvasPending] = useState<CanvasOrigin & { id: string; starting: boolean }>();
+  const [canvasRevision, setCanvasRevision] = useState(0);
+  const [canvasNotice, setCanvasNotice] = useState('');
+  const [canvasResumeFallback, setCanvasResumeFallback] = useState<{ session: Session; fresh: boolean; integrated: boolean }>();
+  const canvasRequest = useRef<{ origin: CanvasOrigin; options: LaunchOptions }>();
+  const canvasLaunching = useRef(false);
+  const [canvasTargets, setCanvasTargets] = useState<Record<string, HTMLDivElement>>({});
   const [canvasChatTarget, setCanvasChatTarget] = useState<HTMLDivElement | null>(null);
-  const canvasCard = useRef<HTMLButtonElement | null>(null);
-  const canvasCloseButton = useRef<HTMLButtonElement>(null);
-  const canvasEntryButton = useRef<HTMLButtonElement>(null);
-  const focusCanvasToggle = useRef(false);
+  const canvasLocation = useRef({ page, project: snapshot.project, context: '', view: 'all' });
+  const mountCanvasTerminal = useCallback((id: string, element: HTMLDivElement | null) => {
+    setCanvasTargets(previous => {
+      if (previous[id] === element || (!element && !previous[id])) return previous;
+      const next = { ...previous };
+      if (element) next[id] = element;
+      else delete next[id];
+      return next;
+    });
+  }, []);
   const [pendingPurge, setPendingPurge] = useState<{ sessions: Session[]; host: Document; error?: string }>();
   const [integrated, setIntegrated] = useState(true);
   const [isolateWorktree, setIsolateWorktree] = useState(false);
@@ -107,7 +125,7 @@ export function App() {
   const [selectedSkills, setSelectedSkills] = useState<Skill[]>([]);
   const sessionModels = useSessionModels({ workspace: snapshot.project, driver,
     binary: snapshot.harnesses.find(harness => harness.id === driver)?.path,
-    visible: page === 'workspace', subagent, prompt, hasSkill: selectedSkills.length > 0,
+    visible: page === 'workspace' || Boolean(canvasForm), subagent, prompt, hasSkill: selectedSkills.length > 0,
     preference, savePreference });
   const taskInput = useRef<HTMLTextAreaElement>(null);
   const [initializing, setInitializing] = useState(false);
@@ -326,16 +344,9 @@ export function App() {
     }
   }
 
-  async function openCanvasConversation(id: string, card: HTMLButtonElement) {
-    canvasCard.current = card;
-    if (id !== current?.id && await openFromHistory(id, () => canvasCard.current === card && card.isConnected)) {
-      setRawConversation('');
-    }
-  }
-
-  function changeCanvasView(open: boolean) {
-    focusCanvasToggle.current = true;
-    setCanvasScope(open ? currentCanvasScope : undefined);
+  function selectCanvasSession(id: string) {
+    setCanvasSelection(id);
+    setRawConversation('');
   }
 
   async function restoreHiddenSessions(ids: string[]) {
@@ -350,16 +361,18 @@ export function App() {
   }
 
   async function launch() {
-    if (!snapshot.project) return;
+    if (!snapshot.project || canvasLaunching.current) return;
+    canvasLaunching.current = true;
     setBusy(true);
     setError('');
     try {
-      const session = await window.arsenal.launch({
+      const options: LaunchOptions = {
         driver,
         mode: subagent ? 'background-subagent' : 'interactive',
-        integrated: !subagent && integrated,
-        project: snapshot.project,
-        contextId: contexts.selected,
+        integrated: !subagent && canvasForm?.kind !== 'terminal' && integrated,
+        canvasRole: canvasForm?.kind === 'terminal' || canvasForm?.kind === 'orchestrator' ? canvasForm.kind : undefined,
+        project: canvasForm?.project ?? snapshot.project,
+        contextId: canvasForm?.context ?? contexts.selected,
         parentId: subagent ? selectedParent?.id : undefined,
         subagentScope: subagent ? subagentScope : undefined,
         prompt,
@@ -367,7 +380,15 @@ export function App() {
         isolateWorktree: Boolean(isolateWorktree && worktreeInspection?.available && worktreeInspection.hasCommits),
         worktreeBranch: isolateWorktree && worktreeBranch.trim() ? worktreeBranch.trim() : undefined,
         ...sessionModels.value,
-      });
+      };
+      if (canvasForm && !canvasRequest.current) {
+        canvasRequest.current = { origin: canvasForm, options: { ...options, canvasOperation: crypto.randomUUID() } };
+      }
+      const request = canvasForm ? canvasRequest.current : undefined;
+      if (request?.options.canvasOperation) {
+        setCanvasPending({ ...request.origin, id: request.options.canvasOperation, starting: true });
+      }
+      const session = await window.arsenal.launch(request?.options ?? options);
       setDeletedSessions(previous => {
         if (!previous.has(session.id)) return previous;
         const next = new Set(previous);
@@ -377,25 +398,59 @@ export function App() {
       setSnapshot(previous => previous.project === session.project && previous.hiddenTerminals.includes(session.id)
         ? { ...previous, hiddenTerminals: previous.hiddenTerminals.filter(item => item !== session.id) }
         : previous);
-      setSessions(previous => [...previous.filter(item => item.id !== session.id), session]);
-      setPendingClose(undefined);
-      setPendingMigration(undefined);
-      setChatPanel(undefined);
-      setHandoffDraft(undefined);
-      setRawConversation('');
-      setHiddenModal(false);
-      setActive(session.id);
-      remember(session.contextId, session.id);
-      setTerminalCollapsed(false);
+      if (!session.archived) setSessions(previous => [...previous.filter(item => item.id !== session.id), session]);
+      if (request) {
+        const { origin } = request;
+        const stays = canvasLocation.current.page === 'canvas'
+          && canvasLocation.current.project === origin.project && canvasLocation.current.context === origin.context
+          && canvasLocation.current.view === origin.view;
+        const destination = origin.view === 'all' || (origin.view === 'terminals' && session.canvasRole === 'terminal')
+          || session.parentId === origin.view ? origin.view : 'all';
+        const layout = readCanvasLayout(origin.project, origin.context, destination);
+        const placed = writeCanvasLayout(origin.project, origin.context, destination, placeCanvasNode(layout, canvasId(session), origin.point));
+        setCanvasRevision(value => value + 1);
+        if (stays) {
+          setCanvasView(destination);
+          setCanvasSelection(session.id);
+          setCanvasConversation(false);
+          setChatPanel(undefined);
+          setRawConversation('');
+          requestAnimationFrame(() => document.querySelector<HTMLElement>(
+            `[data-session-id="${CSS.escape(session.id)}"] .agent-canvas-card-select`)?.focus({ preventScroll: true }));
+        }
+        setCanvasNotice(!placed ? 'Sessão aberta. Não foi possível salvar a posição do nó.'
+          : stays ? '' : `Sessão aberta em ${projectName(origin.project)} / ${origin.context}.`);
+        canvasRequest.current = undefined;
+        setCanvasPending(undefined);
+        setCanvasForm(undefined);
+      } else {
+        setPendingClose(undefined);
+        setPendingMigration(undefined);
+        setChatPanel(undefined);
+        setHandoffDraft(undefined);
+        setRawConversation('');
+        setHiddenModal(false);
+        setActive(session.id);
+        remember(session.contextId, session.id);
+        setPage('workspace');
+        setTerminalCollapsed(false);
+      }
       setPrompt('');
       setSubagentScope(undefined);
       setWorktreeBranch('');
       setDelegateModal(false);
       setSelectedSkills([]);
-      setPage('workspace');
     } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes('[canvas-launch-failed]')) {
+        canvasRequest.current = undefined;
+        setCanvasPending(undefined);
+      } else {
+        setCanvasPending(pending => pending ? { ...pending, starting: false } : pending);
+      }
+      setError(message.replace('[canvas-launch-failed] ', ''));
     } finally {
+      canvasLaunching.current = false;
       setBusy(false);
     }
   }
@@ -421,7 +476,8 @@ export function App() {
     const openedIds = new Set(openSessions.map(session => session.id));
     const names = new Map(saved.map(agent => [agent.id, agent.agent]));
     return saved.filter(agent => !openedIds.has(agent.id)).map(agent => ({
-      id: agent.id, driver: agent.driver ?? '', name: agent.agent, title: agent.title,
+      id: agent.id, canvasId: agent.canvasId, canvasRole: agent.canvasRole, startedAt: agent.startedAt,
+      driver: agent.driver ?? '', name: agent.agent, title: agent.title,
       integrated: agent.integrated, delivery: agent.delivery,
       mode: agent.mode === 'background-subagent' ? 'background-subagent' : 'interactive',
       project: snapshot.project!, contextId: contexts.selected, task: agent.task, skillName: agent.skillName, model: agent.model, effort: agent.effort,
@@ -450,17 +506,22 @@ export function App() {
     [contextSessions, hiddenTerminals],
   );
   const sessionGroups = useMemo(() => groupSessions(visibleSessions), [visibleSessions]);
-  const current = visibleSessions.find(session => session.id === active)
+  const dockSession = visibleSessions.find(session => session.id === active)
     ?? visibleSessions.filter(session => !session.archived).at(-1) ?? visibleSessions[0];
-  const currentCanvasGroup = current && canvasGroup(allContextSessionGroups, current);
-  const currentCanvasScope = currentCanvasGroup && JSON.stringify([
-    snapshot.project, contexts.selected, currentCanvasGroup.id || current.id,
-  ]);
-  const showCanvas = Boolean(page === 'workspace' && snapshot.project && canvasScope && canvasScope === currentCanvasScope);
+  const showCanvas = page === 'canvas';
+  const hiddenCanvasIds = useMemo(() => new Set(hiddenSessions.map(canvasId)), [hiddenSessions]);
+  const confirmedCanvasSessions = useMemo(() => contextSessions.filter(session => session.id !== canvasPending?.id),
+    [contextSessions, canvasPending?.id]);
+  const canvasGroups = useMemo(() => groupSessions(confirmedCanvasSessions), [confirmedCanvasSessions]);
+  const canvasVisible = useMemo(() => canvasSessions(confirmedCanvasSessions, canvasGroups, canvasView)
+    .filter(session => !hiddenCanvasIds.has(canvasId(session))), [confirmedCanvasSessions, canvasGroups, canvasView, hiddenCanvasIds]);
+  const canvasSelected = visibleSessions.find(session => session.id === canvasSelection
+    && canvasVisible.some(node => canvasId(node) === canvasId(session)));
+  const current = showCanvas ? canvasSelected : dockSession;
   const hasConversation = current?.integrated || current?.mode === 'background-subagent';
   const hasComposer = Boolean(current?.integrated && current.mode === 'interactive' && !current.archived && current.exitCode === undefined);
   const hasTerminalUsage = !hasConversation && current?.driver === 'antigravity';
-  const chat = useConversation(hasConversation || hasTerminalUsage ? current : undefined);
+  const chat = useConversation((!showCanvas || canvasConversation) && (hasConversation || hasTerminalUsage) ? current : undefined);
   const activeCronSessionId = current?.mode === 'interactive' && current.integrated && !current.archived && current.exitCode === undefined
     ? current.id
     : undefined;
@@ -481,8 +542,9 @@ export function App() {
     () => openSessions.filter(session => session.mode === 'interactive' && session.exitCode === undefined && !closing.includes(session.id)),
     [openSessions, closing],
   );
-  const selectedParent = orchestrators.find(session => session.id === parentId)
-    ?? orchestrators.find(session => session.id === (current?.parentId ?? current?.id)) ?? orchestrators[0];
+  const launchParents = canvasForm ? orchestrators.filter(session => session.canvasRole !== 'terminal') : orchestrators;
+  const selectedParent = launchParents.find(session => session.id === parentId)
+    ?? (canvasForm ? undefined : launchParents.find(session => session.id === (current?.parentId ?? current?.id)) ?? launchParents[0]);
 
   function delegate(id: string) {
     setParentId(id);
@@ -490,6 +552,11 @@ export function App() {
     requestAnimationFrame(() => taskInput.current?.focus());
   }
   function openDelegate(id: string, task = '') {
+    if (showCanvas && snapshot.project) {
+      openCanvasLaunch('subagent', undefined, id);
+      setPrompt(task);
+      return;
+    }
     setParentId(id);
     setSubagent(true);
     setPrompt(task);
@@ -498,18 +565,38 @@ export function App() {
   }
   const currentContext = contexts.groups.find(group => group.id === contexts.selected);
   useLayoutEffect(() => {
-    canvasCard.current = null;
-    if (!showCanvas && canvasScope) setCanvasScope(undefined);
-    if (!focusCanvasToggle.current) return;
-    focusCanvasToggle.current = false;
-    (showCanvas ? canvasCloseButton : canvasEntryButton).current?.focus({ preventScroll: true });
-  }, [showCanvas, canvasScope]);
+    const previous = canvasLocation.current;
+    canvasLocation.current = { page, project: snapshot.project, context: contexts.selected, view: canvasView };
+    if (previous.project !== snapshot.project || previous.context !== contexts.selected) {
+      setCanvasView('all');
+      setCanvasSelection('');
+      setCanvasConversation(false);
+    } else if (canvasSelection && !canvasSelected && !contexts.loading) {
+      setCanvasSelection('');
+      setCanvasConversation(false);
+    }
+  }, [page, snapshot.project, contexts.selected, contexts.loading, canvasView, canvasSelection, canvasSelected]);
 
-  async function resume(session: Session, fresh: boolean, switchToIntegrated = false) {
+  function openCanvasLaunch(kind: CanvasLaunchKind, point?: CanvasPoint, parent?: string) {
+    if (!snapshot.project || canvasLaunching.current) return;
+    if (canvasRequest.current) {
+      setCanvasForm(canvasRequest.current.origin);
+      return;
+    }
+    const fixedParent = parent ?? (canvasView !== 'all' && canvasView !== 'terminals' ? canvasView : undefined);
+    setCanvasForm({ project: snapshot.project, context: contexts.selected, view: canvasView, point, kind, parent: fixedParent });
+    setSubagent(kind === 'subagent');
+    setParentId(fixedParent ?? '');
+    setPrompt('');
+    setError('');
+  }
+
+  async function resume(session: Session, fresh: boolean, switchToIntegrated = false, useProjectDirectory = false) {
     setBusy(true);
     setError('');
     try {
-      const reopened = await window.arsenal.resumeAgent({ project: session.project, contextId: session.contextId, id: session.id, fresh, integrated: switchToIntegrated });
+      const reopened = await window.arsenal.resumeAgent({ project: session.project, contextId: session.contextId, id: session.id,
+        fresh, integrated: switchToIntegrated, canvas: showCanvas, useProjectDirectory });
       setSessions(previous => [...previous.filter(item => item.id !== reopened.id), reopened]);
       setPendingClose(undefined);
       setPendingMigration(undefined);
@@ -517,9 +604,14 @@ export function App() {
       setHandoffDraft(undefined);
       setRawConversation('');
       setActive(reopened.id);
+      if (showCanvas) setCanvasSelection(reopened.id);
       remember(reopened.contextId, reopened.id);
       setTerminalCollapsed(false);
-    } catch (error) { setError(error instanceof Error ? error.message : String(error)); }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes('[canvas-worktree]')) setCanvasResumeFallback({ session, fresh, integrated: switchToIntegrated });
+      else setError(message);
+    }
     finally { setBusy(false); }
   }
 
@@ -565,7 +657,21 @@ export function App() {
     catch (error) { setError(error instanceof Error ? error.message : String(error)); }
   }
 
-  async function closeSession(session: Session) {
+  async function hideCanvasNode(session: Session) {
+    const targets = contextSessions.filter(entry => canvasId(entry) === canvasId(session));
+    const results = await Promise.allSettled(targets.map(entry => setTerminalHidden(entry.project, entry.id, true)));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) setError(failure.reason instanceof Error ? failure.reason.message : String(failure.reason));
+  }
+
+  function restoreCanvasNode(id: string) {
+    if (!snapshot.project) return;
+    const selected = hiddenSessions.find(session => session.id === id);
+    if (selected) void restoreHiddenSessions(hiddenSessions.filter(session => canvasId(session) === canvasId(selected))
+      .map(session => session.id));
+  }
+
+  async function closeSession(session: Session, hide = true) {
     const { id } = session;
     setClosing(previous => [...previous, id]);
     setError('');
@@ -576,7 +682,7 @@ export function App() {
         updateDraft(id, () => emptyComposerDraft);
         setSessions(previous => previous.filter(item => item.id !== id));
       }
-      await setTerminalHidden(session.project, id, true);
+      if (hide) await setTerminalHidden(session.project, id, true);
       setNotices(previous => {
         const next = { ...previous };
         delete next[id];
@@ -645,8 +751,9 @@ export function App() {
   const filteredUsableSkills = skillsQuery.trim()
     ? usableSkills.filter(skill => `${skill.name} ${skill.scope}`.toLocaleLowerCase('pt-BR').includes(skillsQuery.trim().toLocaleLowerCase('pt-BR')))
     : usableSkills;
-  const launchDisabled = busy || !snapshot.project || !currentContext || (subagent && (!selectedParent || sessionModels.loading))
-    || !selectedHarnessAvailable || hasUnavailableSkill || ((subagent || selectedSkills.length > 0) && !prompt.trim());
+  const launchDisabled = busy || (!canvasRequest.current && (!snapshot.project || !currentContext
+    || (subagent && (!selectedParent || sessionModels.loading))
+    || !selectedHarnessAvailable || hasUnavailableSkill || ((subagent || selectedSkills.length > 0) && !prompt.trim())));
   const launchDisabledReason = busy ? '' : !snapshot.project ? 'Selecione um projeto para continuar.'
     : !currentContext ? 'Selecione um contexto do projeto.'
     : !selectedHarnessAvailable ? 'O CLI do provedor selecionado não foi encontrado no PATH.'
@@ -680,18 +787,19 @@ export function App() {
       </button>)}
     </div>
     <CliDiagnostics key={driver} driver={driver}/>
-    <label>TIPO DE SESSÃO</label>
+    {!canvasForm && <><label>TIPO DE SESSÃO</label>
     <div className="switch">
       <button type="button" disabled={delegateModal} className={!subagent ? 'on' : ''} onClick={() => setSubagent(false)}>Orquestrador</button>
       <button type="button" className={subagent ? 'on' : ''} onClick={() => setSubagent(true)}>Subagente</button>
-    </div>
+    </div></>}
     {subagent && <>
       <label htmlFor="parent-agent">ORQUESTRADOR</label>
-      {orchestrators.length ? <select id="parent-agent" className="session-skill" value={selectedParent?.id} disabled={busy} onChange={event => setParentId(event.target.value)}>
-        {orchestrators.map(agent => <option key={agent.id} value={agent.id}>{agent.name} · {agent.task || agent.id.slice(0, 8)}</option>)}
+      {launchParents.length ? <select id="parent-agent" className="session-skill" value={selectedParent?.id ?? ''} disabled={busy || Boolean(canvasForm?.parent)} onChange={event => setParentId(event.target.value)}>
+        {canvasForm && <option value="">Selecione um orquestrador</option>}
+        {launchParents.map(agent => <option key={agent.id} value={agent.id}>{agent.name} · {agent.task || agent.id.slice(0, 8)}</option>)}
       </select> : <p className="hint">Abra um orquestrador neste contexto para criar um subagente.</p>}
     </>}
-    {!subagent && <div className="orchestrator-mode-box">
+    {!subagent && canvasForm?.kind !== 'terminal' && <div className="orchestrator-mode-box">
       <label className="orchestrator-mode">
         <span className="orchestrator-mode-label">Orquestrador integrado</span>
         <input type="checkbox" checked={integrated} disabled={busy} onChange={event => setIntegrated(event.target.checked)}/>
@@ -767,7 +875,7 @@ export function App() {
     </details>
     {sessionModels.fields(busy)}
     <button className="primary" aria-busy={busy} disabled={launchDisabled} onClick={launch}>
-      {busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? (subagent ? 'Aguardando início...' : 'Iniciando...') : subagent ? 'Lançar subagente' : 'Abrir orquestrador'}
+      {busy ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {busy ? (subagent ? 'Aguardando início...' : 'Iniciando...') : canvasRequest.current ? 'Consultar lançamento' : subagent ? 'Lançar subagente' : canvasForm?.kind === 'terminal' ? 'Abrir terminal' : 'Abrir orquestrador'}
     </button>
     {launchDisabledReason && <p className="launch-blocked-hint" role="status">{launchDisabledReason}</p>}
   </section>;
@@ -780,7 +888,7 @@ export function App() {
       {id === 'skills' && <small>{snapshot.skills.length}</small>}
     </button>)}
   </nav><SidebarUpdateFooter updater={updater}/></aside>
-  <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'mcp' ? 'MCP' : page === 'workflows' ? 'WORKFLOWS' : page === 'telegram' ? 'TELEGRAM' : page === 'telemetry' ? 'TELEMETRIA' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
+  <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'canvas' ? 'CANVAS' : page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'mcp' ? 'MCP' : page === 'workflows' ? 'WORKFLOWS' : page === 'telegram' ? 'TELEGRAM' : page === 'telemetry' ? 'TELEMETRIA' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
   <UpdateBanner updater={updater}/>
   <div className={'workspace-panes' + (showCanvas ? ' canvas-mode' : '')}><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project} openRequest={codeRequest}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'mcp' ? 'Servidores MCP' : page === 'workflows' ? 'Workflows' : page === 'telegram' ? 'Controle remoto via Telegram' : page === 'telemetry' ? 'Telemetria e armazenamento' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'mcp' ? 'Cadastre, teste e sincronize servidores MCP automaticamente entre Claude Code, Codex e Antigravity.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : page === 'telegram' ? 'Opere suas sessões, provedores, aprovações e git status pelo celular.' : page === 'telemetry' ? 'Acompanhe o consumo de memória da máquina, uso por provedor, espaço em disco e localização das pastas do aplicativo.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions">{worktreeInspection?.available && <button className="context-action" onClick={() => setWorktreesModal(true)}><GitBranch size={15}/> Worktrees</button>}<button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
   {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
@@ -844,11 +952,26 @@ export function App() {
   </div>{page === 'memory' && <MemoryLibrary key={snapshot.project ?? ''} project={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} memory={contexts.memory} loading={contexts.loading}/>}
   {page === 'workspace' || page === 'memory' ? null : page === 'skills' ? <><GithubSkillsImport disabled={busy} onImport={async repository => { const result = await window.arsenal.importGithubSkills(repository); setSnapshot(result.snapshot); return result; }} />{snapshot.skills.length === 0 ? <EmptyState title="Nenhuma skill disponível">Importe skills do GitHub para usá-las na próxima sessão.</EmptyState> : <div className="cards">{snapshot.skills.map(s => <article className="panel skill" key={`${s.scope}:${s.id}`}><div className="skill-top"><div className="icon-box"><Blocks size={18}/></div><span className="badge">{s.scope}</span></div><h3>{s.name}</h3><p>{s.description || 'Skill local disponível neste workspace.'}</p><div className="skill-meta">{s.category} <span>·</span> {s.repository ?? s.id}</div>{s.usable ? <button className="skill-apply" disabled={busy} onClick={() => useSkill(s)}>Usar em uma sessão</button> : <p className="skill-unavailable">Sem instruções para sessão</p>}</article>)}</div>}</> : null}
   </div></div>
-  {showCanvas && current && currentCanvasGroup && <div className="canvas-workspace">
+  {showCanvas && <div className="canvas-workspace">
     {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
-    <AgentCanvas group={currentCanvasGroup} currentId={current.id} closing={closing} activity={activity}
-      chatTarget={setCanvasChatTarget} closeButton={canvasCloseButton} close={() => changeCanvasView(false)}
-      select={(id, card) => void openCanvasConversation(id, card)}/>
+    {canvasNotice && <div className="notice" role="status">{canvasNotice}</div>}
+    {snapshot.project ? <AgentCanvas key={JSON.stringify([snapshot.project, contexts.selected, canvasView])}
+      project={snapshot.project} context={contexts.selected} contexts={contexts.groups} loading={contexts.loading}
+      projectPicker={<select className="session-skill agent-canvas-project" aria-label="Projeto do Canvas"
+        value={snapshot.project} disabled={busy} onChange={event => {
+          const directory = event.currentTarget.value;
+          void updateProjects(() => window.arsenal.selectProject(directory));
+        }}>
+        {snapshot.projects.map(item => <option key={item.directory} value={item.directory} disabled={!item.available}>{projectName(item.directory)}</option>)}
+      </select>}
+      groups={canvasGroups} sessions={confirmedCanvasSessions} visible={canvasVisible} hiddenCount={hiddenCanvasIds.size}
+      view={canvasView} selected={canvasSelected} chat={canvasConversation} revision={canvasRevision}
+      pending={canvasPending?.project === snapshot.project && canvasPending.context === contexts.selected && canvasPending.view === canvasView ? canvasPending : undefined}
+      activity={activity} closing={closing} selectContext={selectContext} selectView={setCanvasView}
+      select={selectCanvasSession} openChat={id => { selectCanvasSession(id); setCanvasConversation(true); }}
+      closeChat={() => setCanvasConversation(false)} chatTarget={setCanvasChatTarget} terminalTarget={mountCanvasTerminal}
+      launch={openCanvasLaunch} openHidden={() => setHiddenModal(true)} hide={session => void hideCanvasNode(session)} stop={setPendingClose}/>
+      : <ProjectRequired/>}
   </div>}
   {snapshot.project && <WorktreesManagerModal project={snapshot.project} open={worktreesModal} onClose={() => setWorktreesModal(false)}/>}
   {pendingDelete?.session.project === snapshot.project && pendingDelete && (() => {
@@ -878,10 +1001,22 @@ export function App() {
     </ConfirmDialog>;
   })()}
   <TerminalLayout collapsed={terminalCollapsed} onCollapsedChange={setTerminalCollapsed} onError={setError}
-    embedded={showCanvas} embeddedTarget={canvasChatTarget}
-    toolbarAction={page === 'workspace' && currentCanvasScope && <button ref={canvasEntryButton} type="button"
-      className="context-action" onClick={() => changeCanvasView(true)}><Network size={15} aria-hidden="true"/> Canvas</button>}>{host => (
+    embedded={showCanvas} embeddedTarget={canvasChatTarget}>{host => (
   <section className="terminal-panel">
+    {canvasResumeFallback && <ConfirmDialog title="Worktree indisponível" confirm="Usar pasta do projeto"
+      destructive={false} onCancel={() => setCanvasResumeFallback(undefined)}
+      onConfirm={() => {
+        const { session, fresh, integrated: reopenIntegrated } = canvasResumeFallback;
+        setCanvasResumeFallback(undefined);
+        void resume(session, fresh, reopenIntegrated, true);
+      }}>
+      A pasta da worktree desta sessão está indisponível. Use a raiz do projeto para continuar.
+    </ConfirmDialog>}
+    {canvasForm && <Modal title={canvasForm.kind === 'terminal' ? 'Novo terminal' : canvasForm.kind === 'orchestrator' ? 'Novo orquestrador' : 'Novo subagente'}
+      className="delegate-dialog" onClose={() => setCanvasForm(undefined)} host={document}>
+      {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
+      {launchForm}
+    </Modal>}
     {current && handoffDraft?.id === current.id && createPortal(<div className="delegate-backdrop">
       <div className="delegate-dialog" role="dialog" aria-modal="true" aria-label="Editar repasse da sessão">
         <HandoffEditor key={current.id} project={current.project} contextId={current.contextId} id={current.id}
@@ -910,10 +1045,11 @@ export function App() {
         {current && !current.archived && !current.integrated && current.mode === 'interactive' && current.driver && <button
           disabled={busy || closing.includes(current.id)} onClick={() => setPendingMigration(current)}>Abrir no modo integrado</button>}
         {current?.archived && current.mode === 'interactive' && current.driver && <>
-          {(current.nativeResume || (current.driver === 'codex' && !current.integrated)) && <button disabled={busy} onClick={() => void resume(current, false)}>
+          {(current.nativeResume || (!showCanvas && current.driver === 'codex' && !current.integrated)) && <button disabled={busy} onClick={() => void resume(current, false)}>
             {current.nativeResume ? 'Retomar conversa' : 'Escolher conversa no Codex'}
           </button>}
-          {!current.integrated && <button disabled={busy} onClick={() => setPendingMigration(current)}>Retomar integrado</button>}
+          {!current.integrated && !showCanvas && <button disabled={busy} onClick={() => setPendingMigration(current)}>Retomar integrado</button>}
+          {showCanvas && !current.nativeResume && <span className="hint">Histórico nativo indisponível para retomada.</span>}
           <button disabled={busy} onClick={() => void resume(current, true)}>Reabrir com memória</button>
         </>}
         {current?.archived && current.mode === 'background-subagent' && !current.workflowChild && current.driver && current.exitCode !== 0 && <>
@@ -929,13 +1065,13 @@ export function App() {
       openHidden={() => setHiddenModal(true)}/>}
     <HiddenSessionsDialog sessions={hiddenSessions} host={host.body.ownerDocument} closing={closing} busy={busy}
       open={hiddenModal} onClose={() => setHiddenModal(false)}
-      onRestore={id => void openFromHistory(id)}
+      onRestore={id => showCanvas ? restoreCanvasNode(id) : void openFromHistory(id)}
       onRestoreAll={ids => void restoreHiddenSessions(ids)}
       onDelete={requestDelete}
       onDeleteArchived={(targets, targetHost) => setPendingPurge({ sessions: targets, host: targetHost })}/>
     {pendingClose?.project === snapshot.project && pendingClose && <ConfirmDialog host={host}
       title="Encerrar sessão?" confirm="Encerrar sessão" onCancel={() => setPendingClose(undefined)}
-      onConfirm={() => { setPendingClose(undefined); void closeSession(pendingClose); }}>
+      onConfirm={() => { setPendingClose(undefined); void closeSession(pendingClose, !showCanvas); }}>
       A execução de {pendingClose.name} será interrompida.
       {(activity[pendingClose.id]?.queued ?? 0) > 0 && ' Há itens aguardando execução na fila.'}
     </ConfirmDialog>}
@@ -960,12 +1096,18 @@ export function App() {
     {current && !current.archived && notices[current.id] && <div className="notice"><ShieldCheck size={15}/>Confira a possível solicitação de permissão no terminal.<button aria-label="Dispensar aviso" onClick={() => setNotices(previous => ({ ...previous, [current.id]: false }))}><X size={14}/></button></div>}
     {hasTerminalUsage && <TerminalUsage total={chat?.conversation?.usage?.total}/>}
     <div className={'terminal-body' + (hasConversation ? ' has-conversation' : '')}>
-      {sessions.map(session => <Terminal key={session.terminalKey ?? session.id} session={session} active={rawVisible && !current?.archived && session.id === current?.id} host={host}/>)}
+      {sessions.map(session => <DockedTerminal key={session.terminalKey ?? session.id} session={session}
+        target={showCanvas ? canvasTargets[session.id] : undefined} canvas={showCanvas}
+        active={!showCanvas && rawVisible && !current?.archived && session.id === current?.id} host={host}/>)}
       {current?.archived && rawVisible && <ArchivedOutput key={current.id} session={current}/>}
-      {current && hasConversation && <OrchestratorView key={'conversation-' + (current.terminalKey ?? current.id)} session={current}
+      {current && hasConversation && (!showCanvas || canvasConversation) && <OrchestratorView key={'conversation-' + (current.terminalKey ?? current.id)} session={current}
         hasComposer={hasComposer}
         prepareHandoff={text => setHandoffDraft({ id: current.id, text })}
-        conversation={chat?.conversation} error={chat?.error} raw={rawVisible} showRaw={value => setRawConversation(value ? current.id : '')}
+        conversation={chat?.conversation} error={chat?.error} raw={rawVisible} showRaw={value => {
+          if (showCanvas && value && !current.archived) {
+            canvasTargets[current.id]?.querySelector<HTMLElement>('.xterm-helper-textarea')?.focus({ preventScroll: true });
+          } else setRawConversation(value ? current.id : '');
+        }}
         panel={chatPanel?.id === current.id ? chatPanel.panel : undefined} closePanel={() => setChatPanel(undefined)}
         onOpenWorkflowVisual={() => setWorkflowModal({ sessionId: current.id })}
         onOpenCodeFile={openCodeFile}
@@ -1002,7 +1144,7 @@ export function App() {
     </div>
     {current?.archived && current.mode === 'background-subagent' && current.exitCode !== 0 && !orchestrators.some(agent => agent.id === current.parentId)
       && <div className="terminal-footer">Reabra o orquestrador original para retomar este subagente.</div>}
-    {current?.mode === 'interactive' && !current.archived && current.exitCode === undefined && (current.integrated
+    {current?.mode === 'interactive' && !current.archived && current.exitCode === undefined && (!showCanvas || canvasConversation) && (current.integrated
       ? <OrchestratorComposer key={current.id} session={current} conversation={chat?.conversation} draft={draft}
         modelOpen={chatPanel?.id === current.id && chatPanel.panel === 'model'} closePanel={() => setChatPanel(undefined)}
         updateDraft={update => updateDraft(current.id, update)} delegate={task => openDelegate(current.id, task)}

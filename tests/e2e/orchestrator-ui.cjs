@@ -337,17 +337,23 @@ async function verifyChatHistory(app, task) {
   try {
     const first = await open();
     const { app, main } = first;
-    const clickPage = index => app.run(`document.querySelectorAll('.sidebar nav button')[${index}].click()`);
-    for (const [index, label] of ['Central de agentes', 'Código', 'Memórias', 'Especificações', 'Skills', 'Workflows'].entries()) {
-      await clickPage(index);
+    const clickPage = label => app.run(`Array.from(document.querySelectorAll('.sidebar nav button'))
+      .find(button => button.textContent.replace(/[0-9]+$/, '').trim() === ${JSON.stringify(label)}).click()`);
+    for (const [index, label] of ['Central de agentes', 'Código', 'Memórias', 'Especificações', 'Skills', 'Workflows', 'Canvas'].entries()) {
+      await clickPage(label);
       assert.deepEqual(await app.run(`Array.from(document.querySelectorAll('.sidebar nav [aria-current="page"]'))
         .map(button => button.textContent.replace(/[0-9]+$/, '').trim())`), [label]);
       if (index < 4) {
         assert.equal(await app.run("document.querySelector('.content .ui-empty h2').textContent"), 'Selecione um projeto');
       }
+      if (label === 'Workflows') {
+        assert.equal(await app.run("document.querySelector('.workflow-editor .ui-empty h2').textContent"), 'Nenhum workflow salvo');
+      }
+      if (label === 'Canvas') {
+        assert.equal(await app.run("document.querySelector('.canvas-workspace .ui-empty h2').textContent"), 'Selecione um projeto');
+      }
     }
-    assert.equal(await app.run("document.querySelector('.workflow-editor .ui-empty h2').textContent"), 'Nenhum workflow salvo');
-    await clickPage(0);
+    await clickPage('Central de agentes');
     if (!windows) {
     await app.run('Array.from(document.querySelectorAll("nav button")).find(button => button.textContent.includes("Skills")).click()');
     await app.run(`(() => {
@@ -405,14 +411,14 @@ async function verifyChatHistory(app, task) {
         const style = getComputedStyle(button);
         return [style.backgroundColor, style.borderColor, style.borderRadius, style.padding];
       })()`);
-      await clickPage(2);
+      await clickPage('Memórias');
       await waitFor(() => app.run("Boolean(document.querySelector('.specs .ui-selector'))"));
       const pressedStyle = await selectorStyle('.specs .ui-selector', true);
       const unpressedStyle = await selectorStyle('.specs .ui-selector', false);
       assert.notDeepEqual(pressedStyle, unpressedStyle);
       await app.run("document.querySelector('.specs .ui-selector button[aria-pressed=false]').click()");
       assert.equal(await app.run("document.querySelector('.spec pre').textContent"), 'proposal.md');
-      await clickPage(1);
+      await clickPage('Código');
       await waitFor(() => app.run("Boolean(document.querySelector('.memory-content .ui-selector'))"));
       assert.deepEqual(await selectorStyle('.memory-content .ui-selector', true), pressedStyle);
       assert.deepEqual(await selectorStyle('.memory-content .ui-selector', false), unpressedStyle);
@@ -431,7 +437,7 @@ async function verifyChatHistory(app, task) {
       await app.run("document.querySelector('dialog[open] .ui-danger').click()");
       await waitFor(() => app.run("document.querySelector('.memory-manager .ui-empty h2')?.textContent === 'Lixeira vazia'"));
 
-      await clickPage(3);
+      await clickPage('Especificações');
       await fill('#github-skills-repo', 'invalid');
       await app.run("document.querySelector('.github-skills-import button[type=submit]').click()");
       await waitFor(() => app.run("Boolean(document.querySelector('.github-skills-import .ui-error [role=alert]'))"));
@@ -442,7 +448,7 @@ async function verifyChatHistory(app, task) {
       await app.run("document.querySelector('.content .ui-error button[aria-label=\"Fechar aviso\"]').click()");
       assert(await app.run("!document.querySelector('.content > .ui-error')"));
 
-      await clickPage(4);
+      await clickPage('Skills');
       await app.run("document.querySelector('.workflow-editor .ui-empty button').click()");
       await fill('.workflow-editor input', 'Workflow de teste');
       await fill('.workflow-inspector input', 'Etapa de teste');
@@ -454,7 +460,7 @@ async function verifyChatHistory(app, task) {
       await app.run("document.querySelector('dialog[open] .ui-danger').click()");
       await waitFor(() => app.run("document.querySelector('.workflow-editor .ui-empty h2')?.textContent === 'Nenhum workflow salvo'"));
 
-      await clickPage(0);
+      await clickPage('Central de agentes');
       for (const provider of ['claude', 'codex']) {
         await chooseHarness(provider);
         await fill('#session-task', 'Teste de interface ' + provider);
