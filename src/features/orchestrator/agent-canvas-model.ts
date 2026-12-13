@@ -1,12 +1,13 @@
 import { sessionStatus, sessionStatusTone, type AgentSession, type SessionGroup } from './agents';
 import type { Conversation, ConversationPreview, SessionActivity } from './orchestrator';
+import { canvasBounds, fitAreaMembers, moveCanvasArea, normalizeCanvasAreas, type CanvasArea } from './canvas-area-model';
 
 export type CanvasPoint = { x: number; y: number };
 export type CanvasRect = CanvasPoint & { width: number; height: number };
 export type CanvasCamera = CanvasPoint & { zoom: number };
-export type CanvasLayout = { camera: CanvasCamera; nodes: Record<string, CanvasRect> };
+export type CanvasLayout = { camera: CanvasCamera; nodes: Record<string, CanvasRect>; areas?: CanvasArea[] };
 export type CanvasLaunchKind = 'terminal' | 'orchestrator' | 'subagent';
-export type CanvasOrigin = { project: string; context: string; view: string; kind: CanvasLaunchKind; point?: CanvasPoint; parent?: string };
+export type CanvasOrigin = { project: string; context: string; view: string; kind: CanvasLaunchKind; point?: CanvasPoint; parent?: string; areaId?: string };
 export const canvasId = (session: AgentSession) => session.canvasId ?? session.id;
 
 export function canvasHasChat(session: Pick<AgentSession, 'integrated' | 'mode'>) {
@@ -82,7 +83,11 @@ export function readCanvasLayout(project: string, context: string, view: string)
   try {
     const saved: CanvasLayout = JSON.parse(localStorage.getItem(keyFor(project, context, view)) ?? 'null');
     if (saved && Number.isFinite(saved.camera?.x) && Number.isFinite(saved.camera?.y)
-      && Number.isFinite(saved.camera?.zoom) && saved.camera.zoom > 0 && saved.nodes) return saved;
+      && Number.isFinite(saved.camera?.zoom) && saved.camera.zoom > 0 && saved.nodes) {
+      return view === 'all' && saved.areas !== undefined
+        ? { ...saved, areas: normalizeCanvasAreas(saved.areas).map(area => fitAreaMembers(area, saved.nodes)) }
+        : { camera: saved.camera, nodes: saved.nodes };
+    }
   } catch { /* A missing preference starts with an empty layout. */ }
   return { camera: defaultCamera, nodes: {} };
 }
@@ -101,7 +106,7 @@ export function placeCanvasNode(layout: CanvasLayout, id: string, point?: Canvas
   let x = point?.x ?? 0;
   let y = point?.y ?? 0;
   if (!point) {
-    const existing = Object.values(layout.nodes);
+    const existing = [...Object.values(layout.nodes), ...(layout.areas ?? []).map(area => area.rect)];
     let index = 0;
     while (existing.some(node => x < node.x + node.width + 16 && x + initialSize.width + 16 > node.x
       && y < node.y + node.height + 16 && y + initialSize.height + 16 > node.y)) {
@@ -110,11 +115,14 @@ export function placeCanvasNode(layout: CanvasLayout, id: string, point?: Canvas
       y = Math.floor(index / 3) * 317;
     }
   }
-  return { ...layout, nodes: { ...layout.nodes, [id]: { x, y, ...initialSize } } };
+  const nodes = { ...layout.nodes, [id]: { x, y, ...initialSize } };
+  const owner = layout.areas?.find(area => area.members.includes(id));
+  return owner ? { ...layout, nodes, areas: layout.areas?.map(area => area === owner ? fitAreaMembers(area, nodes) : area) }
+    : { ...layout, nodes };
 }
 
 export function zoomCanvas(camera: CanvasCamera, point: CanvasPoint, scale: number): CanvasCamera {
-  const zoom = Math.max(0.15, Math.min(2, scale));
+  const zoom = Math.max(Math.min(0.15, camera.zoom), Math.min(2, scale));
   return { x: point.x - (point.x - camera.x) * zoom / camera.zoom,
     y: point.y - (point.y - camera.y) * zoom / camera.zoom, zoom };
 }
@@ -185,6 +193,27 @@ export function canvasCurve(a: CanvasRect, b: CanvasRect) {
 
 // Keep each delegation tree together, preserving custom card sizes and hidden nodes.
 export function arrangeCanvas(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[]) {
+  if (layout.areas?.length) {
+    const grouped = new Set(layout.areas.flatMap(area => area.members));
+    let next: CanvasLayout = arrangeCanvas({ ...layout, areas: undefined },
+      visible.filter(session => !grouped.has(canvasId(session))), sessions);
+    next.areas = layout.areas;
+    const loose = canvasBounds(visible.filter(session => !grouped.has(canvasId(session)))
+      .flatMap(session => next.nodes[canvasId(session)] ?? []));
+    let y = loose ? loose.y + loose.height + 64 : 0;
+    const columns = Math.ceil(Math.sqrt(layout.areas.length));
+    for (let index = 0; index < layout.areas.length; index += columns) {
+      let x = 0;
+      let height = 0;
+      for (const area of layout.areas.slice(index, index + columns)) {
+        next = moveCanvasArea(next, area, x - area.rect.x, y - area.rect.y);
+        x += area.rect.width + 64;
+        height = Math.max(height, area.rect.height);
+      }
+      y += height + 64;
+    }
+    return next;
+  }
   const nodes = { ...layout.nodes };
   const links = canvasLinks(visible, sessions);
   const children = new Set(links.map(link => link.child));
@@ -215,4 +244,23 @@ export function arrangeCanvas(layout: CanvasLayout, visible: AgentSession[], ses
     y += height + 48;
   }
   return { ...layout, nodes };
+}
+
+export function arrangeAreaSessions(layout: CanvasLayout, area: CanvasArea, sessions: AgentSession[]) {
+  const members = new Set(area.members);
+  const entries = sessions.filter(session => members.has(canvasId(session)));
+  const memberNodes = area.members.filter(id => layout.nodes[id]);
+  const arranged = arrangeCanvas({ ...layout, areas: undefined }, entries, sessions);
+  const nodes = { ...arranged.nodes };
+  const arrangedIds = new Set(entries.map(canvasId));
+  let bottom = 0;
+  for (const id of memberNodes.filter(id => arrangedIds.has(id))) {
+    bottom = Math.max(bottom, nodes[id].y + nodes[id].height + 24);
+    nodes[id] = { ...nodes[id], x: nodes[id].x + area.rect.x + 24, y: nodes[id].y + area.rect.y + 48 };
+  }
+  for (const id of memberNodes.filter(id => !arrangedIds.has(id))) {
+    nodes[id] = { ...nodes[id], x: area.rect.x + 24, y: bottom + area.rect.y + 48 };
+    bottom += nodes[id].height + 24;
+  }
+  return { ...layout, nodes, areas: layout.areas?.map(entry => entry === area ? fitAreaMembers(area, nodes) : entry) };
 }

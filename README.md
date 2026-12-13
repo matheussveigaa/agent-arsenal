@@ -82,6 +82,10 @@ Em **Gerenciar memória**, você pode zerar o contexto mantendo o grupo, excluir
 
 ## Orquestração
 
+No **Canvas → Todas as instâncias**, selecione cartões com Ctrl ou Shift e pressione **Ctrl+G** para criar uma área. Use **+** em **Áreas** ou o menu do quadro para criar uma área vazia. Arraste o cabeçalho para mover o conjunto e solte cartões sobre outra área, no quadro ou no painel lateral, para transferi-los. **Ctrl+Shift+G** desagrupa e **Ctrl+Z** desfaz a última alteração do layout.
+
+O painel **Áreas** permite buscar áreas e sessões. Clique no nome para enquadrar a área ou expanda a lista para centralizar uma sessão. As áreas ficam salvas por projeto e contexto, incluindo as sessões ocultas.
+
 Na aba **Conversa** do orquestrador integrado ou de um subagente, use **Mensagens anteriores** para consultar as páginas do histórico salvo. **Voltar à conversa recente** retorna às mensagens mais novas. A navegação também está disponível ao selecionar uma sessão arquivada na árvore do contexto.
 
 Abra uma sessão **Orquestrador** na Central de agentes e use **Novo subagente** na árvore do contexto. Escolha Claude Code, Codex ou Antigravity para a tarefa delegada. O Agent Arsenal inicia o processo diretamente e registra o vínculo. O subagente recebe a tarefa, um resumo curto do projeto e do contexto e o repasse do orquestrador quando houver. O terminal do subagente exibe a saída sem entrada interativa.

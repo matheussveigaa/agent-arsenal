@@ -283,6 +283,7 @@ if (args.includes('-p')) {
           if (approvalRemaining > 0) askApproval(approvalCommand);
           else {
             approvalMulti = false;
+            if (/^write handoff-test-[a-z0-9-]+\.txt$/.test(approvalCommand)) fs.writeFileSync(approvalCommand.slice(6), 'approved');
             complete(request, 'Permission granted');
           }
         }

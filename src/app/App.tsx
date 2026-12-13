@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, ChevronRight, Circle, Code2, Cpu, FileText, FolderOpen, GitBranch, GitFork, Layers3, Network, Plug, Plus, Search, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, RenameSessionDialog, sessionTitle, type AgentSession as Session } from '../features/orchestrator/agents';
 import { AgentCanvas } from '../features/orchestrator/agent-canvas';
+import { nextAreaPoint, transferAreaMembers, type AreaRequest } from '../features/orchestrator/canvas-area-model';
 import { canDelegateFromCanvas, canvasFolders, canvasHasChat, canvasId, canvasSessionInView, canvasSessions, placeCanvasNode, readCanvasLayout, writeCanvasLayout,
   type CanvasLaunchKind, type CanvasOrigin, type CanvasPoint } from '../features/orchestrator/agent-canvas-model';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
@@ -107,6 +108,7 @@ export function App() {
   const subagent = canvasForm ? canvasForm.kind === 'subagent' : workspaceSubagent;
   const [canvasPending, setCanvasPending] = useState<CanvasOrigin & { id: string; starting: boolean }>();
   const [canvasReveal, setCanvasReveal] = useState<{ id: string; launch?: boolean; chat?: boolean }>();
+  const [canvasAreaRequest, setCanvasAreaRequest] = useState<AreaRequest>();
   const [canvasRevision, setCanvasRevision] = useState(0);
   const [canvasNotice, setCanvasNotice] = useState('');
   const [canvasResumeFallback, setCanvasResumeFallback] = useState<{ session: Session; fresh: boolean; integrated: boolean }>();
@@ -441,8 +443,14 @@ export function App() {
         const destination = origin.view === 'all' || (origin.view === 'terminals' && session.canvasRole === 'terminal')
           || session.parentId === origin.view ? origin.view : 'all';
         const layout = readCanvasLayout(origin.project, origin.context, destination);
-        const placed = writeCanvasLayout(origin.project, origin.context, destination, placeCanvasNode(layout, canvasId(session), origin.point));
-        setCanvasRevision(value => value + 1);
+        const area = layout.areas?.find(entry => entry.id === origin.areaId);
+        const id = canvasId(session);
+        const positioned = placeCanvasNode(layout, id, area && !area.members.includes(id)
+          ? nextAreaPoint(layout, area) : area ? undefined : origin.point);
+        const placed = writeCanvasLayout(origin.project, origin.context, destination,
+          area ? transferAreaMembers(positioned, [id], area.id) : positioned);
+        if (canvasLocation.current.project === origin.project && canvasLocation.current.context === origin.context
+          && (canvasLocation.current.view === destination || destination === 'all')) setCanvasRevision(value => value + 1);
         if (stays) {
           setCanvasView(destination);
           const chat = canvasHasChat(session);
@@ -586,6 +594,7 @@ export function App() {
       setCanvasView('all');
       setCanvasSelection('');
       setCanvasReveal(undefined);
+      setCanvasAreaRequest(undefined);
       setCanvasChats(new Map());
     } else if (canvasSelection && !canvasSelected && !contexts.loading) {
       setCanvasSelection('');
@@ -596,14 +605,14 @@ export function App() {
   }, [page, snapshot.project, contexts.selected, contexts.loading, canvasView, canvasSelection, canvasSelected,
     deletedSessions, canvasGroups]);
 
-  function openCanvasLaunch(point?: CanvasPoint, parent?: string, task = '') {
+  function openCanvasLaunch(point?: CanvasPoint, parent?: string, task = '', areaId?: string) {
     if (!snapshot.project || canvasLaunching.current) return;
     if (canvasRequest.current) {
       setCanvasForm(canvasRequest.current.origin);
       return;
     }
     const fixedParent = parent ?? (canvasView !== 'all' && canvasView !== 'terminals' ? canvasView : undefined);
-    setCanvasForm({ project: snapshot.project, context: contexts.selected, view: canvasView, point,
+    setCanvasForm({ project: snapshot.project, context: contexts.selected, view: canvasView, point, areaId,
       kind: parent ? 'subagent' : 'orchestrator', parent: fixedParent });
     setParentId(fixedParent ?? '');
     setPrompt(task);
@@ -731,6 +740,25 @@ export function App() {
 
   function removeDeletedSessions(targets: Session[]) {
     const ids = new Set(targets.map(item => item.id));
+    const scopes = new Map<string, { project: string; context: string; members: string[] }>();
+    for (const session of targets) {
+      const member = canvasId(session);
+      if (contextSessions.some(entry => entry.project === session.project && entry.contextId === session.contextId
+        && canvasId(entry) === member && !ids.has(entry.id))) continue;
+      const key = JSON.stringify([session.project, session.contextId]);
+      const scope = scopes.get(key) ?? { project: session.project, context: session.contextId, members: [] };
+      scope.members.push(member);
+      scopes.set(key, scope);
+    }
+    for (const { project, context, members } of scopes.values()) {
+      const layout = readCanvasLayout(project, context, 'all');
+      if (!layout.areas?.some(area => area.members.some(member => members.includes(member)))) continue;
+      if (!writeCanvasLayout(project, context, 'all', transferAreaMembers(layout, members))) {
+        setCanvasNotice('Sessão excluída. Não foi possível atualizar a área no Canvas.');
+      } else if (canvasLocation.current.project === project && canvasLocation.current.context === context) {
+        setCanvasRevision(value => value + 1);
+      }
+    }
     setDeletedSessions(previous => new Set([...previous, ...ids]));
     setSessions(previous => previous.filter(item => !ids.has(item.id)));
     setActive(previous => ids.has(previous) ? '' : previous);
@@ -1209,6 +1237,11 @@ export function App() {
       pending={canvasPending?.project === snapshot.project && canvasPending.context === contexts.selected && canvasPending.view === canvasView ? canvasPending : undefined}
       activity={activity} closing={closing} selectContext={selectContext} selectView={setCanvasView}
       reveal={canvasReveal} onRevealed={() => setCanvasReveal(undefined)}
+      areaRequest={canvasAreaRequest} onAreaRequest={request => {
+        setCanvasReveal(undefined);
+        setCanvasAreaRequest(request);
+        setCanvasView('all');
+      }} onAreaHandled={() => setCanvasAreaRequest(undefined)}
       attentionSessions={visibleSessions}
       navigate={(session, destination, chat) => {
         setCanvasView(destination);
@@ -1219,7 +1252,8 @@ export function App() {
       select={selectCanvasSession} openChat={openCanvasConversation}
       closeChat={closeCanvasConversation} terminalTarget={mountCanvasTerminal}
       renderChat={session => renderSessionPanel(session, document, true)}
-      launch={openCanvasLaunch} openHidden={() => setHiddenModal(true)} hide={session => void hideCanvasNode(session)} stop={setPendingClose}
+      launch={(point, areaId) => openCanvasLaunch(point, undefined, '', areaId)}
+      openHidden={() => setHiddenModal(true)} hide={session => void hideCanvasNode(session)} stop={setPendingClose}
       rename={(session, host) => setRenameTarget({ session, host })} onDelete={requestDelete}/>
       : <ProjectRequired/>}
   </div>}

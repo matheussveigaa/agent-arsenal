@@ -818,7 +818,8 @@ async function verifyChatHistory(app, task) {
       await waitFor(() => app.run('!document.querySelector(".conversation-spinner")'));
       await waitFor(() => app.run('Array.from(document.querySelectorAll(".agent-children .agent-status")).filter(item => item.textContent === "Repasse respondido").length === ' + (parent === 'claude' ? 1 : 2)));
       await app.run('Array.from(document.querySelectorAll(".agent-root .agent-open")).at(-1).click()');
-      await waitFor(() => app.run('document.querySelector(".conversation-history")?.textContent.includes(' + JSON.stringify('Review delivered by '+parent) + ')'));
+      const review = 'Review result from ' + child;
+      await waitFor(() => app.run('document.querySelector(".conversation-handoff")?.textContent.includes(' + JSON.stringify(review) + ')'));
       await fill('.orchestrator-composer textarea', '');
       await pasteImage();
       assert(await app.run('!document.querySelector(".orchestrator-send").disabled'));
@@ -844,10 +845,9 @@ async function verifyChatHistory(app, task) {
       } else {
         await app.run('document.querySelector(".memory-editor button[type=button]").click()');
       }
-      const review = 'Review delivered by ' + parent;
       await app.run('Array.from(document.querySelectorAll(".conversation-message.assistant")).find(item => item.textContent.includes('
-        + JSON.stringify(review) + ')).querySelector("button").click()');
-      await waitFor(() => app.run('document.querySelector(".session-handoff-editor textarea")?.value.includes(' + JSON.stringify(review) + ')'));
+        + JSON.stringify('Manual reply from ' + parent) + ')).querySelector("button").click()');
+      await waitFor(() => app.run('document.querySelector(".session-handoff-editor textarea")?.value.includes(' + JSON.stringify('Manual reply from ' + parent) + ')'));
       const handoff = 'Repasse salvo pelo app em ' + parent;
       await fill('.session-handoff-editor textarea', handoff);
       await app.run('document.querySelector(".session-handoff-editor button").click()');
@@ -1001,10 +1001,9 @@ async function verifyChatHistory(app, task) {
       assert.equal(events.filter(event => event.name === parent && event.value === 'multi-skills-worker').length, 1);
       assert.equal(events.filter(event => event.name === parent && event.value === 'instructions-present').length, 4);
       assert.equal(events.filter(event => event.name === parent && event.value === 'approval-answered').length, 1);
-      const delivered = events.findIndex(event => event.name === parent && event.value === 'handoff');
       const finished = events.findIndex(event => event.name === parent && event.value === 'initial-done');
-      assert.ok(finished >= 0 && delivered > finished);
-      assert.equal(events.filter(event => event.name === parent && event.value === 'handoff').length, 1);
+      assert.ok(finished >= 0);
+      assert.equal(events.filter(event => event.name === parent && event.value === 'handoff').length, 0);
       const sent = events.find(event => event.name === parent && event.value.images)?.value;
       assert.ok(sent?.prompt.includes('Mensagem manual'));
       assert.equal(sent.images.length, 1);
@@ -1198,10 +1197,22 @@ async function verifyChatHistory(app, task) {
       const model = { claude: 'claude-sonnet-test', codex: 'gpt-6.2-sol', antigravity: 'gemini-pro' }[target];
       await respondToDelegation('Conferir a documentação pelo chat', 'Permitir uma vez',
         [`Modelo: ${model} (escolhido)`, 'Esforço: high (escolhido)', 'Provedor:']);
-      await waitFor(() => chatContains('Repasse de documentação recebido por ' + target));
+      await waitFor(() => chatContains('Documentação conferida por ' + target));
+      const statusReplies = () => app.run(`[...document.querySelectorAll('.conversation-message.assistant')]
+        .filter(entry => entry.textContent.includes('Subagente concluído confirmado pelo MCP')).length`);
+      const previousStatusReplies = await statusReplies();
       await fill(composer, 'chat-mcp-status-test');
       await sendChat();
-      await waitFor(() => chatContains('Subagente concluído confirmado pelo MCP'));
+      await waitFor(async () => (await statusReplies()) === previousStatusReplies + 1
+        && await app.run('!document.querySelector(".orchestrator-stop")'));
+      const filename = `handoff-test-${target}-${original.id}.txt`;
+      const targetFile = path.join(original.worktree?.path ?? alpha, filename);
+      await assert.rejects(fs.access(targetFile), { code: 'ENOENT' });
+      const command = 'write ' + filename;
+      await fill(composer, 'approval-test ' + JSON.stringify({ command }));
+      await sendChat();
+      await respondToDelegation(command, 'Permitir uma vez');
+      await waitFor(async () => (await fs.readFile(targetFile, 'utf8')) === 'approved');
       if (target === 'codex') {
         for (const [action, button] of [['decline', 'Negar'], ['accept', 'Permitir uma vez']]) {
           await fill(composer, 'codex-mcp-approval-test ' + action);
@@ -1637,6 +1648,9 @@ async function verifyChatHistory(app, task) {
       const identity = `${JSON.stringify(alpha)}, 'geral', '${id}'`;
       const chat = await connection.run(`window.arsenal.readConversation(${identity})`);
       assert(chat.entries.some(entry => entry.text === 'Trabalho retomado por ' + driver));
+      for (const source of [driver, 'antigravity']) {
+        assert(chat.entries.some(entry => entry.kind === 'handoff' && entry.text.includes('Documentação conferida por ' + source)));
+      }
       const resumed = await connection.run(`window.arsenal.resumeAgent({ project: ${JSON.stringify(alpha)}, contextId: 'geral', id: '${id}', fresh: false })`);
       assert.equal(resumed.driver, driver);
       await connection.run(`window.arsenal.sendPrompt('${id}', 'Retomar trabalho após reiniciar')`);
