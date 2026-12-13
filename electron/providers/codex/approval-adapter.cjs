@@ -1,13 +1,17 @@
 const { codexInitializeRequest } = require('../models.cjs');
 const { codexLimits } = require('../usage.cjs');
 const { promptsOf, fileChanges, showFileChange } = require('../helpers.cjs');
+const { legacyPermissionRecovery } = require('./permission-recovery.cjs');
 
-function codexApprovalAdapter({ cwd, configuration, nativeId, prompt, images = [], bootstrap, reportOnlyArgs }) {
+function codexApprovalAdapter({ cwd, configuration, nativeId, prompt, images = [], bootstrap }) {
   let threadId;
   let turnId;
   const items = new Map();
+  const resume = (io, permissions = {}) => io.send({ id: 2, method: bootstrap ? 'thread/fork' : 'thread/resume', params: {
+    threadId: nativeId, cwd, model: configuration.model, excludeTurns: true, ...permissions,
+  } });
   return {
-    args: bootstrap ? reportOnlyArgs(['app-server']) : ['app-server'],
+    args: [...(configuration.effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(configuration.effort)] : []), 'app-server'],
     start(io) {
       const request = codexInitializeRequest();
       // Codex exposes additional per-command sandbox permissions only with this capability.
@@ -85,15 +89,30 @@ function codexApprovalAdapter({ cwd, configuration, nativeId, prompt, images = [
           }
         }
         else io.send({ id, error: { code: -32601, message: 'Solicitação não suportada.' } });
+      } else if (id === 'inspect-resume' && !method) {
+        void legacyPermissionRecovery(result?.thread?.path, nativeId).then(recovery => {
+          if (recovery && 'useConfiguredDefaults' in recovery) {
+            io.send({ id: 'read-defaults', method: 'thread/start', params: { cwd, ephemeral: true } });
+          } else resume(io, recovery);
+        });
+      } else if (id === 'read-defaults' && !method) {
+        const { approvalPolicy, approvalsReviewer, activePermissionProfile, sandbox } = result ?? {};
+        const sandboxMode = { readOnly: 'read-only', workspaceWrite: 'workspace-write', dangerFullAccess: 'danger-full-access' }[sandbox?.type];
+        if (error || approvalPolicy === undefined || (!activePermissionProfile?.id && !sandboxMode)) {
+          io.output('Não foi possível recuperar as permissões configuradas do Codex.', 'error');
+          io.finish(1);
+        } else {
+          resume(io, { approvalPolicy, approvalsReviewer,
+            ...(activePermissionProfile?.id ? { permissions: activePermissionProfile.id } : { sandbox: sandboxMode }),
+          });
+        }
       } else if (error && !method) {
         io.output(error.message, 'error');
         io.finish(1);
       } else if (id === 1 && result) {
         io.send({ method: 'initialized' });
-        io.send({
-          id: 2, method: nativeId ? 'thread/resume' : 'thread/start',
-          params: { cwd, model: configuration.model, ...(nativeId ? { threadId: nativeId, excludeTurns: true } : {}) },
-        });
+        if (nativeId) io.send({ id: 'inspect-resume', method: 'thread/read', params: { threadId: nativeId } });
+        else io.send({ id: 2, method: 'thread/start', params: { cwd, model: configuration.model } });
       } else if (id === 2 && result?.thread?.id) {
         threadId = result.thread.id;
         io.send({ id: 'usage-limits', method: 'account/rateLimits/read', params: { threadId } });
@@ -101,12 +120,19 @@ function codexApprovalAdapter({ cwd, configuration, nativeId, prompt, images = [
           type: 'thread.started', thread_id: threadId, model: result.model,
           effort: configuration.effort ?? result.reasoningEffort,
         });
-        io.send({
+        if (bootstrap) io.send({ id: 'seed-transfer', method: 'thread/inject_items', params: {
+          threadId, items: [{ type: 'message', role: 'user', content: [
+            { type: 'input_text', text: prompt }, ...images.map(image_url => ({ type: 'input_image', image_url })),
+          ] }],
+        } });
+        else io.send({
           id: 3, method: 'turn/start', params: {
             threadId, cwd, effort: configuration.effort,
             input: [{ type: 'text', text: prompt }, ...images.map(url => ({ type: 'image', url }))],
           },
         });
+      } else if (id === 'seed-transfer' && result) {
+        io.finish(0);
       } else if (id === 3 || (method === 'turn/started' && params.threadId === threadId)) {
         turnId = (result ?? params).turn?.id;
       } else if (params.threadId === threadId && threadId && (!params.turnId || params.turnId === turnId)) {

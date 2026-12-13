@@ -342,7 +342,7 @@ function run(prompt, resumed, images = []) {
     };
     return;
   }
-  if (prompt.includes('Verificar padrões da nova sessão')) {
+  if (prompt.includes('Verificar padrões da nova sessão') && !/^approval-test /m.test(prompt)) {
     issue(`Launch defaults: ${name} ${model} ${effort}`);
     return;
   }
@@ -358,7 +358,10 @@ function run(prompt, resumed, images = []) {
         }
         remaining -= 1;
         if (remaining > 0) askPermission();
-        else issue('Permission granted');
+        else {
+          if (/^write handoff-test-[a-z0-9-]+\.txt$/.test(command)) fs.writeFileSync(command.slice(6), 'approved');
+          issue('Permission granted');
+        }
       };
       if (rpc) {
         const params = { threadId, turnId, command, cwd: process.cwd() };
@@ -570,11 +573,23 @@ if (rpc || stream) {
         },
       });
     }
-    if (event.method === 'thread/start' || event.method === 'thread/resume') {
+    if (event.method === 'thread/read') send({ id: event.id, result: { thread: { id: event.params.threadId } } });
+    if (['thread/start', 'thread/resume', 'thread/fork'].includes(event.method)) {
       model = event.params.model;
       if (model === switchedModel) threadId = switchedId;
-      resumed = event.params.threadId === threadId;
+      resumed = event.method === 'thread/resume' && event.params.threadId === threadId;
       send({ id: event.id, result: { thread: { id: threadId }, model: resolvedModel(), reasoningEffort: 'medium' } });
+    }
+    if (event.method === 'thread/inject_items') {
+      effort = JSON.parse(args.find(arg => arg.startsWith('model_reasoning_effort='))?.split('=')[1] ?? 'null');
+      const [{ text: prompt }, ...attachments] = event.params.items[0].content;
+      const images = attachments.map(({ image_url: url }) => ({ type: 'image', url }));
+      const providerSwitch = prompt.includes('provider-switch-work: ');
+      append(providerSwitch ? { providerSwitch, prompt, images, resumed, model, threadId }
+        : { transfer: true, prompt, images, resumed, model, effort, threadId });
+      if (model === 'unavailable-model' || (providerSwitch && fs.existsSync(path.join(__dirname, 'fail-provider-switch')))) {
+        send({ id: event.id, error: { code: -32600, message: 'Transferência indisponível' } });
+      } else send({ id: event.id, result: {} });
     }
     if (event.method === 'turn/start') {
       effort = event.params.effort;

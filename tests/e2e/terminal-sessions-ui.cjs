@@ -120,6 +120,13 @@ const { pause, waitFor, client } = require('./helpers.cjs');
     await waitFor(async () => Boolean(JSON.parse(await fs.readFile(path.join(profile, 'projects.json'), 'utf8')).projects.find(item => item.directory === alpha).agentId));
     const context = await app.run(`window.arsenal.readContext(${JSON.stringify(alpha)}, 'geral')`);
     const worker = context.agents.find(agent => agent.task === 'Liste os arquivos do README');
+    const parent = `${JSON.stringify(alpha)}, 'geral', ${JSON.stringify(worker.parentId)}`;
+    const persistedReport = browser => browser.run(`window.arsenal.readConversation(${parent})
+      .then(chat => chat.entries.some(entry => entry.kind === 'handoff' && entry.text.includes('Persistent worker result')))`);
+    await waitFor(() => persistedReport(app));
+    assert.equal(await app.run(`window.arsenal.readAgentArchive(${parent})
+      .then(archive => archive.output.includes('CLAUDE_ARGS'))`), false);
+    await app.run(`window.arsenal.sendPrompt(${JSON.stringify(worker.parentId)}, 'Retomar no terminal')`);
     await waitFor(() => app.run(`window.arsenal.readAgentArchive(${JSON.stringify(alpha)}, 'geral', ${JSON.stringify(worker.parentId)})
       .then(archive => archive.output.includes('CLAUDE_ARGS'))`));
     await shutdown(first);
@@ -127,6 +134,7 @@ const { pause, waitFor, client } = require('./helpers.cjs');
 
     const second = await open();
     const restored = second.app;
+    assert.equal(await persistedReport(restored), true);
     await waitFor(() => restored.run('document.querySelector(".projects summary").textContent.includes("Alpha") && document.querySelectorAll(".project-choice").length === 2'));
     await waitFor(() => restored.run('document.querySelector(".conversation-message.assistant")?.textContent.includes("Persistent worker result")'));
     assert.equal(await restored.run('Boolean(document.querySelector(".orchestrator-composer"))'), false);
@@ -157,7 +165,11 @@ const { pause, waitFor, client } = require('./helpers.cjs');
     await shutdown(second);
     console.log('Packaged UI: grouped terminals, orchestrator-only count, per-group navigation and restart passed.');
   } finally {
-    running?.kill();
-    await fs.rm(temporary, { recursive: true, force: true });
+    if (running && running.exitCode === null && running.signalCode === null) {
+      const ended = new Promise(resolve => running.once('exit', resolve));
+      running.kill();
+      await ended;
+    }
+    await fs.rm(temporary, { recursive: true, force: true, maxRetries: 5 });
   }
 })().then(() => process.exit(0)).catch(error => { console.error(error); process.exit(1); });

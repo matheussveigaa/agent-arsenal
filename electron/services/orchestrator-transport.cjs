@@ -13,6 +13,7 @@ const { subagentScopePrompt } = require('./subagent-scheduler.cjs');
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
   cronActions, onPlanReviewReady, loadModels = undefined, listChatChildren = undefined, getLimits = () => [], saveTaskUsage = undefined, prepareWorkflowPrompt = undefined,
+  persistHandoff = async () => {},
   cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
   const events = new EventEmitter();
   const queue = [];
@@ -289,6 +290,19 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           continue;
         }
         if (start && await start() === false) continue;
+        if (handoff) {
+          if (interrupted || closing) {
+            await finish?.('pending');
+          } else {
+            const report = turn.reportText();
+            events.emit('activity', { kind: 'handoff', text: report, source });
+            priorTurns.push({ kind: 'handoff', text: report, source });
+            if (priorTurns.length > 12) priorTurns.shift();
+            await persistHandoff();
+            await finish?.('answered');
+          }
+          continue;
+        }
         if (onPlanReviewReady && activeWorkflow && activeWorkflow.openspecBaseline === undefined
           && activeWorkflow.steps.some(step => step.kind === 'plan-review' && (step.planSource ?? 'openspec') === 'openspec')) {
           activeWorkflow = { ...activeWorkflow, openspecBaseline: await snapshotOpenSpecChanges(cwd) };
@@ -327,9 +341,9 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           const args = resumeId
             ? turnDriver.getResumeArgs({ nativeId: resumeId, background: true, prompt })
             : turnDriver.getPromptArgs(prompt, freshId);
-          const baseArgs = handoff || (change && turnDriver.id === 'claude') ? turnDriver.reportOnlyArgs(args) : args;
+          const baseArgs = change && turnDriver.id === 'claude' ? turnDriver.reportOnlyArgs(args) : args;
           const configured = configuredArgs(baseArgs, turnDriver.id, settings);
-          if (!handoff && !change && loadSkills && launchChatChild) {
+          if (!change && loadSkills && launchChatChild) {
             let launching = false;
             const launched = new Map();
             const activeStep = activeWorkflow && (mainStep ?? activeWorkflow.steps.find(item => item.id === activeWorkflow.stepId));
@@ -440,11 +454,10 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             if (closing || interrupted) continue;
           }
           const antigravity = turnDriver.id === 'antigravity';
-          const adapter = !handoff && approvalAdapter(turnDriver.id, { args: configured, cwd, configuration: settings,
-            nativeId: change && !target && antigravity ? nativeId : resumeId,
+          const adapter = approvalAdapter(turnDriver.id, { args: configured, cwd, configuration: settings,
+            nativeId: change && !target && (antigravity || turnDriver.id === 'codex') ? nativeId : resumeId,
             prompt, images, bootstrap: Boolean(change), transfer: Boolean(target),
-            mcpServers: antigravity && chatMcp ? [chatMcp.acpServer] : undefined,
-            reportOnlyArgs: args => turnDriver.reportOnlyArgs(args) });
+            mcpServers: antigravity && chatMcp ? [chatMcp.acpServer] : undefined });
           const recorded = usage.total;
           const recordedUsage = usage;
           const baseByProvider = usage.byProvider ?? (recorded !== undefined ? { [driver.id]: recorded } : undefined);
@@ -479,7 +492,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             }
             workflowNotice(activeWorkflow, turn.continuation ? `Início após ${activeWorkflow.event}` : 'Etapa iniciada');
           } else if (!activeWorkflow && !change) {
-            events.emit('activity', { kind: handoff ? 'handoff' : 'user', text: message, source, images });
+            events.emit('activity', { kind: 'user', text: message, images });
             if (skills?.length) activity('notice', 'Skills aplicadas · ' + skills.map(skill => skill.name).join(', '));
           }
           worker.onData(data => events.emit('data', data));
@@ -510,7 +523,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           } finally {
             clearTimeout(timeout);
           }
-          if (saveTaskUsage) await recordTask({ id: activeWorkflow?.id ?? turn.id, kind: 'turn', role: handoff ? 'handoff' : change ? 'transfer' : 'orchestrator',
+          if (saveTaskUsage) await recordTask({ id: activeWorkflow?.id ?? turn.id, kind: 'turn', role: change ? 'transfer' : 'orchestrator',
             provider: turnDriver.id, step: mainStep?.id ?? activeWorkflow?.stepId, iteration: activeWorkflow?.iteration, model: effective.model ?? settings.model,
             effort: effective.effort ?? settings.effort, total: measured?.current, tokens: measured?.breakdown,
             exitCode: result.exitCode, interrupted: mainInterrupted });
@@ -544,7 +557,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             events.emit('data', '\r\n[' + message + ']\r\n');
             activity('error', message);
           } else if (!activeWorkflow && result.report?.trim()) {
-            priorTurns.push({ kind: handoff ? 'handoff' : 'assistant', text: result.report.trim(), ...(source ? { source } : {}) });
+            priorTurns.push({ kind: 'assistant', text: result.report.trim() });
             if (priorTurns.length > 12) priorTurns.splice(0, priorTurns.length - 12);
           }
         }

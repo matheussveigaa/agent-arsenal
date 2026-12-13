@@ -57,7 +57,14 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       return address;
     });
     main = await waitFor(() => client(inspector));
-    const port = await waitFor(async () => (await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]);
+    const port = await waitFor(async () => {
+      try {
+        return (await fs.readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0];
+      } catch (error) {
+        const log = await fs.readFile(logPath, 'utf8');
+        throw new Error(error.message + '\n' + log);
+      }
+    });
     const target = await waitFor(async () => (await (await fetch('http://127.0.0.1:' + port + '/json/list')).json())
       .find(item => item.url.includes('dist/index.html')));
     app = await client(target.webSocketDebuggerUrl);
@@ -166,7 +173,9 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await app.run('document.querySelector(".agent-canvas-chat .orchestrator-send").click()');
     };
     async function launch(kind, driver, title, options = {}) {
-      if (options.point) {
+      if (options.area) {
+        await click('.canvas-action-menu button', 'Nova sessão nesta área');
+      } else if (options.point) {
         await app.run(`(() => {
           const board = document.querySelector('.agent-canvas-viewport');
           const rect = board.getBoundingClientRect();
@@ -175,6 +184,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
             clientX: rect.left + ${options.point.x}, clientY: rect.top + ${options.point.y},
           }));
         })()`);
+        await click('.canvas-action-menu button', 'Nova sessão');
       } else await click('.agent-canvas-toolbar button', 'Novo');
       await waitFor(() => app.run('Boolean(document.querySelector("dialog[open] .launch"))'));
       assert.equal(await app.run('document.querySelector("dialog[open] .ui-modal-heading h2").textContent'), 'Nova sessão');
@@ -509,10 +519,133 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       assert.equal(await sessionId(customTitle), parentId);
       assert(await app.run(`Array.from(document.querySelectorAll('.agent-canvas-folder')).some(button =>
         button.textContent.trim() === ${JSON.stringify(customTitle)} && getComputedStyle(button.querySelector('span')).whiteSpace === 'nowrap')`));
+      const areaName = 'Equipe ' + driver;
+      const areaButton = `[...document.querySelectorAll('[data-area-drop]')].find(button => button.title === ${JSON.stringify(areaName)})`;
+      const areaNode = `document.querySelector('.canvas-area[data-area-id="' + ${areaButton}.dataset.areaDrop + '"]')`;
+      const allLayout = `JSON.parse(localStorage.getItem('arsenal-canvas-v1:' + JSON.stringify([${JSON.stringify(project)}, 'geral', 'all'])))`;
+      const member = await app.run(`${card(customTitle)}.dataset.logicalId`);
+      const shell = 'Shell Canvas ' + driver;
+      const shellMember = await app.run(`${card(shell)}.dataset.logicalId`);
+      const shortcut = async (key, modifiers) => {
+        const event = { key, code: 'Key' + key.toUpperCase(), windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0), modifiers };
+        await app.send('Input.dispatchKeyEvent', { ...event, type: 'keyDown' });
+        await app.send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' });
+      };
+      await app.run(`${card(customTitle)}.querySelector('.agent-canvas-card-select').click()`);
+      await app.run(`${card(shell)}.querySelector('.agent-canvas-card-select').dispatchEvent(new MouseEvent('click', {
+          bubbles: true, ctrlKey: true, detail: 1,
+        }));
+        document.querySelector('.agent-canvas-viewport').focus()`);
+      await shortcut('g', 2);
+      await waitFor(() => app.run('document.activeElement.getAttribute("aria-label") === "Nome da área"'));
+      await app.send('Input.insertText', { text: areaName });
+      await key('Enter', 'Enter', 13);
+      const savedArea = () => app.run(`${allLayout}.areas.find(area => area.name === ${JSON.stringify(areaName)})`);
+      assert.deepEqual((await savedArea()).members, [member, shellMember]);
+      await app.run(`${areaNode}.querySelector('.canvas-area-more').click()`);
+      await click('.canvas-action-menu button', 'Alterar cor');
+      await click('dialog[open] button', 'Rosa');
+      assert.equal((await savedArea()).color, 'rose');
+      assert(await app.run(`getComputedStyle(${areaButton}.querySelector('.canvas-area-dot')).backgroundColor ===
+        getComputedStyle(${areaNode}.querySelector('.canvas-area-dot')).backgroundColor`));
+      await click('.agent-canvas-folders button', 'Terminais independentes');
+      await app.run(`${areaButton}.click()`);
+      await waitFor(() => app.run(`${areaNode}?.hasAttribute('data-highlight') && Boolean(${card(customTitle)})
+        && document.querySelector('.canvas-nav[aria-current="true"]').textContent.trim() === 'Todas as instâncias'`));
+      await waitFor(() => app.run('!document.querySelector(".agent-canvas-world[data-smooth]")'));
+      const beforeMove = await savedArea();
+      const [x, y] = await app.run(`(() => {
+        const rect = ${areaNode}.querySelector('.canvas-area-header').getBoundingClientRect();
+        return [rect.left + 10, rect.top + rect.height / 2];
+      })()`);
+      await app.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', buttons: 1, x, y, clickCount: 1 });
+      await app.send('Input.dispatchMouseEvent', { type: 'mouseMoved', button: 'left', buttons: 1, x: x + 30, y: y + 24 });
+      await app.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', buttons: 0, x: x + 30, y: y + 24, clickCount: 1 });
+      await waitFor(async () => (await savedArea()).rect.x > beforeMove.rect.x);
+      await app.run('document.querySelector(".agent-canvas-viewport").focus()');
+      await shortcut('z', 2);
+      assert.deepEqual(await savedArea(), beforeMove);
+      await app.run(`${areaNode}.querySelector('[data-edge="e"]').focus()`);
+      await key('ArrowRight', 'ArrowRight', 39);
+      assert.equal((await savedArea()).rect.width, beforeMove.rect.width + 24);
+      await shortcut('z', 2);
+      const areaTerminal = 'Novo terminal na área ' + driver;
+      await app.run(`${areaNode}.querySelector('.canvas-area-more').click()`);
+      await launch('Terminal', driver, areaTerminal, { area: areaName, prompt: areaTerminal });
+      const addedId = await sessionId(areaTerminal);
+      const addedMember = await app.run(`${card(areaTerminal)}.dataset.logicalId`);
+      assert.deepEqual((await savedArea()).members, [member, shellMember, addedMember]);
+      await app.run(`${card(areaTerminal)}.querySelector('.session-delete').click()`);
+      await click('dialog[open] button', 'Excluir permanentemente');
+      await removed(areaTerminal, addedId);
+      assert.deepEqual((await savedArea()).members, [member, shellMember]);
+      await action(shell, 'Ocultar nó');
+      await waitFor(async () => !(await sessionId(shell)));
+      assert.deepEqual((await savedArea()).members, [member, shellMember]);
+      await app.run('document.querySelector(".agent-canvas-sidebar .canvas-hidden").click()');
+      await click('dialog[open] button', 'Restaurar todas');
+      await waitFor(async () => Boolean(await sessionId(shell)));
+      await app.run('document.querySelector(".canvas-areas-heading button").click()');
+      await waitFor(() => app.run('document.activeElement.getAttribute("aria-label") === "Nome da área"'));
+      const targetArea = await app.run('document.querySelector(".canvas-area[data-active]").dataset.areaId');
+      await key('Escape', 'Escape', 27);
+      await app.run(`(() => {
+        const transfer = new DataTransfer();
+        document.querySelector('[data-sidebar-session-id="' + ${JSON.stringify(parentId)} + '"]').dispatchEvent(
+          new DragEvent('dragstart', { bubbles: true, dataTransfer: transfer }));
+        document.querySelector('[data-area-drop="' + ${JSON.stringify(targetArea)} + '"]').dispatchEvent(
+          new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+      })()`);
+      assert.deepEqual((await savedArea()).members, [shellMember]);
+      assert.deepEqual(await app.run(`${allLayout}.areas.find(area => area.id === ${JSON.stringify(targetArea)}).members`), [member]);
+      await app.run('document.querySelector(".agent-canvas-viewport").focus()');
+      await shortcut('z', 2);
+      assert.deepEqual((await savedArea()).members, [member, shellMember]);
+      await app.run(`document.querySelector('.canvas-area[data-area-id="' + ${JSON.stringify(targetArea)}
+        + '"] .canvas-area-more').click()`);
+      await click('.canvas-action-menu button', 'Desagrupar');
+      await app.run(`(() => {
+        const search = document.querySelector('.canvas-search input');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(search, ${JSON.stringify(shell)});
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      assert(await app.run(`${areaButton}.closest('[data-color]').querySelector('.canvas-area-member').textContent.trim() === ${JSON.stringify(shell)}`));
+      await app.run(`document.querySelector('.canvas-search input').focus()`);
+      await key('Escape', 'Escape', 27);
+      await app.run(`${areaButton}.click()`);
+      await app.run(`${areaButton}.focus()`);
+      await shortcut('G', 10);
+      await waitFor(() => app.run(`!${areaButton}`));
+      await shortcut('z', 2);
+      await waitFor(() => app.run(`Boolean(${areaButton})`));
+      assert.deepEqual((await savedArea()).members, [member, shellMember]);
+      await app.run(`${areaNode}.querySelector('.canvas-area-more').click()`);
+      await click('.canvas-action-menu button', 'Desagrupar');
+      await waitFor(() => app.run(`!${areaButton}`));
+      assert.equal(await sessionId(customTitle), parentId);
       launched.push({ driver, title: customTitle, parentId });
-      console.log(`${driver}: lançamento, recuperação da confirmação, PTY, pastas, chat e repasse`);
+      console.log(`${driver}: lançamento, recuperação da confirmação, PTY, pastas, chat, repasse e áreas`);
     }
 
+    await app.run('document.querySelector(".canvas-areas-heading button").click()');
+    await waitFor(() => app.run('document.activeElement.getAttribute("aria-label") === "Nome da área"'));
+    await app.send('Input.insertText', { text: 'Nome cancelado' });
+    await key('Escape', 'Escape', 27);
+    const emptyAreaId = await app.run('document.querySelector(".canvas-area[data-active]").dataset.areaId');
+    assert.equal(await app.run('document.querySelector(".canvas-area-name").textContent'), 'Área 1');
+    await app.run(`(() => {
+      const board = document.querySelector('.agent-canvas-viewport');
+      const rect = board.getBoundingClientRect();
+      board.dispatchEvent(new MouseEvent('contextmenu', {
+        bubbles: true, cancelable: true, button: 2, clientX: rect.left + 10, clientY: rect.top + 10,
+      }));
+    })()`);
+    await click('.canvas-action-menu button', 'Criar área');
+    await waitFor(() => app.run('document.activeElement.getAttribute("aria-label") === "Nome da área"'));
+    await key('Escape', 'Escape', 27);
+    assert.equal(await app.run('document.querySelectorAll(".canvas-area").length'), 2);
+    await app.run('document.querySelector(".canvas-area[data-active] .canvas-area-more").click()');
+    await click('.canvas-action-menu button', 'Desagrupar');
     const narrowTitle = 'Mapa de agentes antigravity';
     await app.send('Emulation.setDeviceMetricsOverride', { width: 540, height: 720, deviceScaleFactor: 1, mobile: false });
     assert(await app.run(`(() => {
@@ -572,6 +705,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await waitFor(() => app.run('document.querySelector(".projects summary")?.textContent.includes("Projeto Canvas")'));
     await click('.sidebar nav button', 'Canvas');
     await waitFor(async () => await sessionId(narrowTitle) === savedSession);
+    assert.equal(await app.run('document.querySelector(".canvas-area").dataset.areaId'), emptyAreaId);
     assert.deepEqual(await geometry(narrowTitle), savedGeometry);
     assert.equal(await sessionId(hiddenTerminal), undefined);
     assert.equal(await app.run('Boolean(document.querySelector(".agent-canvas-terminal"))'), false);

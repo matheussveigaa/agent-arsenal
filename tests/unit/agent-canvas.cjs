@@ -22,12 +22,118 @@ function load(name, imports) {
 
 const titles = require('../../shared/session-title.mjs');
 const agents = load('agents.tsx', { '../../../shared/session-title.mjs': titles });
+const areas = load('canvas-area-model.ts', {});
+const canvasImports = { './agents': agents, './canvas-area-model': areas };
 const { arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasHasChat, canvasLinks, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
-  canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas } =
-  load('agent-canvas-model.ts', { './agents': agents });
+  canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas, arrangeAreaSessions } =
+  load('agent-canvas-model.ts', canvasImports);
 
 const { sidebarTree, sidebarTitle, sections } = load('canvas-sidebar-model.ts', {
-  './agents': agents, './agent-canvas-model': load('agent-canvas-model.ts', { './agents': agents }),
+  './agents': agents, './agent-canvas-model': load('agent-canvas-model.ts', canvasImports),
+});
+const { areaActivity, CanvasAreaSidebar } = load('canvas-areas.tsx', {
+  ...canvasImports, './agent-canvas-model': load('agent-canvas-model.ts', canvasImports),
+});
+
+for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
+  test(driver + ' · áreas seguem canvasId, sem alterar vínculos de delegação', () => {
+    const sessions = [{ id: 'root', canvasId: 'anchor', driver },
+      { id: 'child', parentId: 'root', canvasId: 'task', driver }];
+    const initial = { camera: { x: 24, y: 24, zoom: 1 }, nodes: {} };
+    let layout = placeCanvasNode(placeCanvasNode(initial, 'anchor', { x: 0, y: 0 }), 'task', { x: 640, y: 0 });
+    layout = areas.createCanvasArea(layout, 'a', ['anchor', 'task'], { x: 0, y: 0 });
+    layout = areas.createCanvasArea(layout, 'b', ['task'], { x: 0, y: 0 });
+    assert.deepEqual(layout.areas.map(area => area.members), [['anchor'], ['task']]);
+    layout = areas.moveCanvasArea(layout, layout.areas[1], -50, 80);
+    assert.deepEqual(layout.nodes.task, { x: 590, y: 80, width: 420, height: 285 });
+    layout = areas.transferAreaMembers(layout, ['task'], 'a', true);
+    assert.deepEqual(layout.areas.map(area => area.members), [['anchor', 'task'], []]);
+    const retry = [{ ...sessions[0], id: 'resumed' }, { ...sessions[1], parentId: 'resumed' }];
+    assert.deepEqual(canvasLinks(retry, retry).map(({ parent, child }) => [parent, child]), [['anchor', 'task']]);
+    const organized = arrangeAreaSessions(layout, layout.areas[0], retry);
+    assert(organized.nodes.task.x > organized.nodes.anchor.x);
+    assert.deepEqual(areas.transferAreaMembers(organized, ['task']).areas.map(area => area.members), [['anchor'], []]);
+  });
+
+  test(driver + ' · área recolhida anuncia erro, aprovação e execução e busca membros ocultos', () => {
+    const { createElement } = require('react');
+    const { renderToStaticMarkup } = require('react-dom/server');
+    const sessions = ['error', 'approval', 'running'].map((id, index) => ({
+      id, driver, name: driver, customTitle: 'Sessão ' + id, mode: 'interactive',
+      interrupted: index === 0, exitCode: index === 0 ? 1 : undefined,
+    }));
+    const activity = { approval: { approvals: 1, running: true } };
+    const { label, tone } = areaActivity(sessions, activity);
+    assert.equal(tone, 'error');
+    assert.equal(label, '1 com erro, 1 aguardando aprovação, 1 em execução');
+    const area = { id: 'a', name: 'Pesquisa', color: 'rose', rect: {}, members: sessions.map(session => session.id) };
+    const props = { areas: [area], sessions: new Map(sessions.map(session => [session.id, session])),
+      activity, hidden: new Set(['error']), active: 'a' };
+    const collapsed = renderToStaticMarkup(createElement(CanvasAreaSidebar, { ...props, query: '' }));
+    assert.match(collapsed, /aria-expanded="false"/);
+    assert.match(collapsed, /aria-label="1 com erro, 1 aguardando aprovação, 1 em execução"/);
+    assert.doesNotMatch(collapsed, /Sessão error/);
+    const filtered = renderToStaticMarkup(createElement(CanvasAreaSidebar, { ...props, query: 'error' }));
+    assert.match(filtered, /Sessão error · Oculta/);
+    assert.doesNotMatch(filtered, /Sessão approval/);
+  });
+}
+
+test('Áreas persistem em ordem por projeto e contexto e recuperam layouts anteriores', () => {
+  const storage = new Map();
+  const previous = global.localStorage;
+  global.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+  try {
+    const initial = placeCanvasNode(readCanvasLayout('repo', 'geral', 'all'), 'oculta');
+    writeCanvasLayout('repo', 'geral', 'all', initial);
+    assert.deepEqual(readCanvasLayout('repo', 'geral', 'all'), initial);
+    let layout = areas.createCanvasArea(initial, 'a', ['oculta'], { x: 0, y: 0 });
+    layout = areas.createCanvasArea(layout, 'b', [], { x: 0, y: 0 });
+    layout.areas[1] = { ...layout.areas[1], color: 'rose', name: 'Vazia' };
+    writeCanvasLayout('repo', 'geral', 'all', layout);
+    assert.deepEqual(readCanvasLayout('repo', 'geral', 'all'), layout);
+    for (const scope of [['outra-cópia', 'geral', 'all'], ['repo', 'outro', 'all'], ['repo', 'geral', 'terminals']]) {
+      assert.equal(readCanvasLayout(...scope).areas, undefined);
+    }
+    assert.deepEqual(areas.normalizeCanvasAreas([layout.areas[0], null, { ...layout.areas[1], members: ['oculta', 2] }]),
+      layout.areas);
+  } finally {
+    if (previous === undefined) delete global.localStorage;
+    else global.localStorage = previous;
+  }
+});
+
+test('Organização preserva 100 cartões em 20 áreas, incluindo membros ocultos e dimensões personalizadas', () => {
+  const sessions = Array.from({ length: 100 }, (_, id) => ({ id: String(id) }));
+  let layout = { camera: { x: 24, y: 24, zoom: 1 }, nodes: {} };
+  for (const [index, session] of sessions.entries()) {
+    layout = placeCanvasNode(layout, session.id, { x: index % 5 * 500, y: Math.floor(index / 5) * 350 });
+  }
+  for (let i = 0; i < 20; i++) {
+    layout = areas.createCanvasArea(layout, 'area-' + i, sessions.slice(i * 5, i * 5 + 5).map(session => session.id), { x: 0, y: 0 });
+  }
+  layout.nodes['0'].width += 24;
+  layout.areas[0] = areas.fitAreaMembers(layout.areas[0], layout.nodes);
+  const organized = arrangeCanvas(layout, sessions.slice(5), sessions);
+  assert.equal(organized.areas.length, 20);
+  assert.equal(new Set(organized.areas.flatMap(area => area.members)).size, 100);
+  for (const [index, area] of organized.areas.entries()) {
+    const original = layout.areas[index];
+    assert.deepEqual(area.members, original.members);
+    for (const member of area.members) {
+      const rect = organized.nodes[member];
+      const former = layout.nodes[member];
+      assert.deepEqual([rect.x - area.rect.x, rect.y - area.rect.y, rect.width, rect.height],
+        [former.x - original.rect.x, former.y - original.rect.y, former.width, former.height]);
+    }
+    for (const [edge, delta] of [['n', 9999], ['w', 9999], ['e', -9999], ['s', -9999]]) {
+      assert.deepEqual(areas.resizeCanvasArea(area, organized.nodes, edge, delta).rect, area.rect);
+    }
+  }
+  const rect = organized.areas[0].rect;
+  const camera = areas.frameCanvasArea(rect, 260, 470);
+  assert(camera.zoom > 0 && camera.x + rect.x * camera.zoom >= 64 - 1e-8);
+  assert(camera.x + (rect.x + rect.width) * camera.zoom <= 260 - 64 + 1e-8);
 });
 for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
   test(driver + ' · lançamento abre chat integrado ou do subagente', () => {

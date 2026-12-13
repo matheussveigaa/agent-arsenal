@@ -6,6 +6,7 @@ import type { AgentCanvas } from './agent-canvas';
 import { sessionTitle, type AgentSession } from './agents';
 import { canvasId, canvasSidebarMenuPosition, type CanvasPoint } from './agent-canvas-model';
 import { sections, sidebarTree } from './canvas-sidebar-model';
+import { CanvasAreaSidebar, canvasSessionDrag } from './canvas-areas';
 
 function preference(key: string, fallback: string) {
   try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
@@ -20,7 +21,8 @@ const clamp = (width: number) => Math.min(420, Math.max(168, width));
 type Tree = ReturnType<typeof sidebarTree>['trees'][number];
 
 export function CanvasSidebar({ project, projectPicker, context, contexts, sessions, groups, activity, hiddenIds,
-  view, selected, closing, navigate, selectView, selectContext, openHidden, rename, onDelete, hide }: ComponentProps<typeof AgentCanvas>) {
+  view, selected, closing, navigate, selectView, selectContext, openHidden, rename, onDelete, hide, areaSidebar }:
+  ComponentProps<typeof AgentCanvas> & { areaSidebar: Omit<ComponentProps<typeof CanvasAreaSidebar>, 'activity' | 'hidden' | 'query'> }) {
   const pinKey = 'canvas-pins:' + JSON.stringify([project, context]);
   const [pins, setPins] = useState<string[]>(() => {
     try {
@@ -139,6 +141,10 @@ export function CanvasSidebar({ project, projectPicker, context, contexts, sessi
           onClick={() => setExpanded(previous => ({ ...previous, [tree.id]: !open }))}><ChevronRight size={14}/></button>}
         <button className="agent-canvas-folder" data-sidebar-session-id={session.id} aria-current={current || undefined}
           aria-label={title + ' · ' + status.label} title={tooltip} {...sidebarActions(session)}
+          draggable onDragStart={event => {
+            event.dataTransfer.setData(canvasSessionDrag, canvasId(session));
+            event.dataTransfer.effectAllowed = 'move';
+          }}
           onClick={() => {
             if (tree) setExpanded(previous => ({ ...previous, [tree.id]: true }));
             navigate(session, destination);
@@ -181,6 +187,7 @@ export function CanvasSidebar({ project, projectPicker, context, contexts, sessi
               <LayoutGrid size={14}/><span>Todas as instâncias</span><i data-count={count}/></button>
             <button className="canvas-nav" aria-current={view === 'terminals' || undefined} onClick={() => selectView('terminals')}>
               <TerminalSquare size={14}/><span>Terminais independentes</span><i data-count={terminals}/></button>
+            <CanvasAreaSidebar {...areaSidebar} activity={activity} hidden={hiddenIds} query={query}/>
             {!trees.length && <p role="status">{query ? 'Nenhuma sessão encontrada' : 'Nenhuma sessão visível'}</p>}
             {sections.map((label, index) => {
               const entries = trees.filter(tree => tree.section === index);
