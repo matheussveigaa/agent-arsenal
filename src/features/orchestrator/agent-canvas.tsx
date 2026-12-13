@@ -4,7 +4,7 @@ import { CanvasSidebar } from './canvas-sidebar';
 import { ArchivedOutput, DeleteSessionButton, isSessionRunning, SessionProviderIcon, sessionTitle, type AgentSession, type SessionGroup } from './agents';
 import {
   arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasLinks, centerCanvas,
-  canvasId, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas,
+  canvasHasChat, canvasId, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas,
   type CanvasPoint, type CanvasRect,
 } from './agent-canvas-model';
 import { useConversation, useConversationPreview, type SessionActivity } from './orchestrator';
@@ -328,7 +328,7 @@ export function AgentCanvas(props: {
             const active = selected && canvasId(selected) === id;
             const conversation = conversations.get(id);
             const title = sessionTitle(session);
-            const canChat = session.integrated || session.mode === 'background-subagent';
+            const canChat = canvasHasChat(session);
             const previous = sessions.filter(entry => canvasId(entry) === id && entry.id !== session.id);
             const attention = canvasAttention(session, activity[session.id]);
             const maximized = focused === id;
@@ -358,7 +358,7 @@ export function AgentCanvas(props: {
                   select(session.id);
                   const terminal = event.currentTarget.closest('article')?.querySelector<HTMLElement>('.xterm-helper-textarea');
                   terminal?.focus({ preventScroll: true });
-                }}>{session.integrated || session.mode === 'background-subagent' ? 'Focar saída' : 'Focar terminal'}</button>}
+                }}>{canChat ? 'Focar saída' : 'Focar terminal'}</button>}
                 <button type="button" className="context-action canvas-chat-toggle" aria-expanded={Boolean(conversation)} onClick={event => {
                   const card = event.currentTarget.closest('article');
                   if (conversation) dismissConversation(session, card);
@@ -414,7 +414,7 @@ export function AgentCanvas(props: {
 function CanvasSummary({ session, title, label, queued }: {
   session: AgentSession; title: string; label: string; queued?: number;
 }) {
-  const canChat = session.integrated || session.mode === 'background-subagent';
+  const canChat = canvasHasChat(session);
   const { conversation } = useConversation(canChat ? session : undefined) ?? {};
   const preview = useConversationPreview(session.id, conversation?.preview);
   const activity = canvasChatActivity(conversation, preview);

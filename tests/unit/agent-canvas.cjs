@@ -22,7 +22,7 @@ function load(name, imports) {
 
 const titles = require('../../shared/session-title.mjs');
 const agents = load('agents.tsx', { '../../../shared/session-title.mjs': titles });
-const { arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasLinks, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
+const { arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasHasChat, canvasLinks, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
   canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas } =
   load('agent-canvas-model.ts', { './agents': agents });
 
@@ -30,6 +30,13 @@ const { sidebarTree, sidebarTitle, sections } = load('canvas-sidebar-model.ts', 
   './agents': agents, './agent-canvas-model': load('agent-canvas-model.ts', { './agents': agents }),
 });
 for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
+  test(driver + ' · lançamento abre chat integrado ou do subagente', () => {
+    const terminal = { driver, mode: 'interactive', integrated: false };
+    assert.equal(canvasHasChat(terminal), false);
+    assert.equal(canvasHasChat({ ...terminal, integrated: true }), true);
+    assert.equal(canvasHasChat({ ...terminal, mode: 'background-subagent' }), true);
+  });
+
   test(driver + ' · prévia do Canvas acompanha atividade ao vivo e volta ao histórico', () => {
     const conversation = { entries: [
       { kind: 'user', text: 'Revisar alterações' },

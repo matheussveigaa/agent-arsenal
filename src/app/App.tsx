@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom';
 import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, ChevronRight, Circle, Code2, Cpu, FileText, FolderOpen, GitBranch, GitFork, Layers3, Network, Plug, Plus, Search, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, RenameSessionDialog, sessionTitle, type AgentSession as Session } from '../features/orchestrator/agents';
 import { AgentCanvas } from '../features/orchestrator/agent-canvas';
-import { canDelegateFromCanvas, canvasFolders, canvasId, canvasSessionInView, canvasSessions, placeCanvasNode, readCanvasLayout, writeCanvasLayout,
+import { canDelegateFromCanvas, canvasFolders, canvasHasChat, canvasId, canvasSessionInView, canvasSessions, placeCanvasNode, readCanvasLayout, writeCanvasLayout,
   type CanvasLaunchKind, type CanvasOrigin, type CanvasPoint } from '../features/orchestrator/agent-canvas-model';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
 import { Projects, projectName, type ProjectItem } from '../features/projects/projects';
@@ -445,9 +445,11 @@ export function App() {
         setCanvasRevision(value => value + 1);
         if (stays) {
           setCanvasView(destination);
-          setCanvasSelection(session.id);
+          const chat = canvasHasChat(session);
+          if (chat) openCanvasConversation(session);
+          else selectCanvasSession(session.id);
           setChatPanel(undefined);
-          setCanvasReveal({ id: session.id, launch: true });
+          setCanvasReveal({ id: session.id, launch: true, chat });
         }
         setCanvasNotice(!placed ? 'Sessão aberta. Não foi possível salvar a posição do nó.'
           : stays ? '' : `Sessão aberta em ${projectName(origin.project)} / ${origin.context}.`);

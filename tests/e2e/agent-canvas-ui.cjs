@@ -198,6 +198,17 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       }
       await waitFor(async () => Boolean(await sessionId(title)) &&
         await app.run('!document.querySelector("dialog[open] .launch")'));
+      if (kind === 'Terminal') {
+        assert(await app.run(`!${card(title)}.querySelector('.agent-canvas-chat')
+          && !${card(title)}.querySelector('.agent-canvas-output').hidden`));
+      } else {
+        await waitFor(() => app.run(`(() => {
+          const node = ${card(title)};
+          const chat = node?.querySelector('.agent-canvas-chat');
+          return chat?.getBoundingClientRect().height > 0 && node.querySelector('.agent-canvas-output').hidden
+            && Boolean(chat.querySelector('${kind === 'Orquestrador' ? '.orchestrator-composer' : '.conversation-history'}'));
+        })()`));
+      }
     }
 
     await waitFor(() => app.run('Boolean(document.querySelector(".projects summary"))'));
@@ -269,6 +280,14 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         button.textContent.trim() === 'Restaurar todas').click()`);
       await waitFor(async () => await sessionId(terminal) === terminalId);
 
+      await launch('Orquestrador', driver, 'Nova conversa', { prompt: '' });
+      const blankId = await sessionId('Nova conversa');
+      assert(await app.run(`${card('Nova conversa')}.querySelector('.orchestrator-composer textarea').value === ''`));
+      await more('Nova conversa');
+      await app.run(`${card('Nova conversa')}.querySelector('.session-delete').click()`);
+      await click('dialog[open].session-delete-dialog button', 'Excluir permanentemente');
+      await removed('Nova conversa', blankId);
+
       await launch('Orquestrador', driver, title, {
         prompt: title + detail + (driver === 'antigravity' ? '\napproval-test {"command":"mkdir test-example"}' : ''),
       });
@@ -281,9 +300,10 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await app.run(`[...document.querySelectorAll('.canvas-inbox button')].find(button =>
         button.textContent.includes(${JSON.stringify(title)})).click()`);
       await waitFor(() => app.run(`Boolean(${card(title)}?.querySelector('.conversation-approval'))`));
-      await action(title, 'Fechar conversa');
       await click('.agent-canvas-folders button', title);
       await launch('Subagente', driver, task);
+      assert(await app.run(`Boolean(${card(title)}.querySelector('.agent-canvas-chat'))`));
+      await action(title, 'Fechar conversa');
       const childId = await sessionId(task);
       const parentRow = `document.querySelector('[data-sidebar-session-id="${parentId}"]')`;
       const childRow = `document.querySelector('[data-sidebar-session-id="${childId}"]')`;
