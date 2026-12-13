@@ -9,6 +9,10 @@ export type CanvasLaunchKind = 'terminal' | 'orchestrator' | 'subagent';
 export type CanvasOrigin = { project: string; context: string; view: string; kind: CanvasLaunchKind; point?: CanvasPoint; parent?: string };
 export const canvasId = (session: AgentSession) => session.canvasId ?? session.id;
 
+export function canvasHasChat(session: Pick<AgentSession, 'integrated' | 'mode'>) {
+  return Boolean(session.integrated || session.mode === 'background-subagent');
+}
+
 export function canvasChatActivity(conversation?: Conversation, live?: ConversationPreview) {
   const preview = live ?? conversation?.preview;
   const tool = preview?.tools.at(-1)?.title.trim();
