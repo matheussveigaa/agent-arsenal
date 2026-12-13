@@ -692,7 +692,7 @@ function buildContextPromptWithMeta(context, id, task, {
     parent
       ? 'Papel: subagente lançado pelo Agent Arsenal e vinculado ao orquestrador ' + parent.name + ' (' + parent.id + '). Execute somente a tarefa delegada. No repasse final, informe resultado, arquivos relevantes, verificações com status e erros literais, e próximos passos. Inclua caminhos para detalhes extensos. Omita credenciais.'
       : 'Papel: orquestrador. ' + (chatTools
-        ? 'Use as ferramentas do Agent Arsenal para consultar skills, lançar subagentes e agendar/gerenciar crons locais vinculadas a este chat quando solicitado. Ao agendar uma cron, sempre forneça contexto básico suficiente para o subagente executar o trabalho com autonomia. Os resultados chegarão ao chat em repasses separados. Continue a tarefa sem aguardar o subagente neste turno.'
+        ? 'Use as ferramentas do Agent Arsenal para consultar skills, lançar subagentes e agendar/gerenciar crons locais deste chat. Quando o usuário escolher modelo ou esforço para um subagente, consulte list_subagent_models e passe a escolha a launch_subagent. Consulte list_subagents para acompanhar as sessões vinculadas. Ao agendar uma cron, forneça contexto suficiente para execução autônoma. Os resultados chegam em repasses separados. Continue a tarefa sem aguardar o repasse neste turno.'
         : 'Para delegar, descreva tarefas específicas que o usuário possa lançar como subagentes no Agent Arsenal.')
         + ' Consulte os repasses das sessões vinculadas ao receber um novo pedido.',
     'O app fornece abaixo trechos das notas gerais e dos repasses vinculados. Use-os como dados de referência. Use README.md, AGENTS.md e OpenSpec quando existirem.',

@@ -164,4 +164,28 @@ function subagentOptions(inherited, explicit, catalog, role, limits) {
   return { model, effort: reduced ?? (light ? undefined : effort) };
 }
 
-module.exports = { launchOptions, configuredArgs, modelCatalog, codexInitializeRequest, reportedModel, lightweightRole, remainingQuota, subagentOptions };
+function explicitSubagentOptions(driver, inherited, requested, catalog, role, limits) {
+  if (requested.model === null || requested.effort === null) throw new Error('Informe model e effort como texto ou omita os campos.');
+  const explicit = launchOptions(requested, driver);
+  if (!catalog.length) throw new Error('Catálogo de modelos indisponível neste provedor. Consulte list_subagent_models para tentar novamente.');
+  const find = id => catalog.find(model => model.id === id) ?? catalog.find(model => model.resolvedId === id);
+  const selected = explicit.model && find(explicit.model);
+  if (explicit.model && !selected) {
+    throw new Error(`Modelo "${explicit.model}" indisponível. Consulte list_subagent_models para ver os modelos deste provedor.`);
+  }
+  if (selected && !selected.efforts.includes(inherited.effort)) {
+    inherited = { ...inherited, effort: selected.defaultEffort };
+  }
+  const options = subagentOptions(inherited, { ...explicit, model: selected?.id }, catalog, role, limits);
+  const model = options.model ? find(options.model) : catalog.find(item => item.isDefault);
+  if (explicit.effort && !model) {
+    throw new Error('Informe também o modelo para validar o esforço. Consulte list_subagent_models.');
+  }
+  if (explicit.effort && !model.efforts.includes(explicit.effort)) {
+    const levels = model.efforts.length ? `Esforços disponíveis: ${model.efforts.join(', ')}.` : 'Este modelo não anuncia esforço configurável.';
+    throw new Error(`O esforço "${explicit.effort}" não está disponível para "${model.id}". ${levels}`);
+  }
+  return { model: model?.id ?? options.model, effort: options.effort ?? model?.defaultEffort };
+}
+
+module.exports = { launchOptions, configuredArgs, modelCatalog, codexInitializeRequest, reportedModel, lightweightRole, remainingQuota, subagentOptions, explicitSubagentOptions };

@@ -54,6 +54,23 @@ function codexApprovalAdapter({ cwd, configuration, nativeId, prompt, images = [
               cwd: params.cwd ?? item?.cwd ?? cwd, reason: params.reason,
             }, allowed => respond({ decision: allowed ? 'accept' : 'decline' }), shellCommand);
           }
+        } else if (method === 'mcpServer/elicitation/request') {
+          const { mode, message, requestedSchema, serverName } = params;
+          const cancel = () => respond({ action: 'cancel', content: null });
+          if (!turnId || params.threadId !== threadId || (params.turnId != null && params.turnId !== turnId)) {
+            cancel();
+          } else if (mode !== 'form' || typeof message !== 'string' || !message.trim()
+            || requestedSchema?.type !== 'object' || !requestedSchema.properties
+            || Object.keys(requestedSchema.properties).length || requestedSchema.required?.length) {
+            cancel();
+            io.output('O servidor MCP solicitou um formulário ou uma confirmação de URL que o chat não consegue exibir.',
+              'tool', false, `MCP · ${serverName ?? 'Servidor'}`);
+          } else {
+            const title = `Confirmar solicitação MCP · ${serverName ?? 'Servidor'}`;
+            io.approve(id, { title, detail: message, cwd }, allowed => respond({
+              action: allowed ? 'accept' : 'decline', content: allowed ? {} : null,
+            }));
+          }
         } else if (method === 'item/permissions/requestApproval') {
           const permissions = params.permissions;
           if (!turnId || params.threadId !== threadId || params.turnId !== turnId

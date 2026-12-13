@@ -37,6 +37,11 @@ if (args[0] === 'usage' && args.includes('--json')) {
 if (args.includes('-p')) {
   const prompt = args[args.indexOf('-p') + 1];
   const delegated = prompt.endsWith('Conferir a documentação pelo chat') && prompt.includes('Papel: subagente');
+  if (delegated) {
+    const { mcpModels } = require('./chat-mcp-client.cjs');
+    assert.equal(args[args.indexOf('--model') + 1], mcpModels.antigravity);
+    assert.equal(args[args.indexOf('--effort') + 1], 'high');
+  }
   const isMcpHandoff = prompt.includes('relato externo') && prompt.includes('Documentação conferida por antigravity');
   const report = delegated ? 'Documentação conferida por antigravity'
     : isMcpHandoff ? 'Repasse de documentação recebido por antigravity' : prompt;
@@ -204,10 +209,14 @@ if (args.includes('-p')) {
         const { tryChatMcp } = require('./chat-mcp-client.cjs');
         const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
         record({ mcpSession: true, resumed });
-        void tryChatMcp(bridge.url, text, { discover: true }).then(() => {
+        void tryChatMcp(bridge.url, text, { discover: true, provider: 'antigravity' }).then(() => {
           record({ mcpUrl: bridge.url });
           complete(rpcId, 'Integração MCP verificada por antigravity');
         }, error => { console.error(error); process.exit(8); });
+      } else if (/^chat-mcp-(status|queued)-test$/m.test(text)) {
+        const { runMcpStatusTest } = require('./chat-mcp-client.cjs');
+        void runMcpStatusTest(bridge.url, text).then(result => complete(rpcId, result),
+          error => { console.error(error); process.exit(8); });
       } else if (switchFixture && text.includes('Assimile o contexto da sessão anterior')) {
         fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity',
           value: { providerSwitch: true, prompt: text, images: params.prompt.slice(1), threadId: id } }) + '\n');

@@ -20,13 +20,19 @@ const rpc = args.includes('app-server');
 const stream = args.includes('--input-format');
 let waiting;
 let answerQuestion;
+let mcpApproval;
 let experimentalApi;
 
 async function checkChatMcp(prompt) {
   const { tryChatMcp } = require('./chat-mcp-client.cjs');
-  const url = codex ? JSON.parse(args.find(arg => /^mcp_servers\.agent_arsenal_\w+\.url=/.test(arg)).split('=').slice(1).join('='))
+  const codexUrl = args.find(arg => /^mcp_servers\.agent_arsenal_\w+\.url=/.test(arg));
+  const url = codex ? JSON.parse(codexUrl.slice(codexUrl.indexOf('=') + 1))
     : Object.values(JSON.parse(flag('--mcp-config')).mcpServers)[0].url;
-  await tryChatMcp(url, prompt);
+  if (codex) {
+    const config = codexUrl.split('.url=')[0];
+    require('node:assert/strict').ok(args.includes(`${config}.tools.launch_subagent.approval_mode="approve"`));
+  }
+  await tryChatMcp(url, prompt, { provider: name });
   append({ mcpUrl: url });
 }
 async function launchWorkflowSubagents(tasks) {
@@ -119,7 +125,38 @@ function run(prompt, resumed, images = []) {
     });
     return;
   }
+  if (/^chat-mcp-(status|queued)-test$/m.test(prompt)) {
+    const { runMcpStatusTest } = require('./chat-mcp-client.cjs');
+    const urlConfig = args.find(arg => /^mcp_servers\.agent_arsenal_\w+\.url=/.test(arg));
+    const url = codex ? JSON.parse(urlConfig.slice(urlConfig.indexOf('=') + 1))
+      : Object.values(JSON.parse(flag('--mcp-config')).mcpServers)[0].url;
+    void runMcpStatusTest(url, prompt).then(issue, error => {
+      console.error(error);
+      process.exit(8);
+    });
+    return;
+  }
+  const mcpApprovalTest = rpc && prompt.match(/^codex-mcp-approval-test (accept|decline)$/m);
+  if (mcpApprovalTest) {
+    const expected = mcpApprovalTest[1];
+    send({ id: 'mcp-approval', method: 'mcpServer/elicitation/request', params: {
+      threadId, mode: 'form', serverName: 'docs', message: 'Permitir a consulta MCP de teste?',
+      requestedSchema: { type: 'object', properties: {} },
+    } });
+    mcpApproval = event => {
+      require('node:assert/strict').deepEqual(event.result, {
+        action: expected, content: expected === 'accept' ? {} : null,
+      });
+      issue('Decisão MCP recebida: ' + expected);
+    };
+    return;
+  }
   if (prompt.endsWith('Conferir a documentação pelo chat') && prompt.includes('Papel: subagente')) {
+    const { mcpModels } = require('./chat-mcp-client.cjs');
+    const check = require('node:assert/strict');
+    check.equal(model, mcpModels[name]);
+    if (codex) check.ok(args.includes('model_reasoning_effort="high"'));
+    else check.equal(effort, 'high');
     issue('Documentação conferida por ' + name);
     return;
   }
@@ -558,6 +595,11 @@ if (rpc || stream) {
       const reply = answerQuestion;
       answerQuestion = undefined;
       reply(rpc ? event.result : event.response.response);
+    }
+    if (mcpApproval && event.id === 'mcp-approval') {
+      const reply = mcpApproval;
+      mcpApproval = undefined;
+      reply(event);
     }
   });
 } else run(args.at(-1), args.includes('resume') || args.includes('--resume'));
