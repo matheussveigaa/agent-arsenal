@@ -2,13 +2,16 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const { pipeline } = require('node:stream/promises');
+const { promisify } = require('node:util');
 
 const DEFAULT_OWNER = 'matheussveigaa';
 const DEFAULT_REPO = 'agent-arsenal';
 const DEFAULT_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4h
 const DEFAULT_STARTUP_DELAY_MS = 3500;
+const GITHUB_ACCEPT = 'application/vnd.github+json';
+const exec = promisify(execFile);
 
 function parseVersion(raw) {
   const cleaned = String(raw || '').trim().replace(/^v/i, '');
@@ -267,6 +270,32 @@ function resolveFeedConfig({ pkg = undefined, env = process.env } = {}) {
   return { owner, repo, feedUrl, allowLocalHttp };
 }
 
+async function fetchReleaseWithGh(feedUrl, env, execGh) {
+  const endpoint = /^https:\/\/api\.github\.com\/(repos\/[\w-]+\/[\w.-]+\/releases\/latest)$/.exec(feedUrl)?.[1];
+  if (!endpoint || new URL(feedUrl).pathname !== `/${endpoint}`) return null;
+
+  let stdout;
+  try {
+    ({ stdout } = await execGh('gh', [
+      'api', '--hostname', 'github.com', '--include', '--header', `Accept: ${GITHUB_ACCEPT}`, endpoint,
+    ], {
+      env: { ...env, GH_PROMPT_DISABLED: '1', GH_FORCE_TTY: '' },
+      windowsHide: true,
+      timeout: 10_000,
+    }));
+  } catch (error) {
+    // gh exits with an error on HTTP failures, even when it prints a response.
+    if (error.code !== 1) return null;
+    stdout = error.stdout;
+  }
+
+  const status = Number(/^HTTP\/\d+(?:\.\d+)?\s+(\d{3})\b/.exec(stdout || '')?.[1]);
+  if (!status || status === 401) return null;
+
+  const body = stdout.replace(/^[\s\S]*?\r?\n\r?\n/, '');
+  return { status, ok: status >= 200 && status < 300, json: async () => JSON.parse(body) };
+}
+
 /**
  * @param {{
  *   currentVersion?: string,
@@ -275,6 +304,7 @@ function resolveFeedConfig({ pkg = undefined, env = process.env } = {}) {
  *   platform?: NodeJS.Platform,
  *   env?: NodeJS.ProcessEnv,
  *   fetchImpl?: typeof fetch,
+ *   execGh?: typeof exec,
  *   spawnImpl?: typeof spawn,
  *   quitApp?: () => void,
  *   onStateChange?: (state: any) => void,
@@ -290,6 +320,7 @@ function createUpdaterService({
   platform = process.platform,
   env = process.env,
   fetchImpl = globalThis.fetch,
+  execGh = exec,
   spawnImpl = spawn,
   quitApp = () => {},
   onStateChange = () => {},
@@ -392,9 +423,9 @@ function createUpdaterService({
           throw new Error('URL de atualização inválida.');
         }
 
-        const response = await fetchImpl(feed.feedUrl, {
+        const response = await fetchReleaseWithGh(feed.feedUrl, env, execGh) ?? await fetchImpl(feed.feedUrl, {
           headers: {
-            Accept: 'application/vnd.github+json',
+            Accept: GITHUB_ACCEPT,
             'User-Agent': `agent-arsenal/${state.currentVersion}`,
           },
         });
