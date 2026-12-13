@@ -52,6 +52,41 @@ export function fitAreaMembers(area: CanvasArea, nodes: CanvasLayout['nodes'], r
   return { ...area, rect: { ...next, width: Math.max(minimum.width, next.width), height: Math.max(minimum.height, next.height) } };
 }
 
+export function fitCanvasAreas(layout: CanvasLayout, ids: string[]): CanvasLayout {
+  if (!layout.areas?.some(area => area.members.some(id => ids.includes(id)))) return layout;
+  return { ...layout, areas: layout.areas.map(area => area.members.some(id => ids.includes(id))
+    ? fitAreaMembers(area, layout.nodes) : area) };
+}
+
+export function canvasRectsOverlap(a: CanvasRect, b: CanvasRect, gap = 0) {
+  return a.x < b.x + b.width + gap && a.x + a.width + gap > b.x
+    && a.y < b.y + b.height + gap && a.y + a.height + gap > b.y;
+}
+
+export function areaContainsCard(area: CanvasArea, card: CanvasRect) {
+  return card.x >= area.rect.x + padding && card.y >= area.rect.y + header
+    && card.x + card.width <= area.rect.x + area.rect.width - padding
+    && card.y + card.height <= area.rect.y + area.rect.height - padding;
+}
+
+export function previewAreaCardDrag(before: CanvasLayout, nodes: CanvasLayout['nodes'], ids: string[],
+  point?: CanvasPoint, sidebar?: string) {
+  const areas = before.areas ?? [];
+  const source = areas.find(area => area.members.includes(ids[0]));
+  const inSource = source && point && areaAt([source], point);
+  const target = sidebar ?? (point && !inSource ? areaAt(areas, point)?.id : undefined);
+  const layout = { ...before, nodes };
+  if (target) return { target, layout: sidebar ? layout : transferAreaMembers(layout, ids, target) };
+
+  // Test departure against the original bounds, even while the frame grows around the card.
+  const leaving = ids.filter(id => {
+    const owner = areas.find(area => area.members.includes(id));
+    return owner && nodes[id] && (!point || !canvasRectsOverlap(owner.rect, nodes[id]));
+  });
+  const remaining = leaving.length ? transferAreaMembers(layout, leaving) : layout;
+  return { target: undefined, layout: fitCanvasAreas(remaining, ids) };
+}
+
 export function createCanvasArea(layout: CanvasLayout, id: string, ids: string[], point: CanvasPoint): CanvasLayout {
   const areas = layout.areas ?? [];
   let number = 1;
@@ -69,7 +104,9 @@ export function createCanvasArea(layout: CanvasLayout, id: string, ids: string[]
   const area = fitAreaMembers({ id, name: `Área ${number}`,
     color: (Object.keys(areaColors) as AreaColor[])[areas.length % Object.keys(areaColors).length],
     rect: memberBounds(layout.nodes, members) ?? initial, members }, layout.nodes);
-  return { ...layout, areas: [...areas.map(entry => ({ ...entry, members: entry.members.filter(member => !members.includes(member)) })), area] };
+  const detached = layout.detached?.filter(member => !members.includes(member));
+  return { ...layout, ...(detached ? { detached } : {}),
+    areas: [...areas.map(entry => ({ ...entry, members: entry.members.filter(member => !members.includes(member)) })), area] };
 }
 
 export function transferAreaMembers(layout: CanvasLayout, ids: string[], target?: string, relocate = false): CanvasLayout {
@@ -77,6 +114,11 @@ export function transferAreaMembers(layout: CanvasLayout, ids: string[], target?
   const destination = areas.find(area => area.id === target);
   if (target && !destination) return layout;
   const moving = new Set(ids);
+  const detached = new Set(layout.detached);
+  for (const area of areas) for (const id of area.members) {
+    if (!target && moving.has(id)) detached.add(id);
+  }
+  if (target) for (const id of moving) detached.delete(id);
   let nodes = layout.nodes;
   if (destination && relocate) {
     nodes = { ...nodes };
@@ -92,7 +134,7 @@ export function transferAreaMembers(layout: CanvasLayout, ids: string[], target?
       y += node.height + padding;
     }
   }
-  return { ...layout, nodes, areas: areas.map(area => {
+  return { ...layout, nodes, ...(detached.size || layout.detached ? { detached: [...detached] } : {}), areas: areas.map(area => {
     if (area.id !== target) return { ...area, members: area.members.filter(id => !moving.has(id)) };
     return fitAreaMembers({ ...area, members: [...new Set([...area.members, ...moving])] }, nodes);
   }) };

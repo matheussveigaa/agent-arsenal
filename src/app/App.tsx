@@ -1,11 +1,11 @@
 import { GithubSkillsImport } from '../features/skills/github-skills';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, ChevronRight, Circle, Code2, Cpu, FileText, FolderOpen, GitBranch, GitFork, Layers3, Network, Plug, Plus, Search, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
+import { Activity, Blocks, BookOpen, CheckCircle2, ChevronDown, ChevronRight, Circle, Code2, Cpu, FileText, FolderOpen, GitBranch, GitFork, Layers3, Network, PanelLeftClose, PanelLeftOpen, Plug, Plus, Search, Send, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, RenameSessionDialog, sessionTitle, type AgentSession as Session } from '../features/orchestrator/agents';
 import { AgentCanvas } from '../features/orchestrator/agent-canvas';
 import { nextAreaPoint, transferAreaMembers, type AreaRequest } from '../features/orchestrator/canvas-area-model';
-import { canDelegateFromCanvas, canvasFolders, canvasHasChat, canvasId, canvasSessionInView, canvasSessions, placeCanvasNode, readCanvasLayout, writeCanvasLayout,
+import { canDelegateFromCanvas, canvasFolders, canvasHasChat, canvasId, canvasSessionInView, canvasSessions, placeCanvasNode, readCanvasLayout, reconcileCanvasAreaLinks, writeCanvasLayout,
   type CanvasLaunchKind, type CanvasOrigin, type CanvasPoint } from '../features/orchestrator/agent-canvas-model';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
 import { Projects, projectName, type ProjectItem } from '../features/projects/projects';
@@ -30,6 +30,7 @@ import { SidebarUpdateFooter, UpdateBanner, useUpdater } from '../features/updat
 import { ConfirmDialog, EmptyState, ErrorAlert, Modal, ProjectRequired } from '../shared/ui/ui';
 import { SubagentScopeFields } from '../shared/ui/subagent-scope';
 import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, LaunchOptions, PlanReview, Skill, Snapshot, SubagentScope, WorktreeInspection } from '../../shared/ipc';
+import { isWorkspaceSidebarShortcut, readWorkspaceSidebarHidden, writeWorkspaceSidebarHidden } from './workspace-navigation';
 
 declare global {
   interface Window {
@@ -68,6 +69,19 @@ function SessionPanelData({ session, children }: {
 export function App() {
   const updater = useUpdater();
   const [snapshot, setSnapshot] = useState<Snapshot>(empty); const [page, setPage] = useState('workspace');
+  const [sidebarHidden, setSidebarHidden] = useState(readWorkspaceSidebarHidden);
+  const sidebarToggle = useRef<HTMLButtonElement>(null);
+  useEffect(() => writeWorkspaceSidebarHidden(sidebarHidden), [sidebarHidden]);
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (!isWorkspaceSidebarShortcut(event)) return;
+      event.preventDefault();
+      if (document.activeElement?.closest('#workspace-sidebar')) sidebarToggle.current?.focus();
+      setSidebarHidden(previous => !previous);
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   const [codeRequest, setCodeRequest] = useState<CodeFileRequest | null>(null);
   const codeRequestIdRef = useRef(0);
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
@@ -444,11 +458,16 @@ export function App() {
           || session.parentId === origin.view ? origin.view : 'all';
         const layout = readCanvasLayout(origin.project, origin.context, destination);
         const area = layout.areas?.find(entry => entry.id === origin.areaId);
+        const parent = contextSessions.find(entry => entry.id === session.parentId);
+        const parentKey = parent ? canvasId(parent) : session.parentId;
+        const parentArea = layout.areas?.find(entry => parentKey && entry.members.includes(parentKey));
+        const explicitArea = area && area.id !== parentArea?.id ? area : undefined;
         const id = canvasId(session);
-        const positioned = placeCanvasNode(layout, id, area && !area.members.includes(id)
-          ? nextAreaPoint(layout, area) : area ? undefined : origin.point);
+        const positioned = placeCanvasNode(layout, id, explicitArea && !explicitArea.members.includes(id)
+          ? nextAreaPoint(layout, explicitArea) : area ? undefined : origin.point);
         const placed = writeCanvasLayout(origin.project, origin.context, destination,
-          area ? transferAreaMembers(positioned, [id], area.id) : positioned);
+          reconcileCanvasAreaLinks(explicitArea ? transferAreaMembers(positioned, [id], explicitArea.id) : positioned,
+            [...contextSessions.filter(entry => entry.id !== session.id), session], layout.nodes));
         if (canvasLocation.current.project === origin.project && canvasLocation.current.context === origin.context
           && (canvasLocation.current.view === destination || destination === 'all')) setCanvasRevision(value => value + 1);
         if (stays) {
@@ -752,8 +771,11 @@ export function App() {
     }
     for (const { project, context, members } of scopes.values()) {
       const layout = readCanvasLayout(project, context, 'all');
-      if (!layout.areas?.some(area => area.members.some(member => members.includes(member)))) continue;
-      if (!writeCanvasLayout(project, context, 'all', transferAreaMembers(layout, members))) {
+      if (!layout.areas?.some(area => area.members.some(member => members.includes(member)))
+        && !layout.detached?.some(member => members.includes(member))) continue;
+      const next = transferAreaMembers(layout, members);
+      if (next.detached) next.detached = next.detached.filter(member => !members.includes(member));
+      if (!writeCanvasLayout(project, context, 'all', next)) {
         setCanvasNotice('Sessão excluída. Não foi possível atualizar a área no Canvas.');
       } else if (canvasLocation.current.project === project && canvasLocation.current.context === context) {
         setCanvasRevision(value => value + 1);
@@ -1150,13 +1172,21 @@ export function App() {
     )}</SessionPanelData>;
   }
 
-  return <div className="app"><aside className="sidebar"><div className="brand"><img className="brand-icon" src={brandIconUrl} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav aria-label="Espaço de trabalho">
+  const sidebarLabel = sidebarHidden ? 'Mostrar menu principal' : 'Ocultar menu principal';
+  return <div className="app"><aside id="workspace-sidebar" className="sidebar" hidden={sidebarHidden}><div className="brand"><img className="brand-icon" src={brandIconUrl} alt=""/><div><strong>agent arsenal</strong><span>WORKSPACE</span></div></div><div className="side-label">ESPAÇO DE TRABALHO</div><nav aria-label="Espaço de trabalho">
     {navigation.map(({ id, label, Icon }) => <button key={id} type="button" className={page === id ? 'selected' : ''}
       aria-current={page === id ? 'page' : undefined} onClick={() => setPage(id)}><Icon size={18}/> {label}
       {id === 'skills' && <small>{snapshot.skills.length}</small>}
     </button>)}
   </nav><SidebarUpdateFooter updater={updater}/></aside>
-  <main className="workspace-main"><header><div className="breadcrumb">WORKSPACE <span>/</span> {page === 'canvas' ? 'CANVAS' : page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'mcp' ? 'MCP' : page === 'workflows' ? 'WORKFLOWS' : page === 'telegram' ? 'TELEGRAM' : page === 'telemetry' ? 'TELEMETRIA' : 'SKILLS'}</div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
+  <main className="workspace-main"><header><div className="workspace-heading">
+    <button ref={sidebarToggle} type="button" className="ui-secondary ui-icon-button workspace-sidebar-toggle"
+      aria-controls="workspace-sidebar" aria-expanded={!sidebarHidden} aria-keyshortcuts="Control+B" aria-label={sidebarLabel}
+      title={`${sidebarLabel} (Ctrl+B)`} onClick={() => setSidebarHidden(previous => !previous)}>
+      {sidebarHidden ? <PanelLeftOpen size={17} aria-hidden="true"/> : <PanelLeftClose size={17} aria-hidden="true"/>}
+    </button>
+    <div className="breadcrumb">WORKSPACE <span>/</span> {page === 'canvas' ? 'CANVAS' : page === 'workspace' ? 'CENTRAL DE AGENTES' : page === 'code' ? 'CÓDIGO' : page === 'memory' ? 'MEMÓRIAS' : page === 'specs' ? 'ESPECIFICAÇÕES' : page === 'mcp' ? 'MCP' : page === 'workflows' ? 'WORKFLOWS' : page === 'telegram' ? 'TELEGRAM' : page === 'telemetry' ? 'TELEMETRIA' : 'SKILLS'}</div>
+  </div><Projects items={snapshot.projects} selected={snapshot.project} busy={busy} select={directory => void updateProjects(() => window.arsenal.selectProject(directory))} add={() => void updateProjects(() => window.arsenal.chooseProject())} remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></header>
   <UpdateBanner updater={updater}/>
   <div className={'workspace-panes' + (showCanvas ? ' canvas-mode' : '')}><div className={`workspace-scroll ${page === 'code' ? 'code-mode' : ''}`}>{page === 'code' && <CodeViewer project={snapshot.project} openRequest={codeRequest}/>}<div className="content" hidden={page === 'code'}><div className="heading" key={page}><div><div className="eyebrow"><span/> SEU AMBIENTE DE DESENVOLVIMENTO</div><h1>{page === 'workspace' ? 'Central de agentes' : page === 'memory' ? 'Memórias do projeto' : page === 'specs' ? 'Especificações' : page === 'mcp' ? 'Servidores MCP' : page === 'workflows' ? 'Workflows' : page === 'telegram' ? 'Controle remoto via Telegram' : page === 'telemetry' ? 'Telemetria e armazenamento' : 'Biblioteca de skills'}</h1><p>{page === 'workspace' ? 'Orquestre seus agentes locais em um só lugar.' : page === 'memory' ? 'Consulte as notas, decisões e repasses de cada contexto.' : page === 'specs' ? 'Consulte os documentos OpenSpec agrupados por projeto.' : page === 'mcp' ? 'Cadastre, teste e sincronize servidores MCP automaticamente entre Claude Code, Codex e Antigravity.' : page === 'workflows' ? 'Conecte etapas de skills e instruções aos eventos do chat.' : page === 'telegram' ? 'Opere suas sessões, provedores, aprovações e git status pelo celular.' : page === 'telemetry' ? 'Acompanhe o consumo de memória da máquina, uso por provedor, espaço em disco e localização das pastas do aplicativo.' : 'Explore o catálogo e as skills disponíveis no seu ambiente.'}</p></div>{page === 'workspace' && snapshot.project && <div className="heading-actions">{worktreeInspection?.available && <button className="context-action" onClick={() => setWorktreesModal(true)}><GitBranch size={15}/> Worktrees</button>}<button className="context-action" onClick={() => setPage('code')}><Code2 size={15}/> Ver código</button><button className="context-action" onClick={() => setPage('memory')}><BookOpen size={15}/> Ver memórias</button></div>}</div>
   {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}

@@ -4,14 +4,15 @@ import { createPortal } from 'react-dom';
 import { CanvasSidebar } from './canvas-sidebar';
 import { AreaColorPicker, AreaSessionPicker, CanvasActionMenu, CanvasAreaFrame } from './canvas-areas';
 import {
-  areaAt, canvasBounds, createCanvasArea, fitAreaMembers, frameCanvasArea, moveCanvasArea, resizeCanvasArea, transferAreaMembers,
+  canvasBounds, createCanvasArea, fitAreaMembers, fitCanvasAreas, frameCanvasArea, moveCanvasArea, previewAreaCardDrag, resizeCanvasArea, transferAreaMembers,
   type AreaEdge, type AreaRequest, type CanvasArea,
 } from './canvas-area-model';
 import { ArchivedOutput, DeleteSessionButton, isSessionRunning, SessionProviderIcon, sessionTitle, type AgentSession, type SessionGroup } from './agents';
 import {
   arrangeAreaSessions, arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasLinks, canvasSessions, centerCanvas,
-  canvasHasChat, canvasId, canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas,
-  type CanvasLayout, type CanvasPoint, type CanvasRect,
+  canvasHasChat, canvasId, canvasStatus, centerCanvasAtZoom, placeCanvasNode, prepareCanvasNodes, readCanvasLayout,
+  reconcileCanvasAreaLinks, resizeCanvasCard, writeCanvasLayout, zoomCanvas,
+  type CanvasCardEdge, type CanvasLayout, type CanvasPoint, type CanvasRect,
 } from './agent-canvas-model';
 import { useConversation, useConversationPreview, type SessionActivity } from './orchestrator';
 import './agent-canvas.css';
@@ -23,7 +24,7 @@ function closeOutside(event: React.FocusEvent<HTMLDetailsElement>) {
 }
 
 type Drag = {
-  start: CanvasPoint; before: CanvasLayout; id?: string; size?: CanvasRect; area?: CanvasArea; edge?: AreaEdge;
+  start: CanvasPoint; before: CanvasLayout; pointer: number; id?: string; cardEdge?: CanvasCardEdge; area?: CanvasArea; edge?: AreaEdge;
   ids: string[]; marquee?: CanvasRect | true; moved?: boolean; next?: CanvasLayout; drop?: string; sidebar?: boolean;
 };
 const noAreas: CanvasArea[] = [];
@@ -78,8 +79,7 @@ export function AgentCanvas(props: {
   const revisionLayout = useRef<CanvasLayout>();
   const ignoreClick = useRef(false);
   const [saveFailed, setSaveFailed] = useState(false);
-  const [layout, setLayout] = useState(() => visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)),
-    readCanvasLayout(project, context, view)));
+  const [layout, setLayout] = useState(() => prepareCanvasNodes(readCanvasLayout(project, context, view), visible, sessions));
   const { camera } = layout;
   const [focusId, setFocusId] = useState<string>();
   const [dragging, setDragging] = useState<string>();
@@ -151,9 +151,10 @@ export function AgentCanvas(props: {
     const id = canvasId(session);
     if (!layout.nodes[id]) return;
     const parent = links.find(link => link.child === id)?.parent;
-    const next = centerCanvas(layout.nodes[id], board.clientWidth, board.clientHeight, camera,
-      reveal.launch, parent ? layout.nodes[parent] : undefined);
-    setFocusId(reveal.chat && canvasDetail(next.zoom) !== 'full' ? id : undefined);
+    const next = reveal.launch ? centerCanvas(layout.nodes[id], board.clientWidth, board.clientHeight, camera,
+      true, parent ? layout.nodes[parent] : undefined)
+      : centerCanvasAtZoom(layout.nodes[id], board.clientWidth, board.clientHeight, camera);
+    setFocusId(undefined);
     setActiveArea(layout.areas?.find(area => area.members.includes(id))?.id);
     setMarked(undefined);
     setSmooth(true);
@@ -164,7 +165,7 @@ export function AgentCanvas(props: {
     const node = board.querySelector<HTMLElement>('[data-logical-id="' + CSS.escape(id) + '"]');
     const row = board.closest('.agent-canvas')?.querySelector<HTMLElement>(
       '[data-sidebar-session-id="' + CSS.escape(session.id) + '"]');
-    const target = reveal.chat ? node?.querySelector<HTMLElement>('.agent-canvas-chat')
+    const target = reveal.chat && canvasDetail(next.zoom) === 'full' ? node?.querySelector<HTMLElement>('.agent-canvas-chat')
       : !reveal.launch && row ? row : node?.querySelector<HTMLElement>('.agent-canvas-card-select');
     if (target && target === row) {
       row.closest("details")?.setAttribute("open", "");
@@ -174,8 +175,8 @@ export function AgentCanvas(props: {
   }, [reveal, visible, layout.nodes, camera, links, onRevealed]);
 
   useLayoutEffect(() => {
-    setLayout(previous => visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)), previous));
-  }, [visible]);
+    if (!drag.current) setLayout(previous => prepareCanvasNodes(previous, visible, sessions));
+  }, [visible, sessions]);
 
   useLayoutEffect(() => {
     if (loadedRevision.current === revision) return;
@@ -184,7 +185,7 @@ export function AgentCanvas(props: {
     setDragging(undefined);
     setDrop(undefined);
     setMarquee(undefined);
-    const refreshed = visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)), readCanvasLayout(project, context, view));
+    const refreshed = prepareCanvasNodes(readCanvasLayout(project, context, view), visible, sessions);
     revisionLayout.current = refreshed;
     setLayout(refreshed);
   }, [revision]);
@@ -228,7 +229,7 @@ export function AgentCanvas(props: {
         const added = previous.areas?.find(entry => entry.id === area.id)?.members.filter(id => newer.has(id)) ?? [];
         return fitAreaMembers({ ...area, members: [...area.members.filter(id => listedSessions.has(id)), ...added] }, nodes);
       });
-      return { camera: historyEntry.organization ? historyEntry.layout.camera : previous.camera, nodes, areas };
+      return { ...historyEntry.layout, camera: historyEntry.organization ? historyEntry.layout.camera : previous.camera, nodes, areas };
     });
     setHistory(entries => entries.slice(0, -1));
     setEditing(undefined);
@@ -266,13 +267,13 @@ export function AgentCanvas(props: {
     if (!board) return;
     const bounds = board.getBoundingClientRect();
     const id = crypto.randomUUID();
-    const next = createCanvasArea(layout, id, ids, point ?? boardPoint({
+    const grouped = createCanvasArea(layout, id, ids, point ?? boardPoint({
       x: bounds.left + bounds.width / 2 - 160 * camera.zoom,
       y: bounds.top + bounds.height / 2 - 96 * camera.zoom,
     }));
     remember();
     setEditing(id);
-    frameArea(id, next);
+    frameArea(id, reconcileCanvasAreaLinks(grouped, sessions));
   }
 
   function changeArea(id: string, change: (area: CanvasArea) => CanvasArea) {
@@ -293,7 +294,7 @@ export function AgentCanvas(props: {
     if (!fresh.length) { if (frame) frameArea(id); return; }
     remember();
     const positioned = fresh.reduce((next, member) => placeCanvasNode(next, member), layout);
-    const next = transferAreaMembers(positioned, fresh, id, true);
+    const next = reconcileCanvasAreaLinks(transferAreaMembers(positioned, fresh, id, true), sessions);
     if (frame) frameArea(id, next);
     else { setActiveArea(id); setLayout(next); }
   }
@@ -317,15 +318,16 @@ export function AgentCanvas(props: {
     const top = Math.min(...nodes.map(node => node.y));
     const right = Math.max(...nodes.map(node => node.x + node.width));
     const bottom = Math.max(...nodes.map(node => node.y + node.height));
-    const zoom = Math.max(0.15, Math.min(1, (element.clientWidth - 48) / (right - left), (element.clientHeight - 48) / (bottom - top)));
+    const zoom = Math.min(1, Math.max(1, element.clientWidth - 48) / (right - left),
+      Math.max(1, element.clientHeight - 48) / (bottom - top));
     setSmooth(true);
     setLayout({ ...target, camera: { x: (element.clientWidth - (right + left) * zoom) / 2,
       y: (element.clientHeight - (bottom + top) * zoom) / 2, zoom } });
   }
 
-  function begin(event: PointerEvent<HTMLElement>, options: Pick<Drag, 'id' | 'size' | 'area' | 'edge' | 'marquee'> = {}) {
+  function begin(event: PointerEvent<HTMLElement>, options: Pick<Drag, 'id' | 'cardEdge' | 'area' | 'edge' | 'marquee'> = {}) {
     if (event.button !== 0 && event.button !== 1) return;
-    if (focused) return;
+    if (focused || drag.current) return;
     const current = restingCamera();
     setSmooth(false);
     setHighlight(undefined);
@@ -333,19 +335,19 @@ export function AgentCanvas(props: {
     const target = event.target as Element;
     target.setPointerCapture(event.pointerId);
     const before = { ...layout, camera: current };
-    drag.current = { start: { x: event.clientX, y: event.clientY }, before,
-      ids: options.id ? (marked?.includes(options.id) && !options.size ? marked : [options.id]) : [], ...options };
+    drag.current = { start: { x: event.clientX, y: event.clientY }, before, pointer: event.pointerId,
+      ids: options.id ? (marked?.includes(options.id) && !options.cardEdge ? marked : [options.id]) : [], ...options };
     if (current !== camera) setLayout(before);
   }
 
   function move(event: PointerEvent<HTMLElement>) {
     const gesture = drag.current;
-    if (!gesture) return;
+    if (!gesture || gesture.pointer !== event.pointerId) return;
     const dx = event.clientX - gesture.start.x;
     const dy = event.clientY - gesture.start.y;
     if (!gesture.moved && Math.hypot(dx, dy) < 4) return;
     gesture.moved = true;
-    const { id, size, area, edge, before } = gesture;
+    const { id, cardEdge, area, edge, before } = gesture;
     const x = dx / before.camera.zoom, y = dy / before.camera.zoom;
     let next: CanvasLayout;
     if (gesture.marquee) {
@@ -362,26 +364,24 @@ export function AgentCanvas(props: {
       for (const member of gesture.ids) {
         const node = before.nodes[member];
         if (!node) continue;
-        nodes[member] = size
-          ? { ...node, width: Math.max(280, size.width + x), height: Math.max(180, size.height + y) }
+        nodes[member] = cardEdge
+          ? resizeCanvasCard(node, cardEdge, x, y)
           : { ...node, x: node.x + x, y: node.y + y };
       }
       next = { ...before, nodes };
-      if (size) {
-        const owner = areaOwners.get(id);
-        if (owner) next = transferAreaMembers(next, [id], owner);
-      } else {
+      if (cardEdge) next = fitCanvasAreas(next, gesture.ids);
+      else if (view === 'all') {
         const hit = document.elementFromPoint(event.clientX, event.clientY);
         const sidebar = hit?.closest<HTMLElement>('[data-area-drop]')?.dataset.areaDrop;
         const overBoard = viewport.current?.contains(hit);
-        const target = sidebar ?? (overBoard ? areaAt(before.areas ?? noAreas,
-          boardPoint({ x: event.clientX, y: event.clientY }, before.camera))?.id : undefined);
+        const point = overBoard ? boardPoint({ x: event.clientX, y: event.clientY }, before.camera) : undefined;
+        const { target, layout: preview } = previewAreaCardDrag(before, nodes, gesture.ids, point, sidebar);
+        next = preview;
         gesture.drop = target;
         gesture.sidebar = !!sidebar;
         setDrop(target);
-        setDragging(id);
-        if (target && !sidebar) next = transferAreaMembers(next, gesture.ids, target);
       }
+      setDragging(id);
     } else next = { ...before, camera: { ...before.camera, x: before.camera.x + dx, y: before.camera.y + dy } };
     gesture.next = next;
     setLayout(next);
@@ -396,7 +396,7 @@ export function AgentCanvas(props: {
     setMarquee(undefined);
     if (!gesture.moved) return;
     ignoreClick.current = true;
-    if (cancel) { setLayout({ ...gesture.before }); return; }
+    if (cancel) { setLayout({ ...prepareCanvasNodes(gesture.before, visible, sessions) }); return; }
     if (gesture.marquee && gesture.marquee !== true) {
       const selectionBox = gesture.marquee;
       setMarked(visible.map(canvasId).filter(id => {
@@ -409,10 +409,13 @@ export function AgentCanvas(props: {
     }
     if (!gesture.next) return;
     if (gesture.id || gesture.area) remember(gesture.before);
-    if (gesture.id && !gesture.size && view === 'all') {
-      setLayout(transferAreaMembers(gesture.sidebar ? gesture.before : gesture.next, gesture.ids, gesture.drop, gesture.sidebar));
-      setActiveArea(gesture.drop);
-    } else setLayout({ ...gesture.next });
+    const next = gesture.sidebar ? transferAreaMembers(gesture.before, gesture.ids, gesture.drop, true) : gesture.next;
+    const { id } = gesture;
+    if (id && !gesture.cardEdge && view === 'all') {
+      setActiveArea(next.areas?.find(area => area.members.includes(id))?.id);
+    }
+    const added = visible.some(session => !next.nodes[canvasId(session)]);
+    setLayout({ ...(added || id && !gesture.cardEdge ? prepareCanvasNodes(next, visible, sessions) : next) });
   }
 
   function openInline(session: AgentSession, card: HTMLElement | null) {
@@ -539,7 +542,9 @@ export function AgentCanvas(props: {
             begin(event, { marquee: view === 'all' && event.shiftKey && event.button === 0 ? true : undefined });
           }
         }}
-        onPointerMove={move} onPointerUp={() => end()} onPointerCancel={() => end(true)} onLostPointerCapture={() => end(true)}
+        onPointerMove={move} onPointerUp={event => { if (drag.current?.pointer === event.pointerId) end(); }}
+        onPointerCancel={event => { if (drag.current?.pointer === event.pointerId) end(true); }}
+        onLostPointerCapture={event => { if (drag.current?.pointer === event.pointerId) end(true); }}
         onContextMenu={event => {
           if (focused || event.target !== event.currentTarget) return;
           event.preventDefault();
@@ -607,7 +612,6 @@ export function AgentCanvas(props: {
             {links.map(({ parent, child, session }) => {
               const a = layout.nodes[parent], b = layout.nodes[child];
               if (!a || !b) return null;
-              if (detail === 'mini' && (areaOwners.has(parent) || areaOwners.has(child))) return null;
               const running = canvasStatus(session, activity[session.id]).tone === 'running';
               const curve = canvasCurve(a, b);
               return <g key={child} data-highlight={selection === parent || selection === child || undefined}>
@@ -629,7 +633,7 @@ export function AgentCanvas(props: {
             const attention = canvasAttention(session, activity[session.id]);
             const maximized = focused === id;
             const compact = detail !== 'full';
-            return <article hidden={!!focused && !maximized || detail === 'mini' && areaOwners.has(id)} data-maximized={maximized || undefined}
+            return <article hidden={!!focused && !maximized} data-maximized={maximized || undefined}
               data-tone={attention ?? tone} data-related={related.has(id) || undefined} data-dragging={dragging === id || undefined}
               data-compact={compact || undefined} key={id} className="agent-canvas-card" style={{ left: rect.x, top: rect.y, width: rect.width, height: rect.height }}
               data-session-id={session.id} data-logical-id={id} data-selected={(marked ? marked.includes(id) : active) || undefined} aria-label={title}>
@@ -699,20 +703,24 @@ export function AgentCanvas(props: {
                 {previous.map(item => <button key={item.id} className="context-action"
                   onClick={event => openInline(item, event.currentTarget.closest('article'))}>{item.startedAt ? new Date(item.startedAt).toLocaleString() : item.id.slice(0, 8)}</button>)}
               </details>}
-              {!maximized && <button type="button" className="agent-canvas-resize" aria-label={`Redimensionar ${title}`}
-                onPointerDown={event => begin(event, { id, size: rect })}
+              {!maximized && (['se', 'n', 's', 'e', 'w'] as const).map(cardEdge => <button key={cardEdge} type="button"
+                className="agent-canvas-resize" data-card-edge={cardEdge} tabIndex={cardEdge === 'se' ? undefined : -1}
+                aria-label={cardEdge === 'se' ? `Redimensionar ${title}` : undefined}
+                aria-hidden={cardEdge !== 'se' || undefined} onPointerDown={event => {
+                  if (cardEdge !== 'se') event.preventDefault();
+                  begin(event, { id, cardEdge });
+                }}
                 onKeyDown={event => {
-                  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+                  if (cardEdge !== 'se' || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
                   event.preventDefault();
                   remember();
-                  const width = Math.max(280, rect.width + (event.key === 'ArrowLeft' ? -24 : event.key === 'ArrowRight' ? 24 : 0));
-                  const height = Math.max(180, rect.height + (event.key === 'ArrowUp' ? -24 : event.key === 'ArrowDown' ? 24 : 0));
-                  setLayout(previous => {
-                    const next = { ...previous, nodes: { ...previous.nodes, [id]: { ...rect, width, height } } };
-                    const owner = areaOwners.get(id);
-                    return owner ? transferAreaMembers(next, [id], owner) : next;
-                  });
-                }}/>}
+                  const dx = event.key === 'ArrowLeft' ? -24 : event.key === 'ArrowRight' ? 24 : 0;
+                  const dy = event.key === 'ArrowUp' ? -24 : event.key === 'ArrowDown' ? 24 : 0;
+                  const edge = event.shiftKey ? dx ? 'w' : 'n' : 'se';
+                  setLayout(previous => fitCanvasAreas({ ...previous, nodes: {
+                    ...previous.nodes, [id]: resizeCanvasCard(previous.nodes[id], edge, dx, dy),
+                  } }, [id]));
+                }}/>)}
             </article>;
           })}
           {marquee && <div className="canvas-area-marquee" style={{

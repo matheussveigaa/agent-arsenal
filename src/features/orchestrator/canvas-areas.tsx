@@ -40,7 +40,7 @@ export function CanvasAreaFrame({ area, members, activity, active, highlight, dr
   const nameButton = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => { if (editing) { input.current?.focus(); input.current?.select(); } }, [editing]);
   const count = members.length;
-  const font = Math.min(Math.max(36, 12 / zoom), area.rect.width / 7);
+  const font = Math.min(30, 10 / zoom, area.rect.width / 10);
   return <div className="canvas-area" data-area-id={area.id} data-color={area.color} data-active={active || undefined}
     data-highlight={highlight || undefined} data-drop={drop || undefined} data-far={far || undefined}
     style={{ left: area.rect.x, top: area.rect.y, width: area.rect.width, height: area.rect.height }}>

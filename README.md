@@ -86,6 +86,10 @@ No **Canvas → Todas as instâncias**, selecione cartões com Ctrl ou Shift e p
 
 O painel **Áreas** permite buscar áreas e sessões. Clique no nome para enquadrar a área ou expanda a lista para centralizar uma sessão. As áreas ficam salvas por projeto e contexto, incluindo as sessões ocultas.
 
+Centralizar uma sessão pelo menu do Canvas mantém o zoom e a geometria do cartão. Use **Modo foco** para maximizar. Ao afastar o zoom, os cartões continuam visíveis com nome, estado e conexões. O botão no topo da janela e **Ctrl+B** alternam o menu principal. Essa preferência é restaurada ao abrir o app e o atalho fica livre para o terminal e o editor quando estão em foco.
+
+As áreas crescem durante o arraste ou redimensionamento dos cartões. Arraste o cartão inteiro para fora da área para retirá-lo ou solte sobre outra área para transferi-lo. Subagentes vinculados a um orquestrador na área ocupam uma coluna à direita, respeitando posições manuais sem sobreposição.
+
 Na aba **Conversa** do orquestrador integrado ou de um subagente, use **Mensagens anteriores** para consultar as páginas do histórico salvo. **Voltar à conversa recente** retorna às mensagens mais novas. A navegação também está disponível ao selecionar uma sessão arquivada na árvore do contexto.
 
 Abra uma sessão **Orquestrador** na Central de agentes e use **Novo subagente** na árvore do contexto. Escolha Claude Code, Codex ou Antigravity para a tarefa delegada. O Agent Arsenal inicia o processo diretamente e registra o vínculo. O subagente recebe a tarefa, um resumo curto do projeto e do contexto e o repasse do orquestrador quando houver. O terminal do subagente exibe a saída sem entrada interativa.

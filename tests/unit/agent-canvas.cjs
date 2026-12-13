@@ -4,6 +4,8 @@ const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
+const React = require('react');
+const { renderToStaticMarkup } = require('react-dom/server');
 const ts = require('typescript');
 const { createCanvasLaunchJournal } = require('../../electron/services/canvas-launch.cjs');
 const { createSessionController } = require('../../electron/services/session-controller.cjs');
@@ -21,12 +23,16 @@ function load(name, imports) {
 }
 
 const titles = require('../../shared/session-title.mjs');
-const agents = load('agents.tsx', { '../../../shared/session-title.mjs': titles });
+const agents = load('agents.tsx', { '../../../shared/session-title.mjs': titles, './session-models': { providerIcons: {} } });
 const areas = load('canvas-area-model.ts', {});
 const canvasImports = { './agents': agents, './canvas-area-model': areas };
+const canvasModel = load('agent-canvas-model.ts', canvasImports);
 const { arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasHasChat, canvasLinks, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
-  canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas, arrangeAreaSessions } =
-  load('agent-canvas-model.ts', canvasImports);
+  canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas, arrangeAreaSessions,
+  centerCanvasAtZoom, prepareCanvasNodes, resizeCanvasCard } =
+  canvasModel;
+const { isWorkspaceSidebarShortcut, readWorkspaceSidebarHidden, writeWorkspaceSidebarHidden } =
+  load('../../app/workspace-navigation.ts', {});
 
 const { sidebarTree, sidebarTitle, sections } = load('canvas-sidebar-model.ts', {
   './agents': agents, './agent-canvas-model': load('agent-canvas-model.ts', canvasImports),
@@ -34,8 +40,124 @@ const { sidebarTree, sidebarTitle, sections } = load('canvas-sidebar-model.ts', 
 const { areaActivity, CanvasAreaSidebar } = load('canvas-areas.tsx', {
   ...canvasImports, './agent-canvas-model': load('agent-canvas-model.ts', canvasImports),
 });
+const { AgentCanvas } = load('agent-canvas.tsx', {
+  ...canvasImports, './agent-canvas-model': canvasModel,
+  './canvas-sidebar': { CanvasSidebar: () => null }, './canvas-areas': { CanvasAreaFrame: () => null },
+  react: { ...React, useLayoutEffect: React.useEffect },
+});
 
 for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
+  test(driver + ': foco preserva geometria e zoom registrado, e o zoom distante preserva vínculos', () => {
+    const parent = { id: 'parent', driver };
+    const child = { id: 'child', parentId: 'parent', driver };
+    const card = { x: -250, y: 420, width: 650, height: 430 };
+    const layout = { camera: { x: 24, y: 24, zoom: 0.23 }, nodes: { parent: card } };
+    const storage = new Map();
+    global.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+    try {
+      writeCanvasLayout('repo', 'ctx', 'all', layout);
+      const restored = readCanvasLayout('repo', 'ctx', 'all');
+      const camera = centerCanvasAtZoom(restored.nodes.parent, 900, 600, restored.camera);
+      assert.deepEqual(camera, { x: 450 - 75 * 0.23, y: 300 - 635 * 0.23, zoom: 0.23 });
+      assert.deepEqual(restored.nodes.parent, card);
+      assert.equal(canvasDetail(camera.zoom), 'mini');
+      assert.deepEqual(canvasLinks([parent, child], [parent, child]), [{ parent: 'parent', child: 'child', session: child }]);
+      assert.equal(canvasDetail(zoomCanvas(camera, { x: 450, y: 300 }, 1).zoom), 'full');
+      const entries = [parent, child, { id: 'loose', driver }];
+      const grouped = areas.createCanvasArea(restored, 'group', [parent.id], card);
+      const render = current => {
+        writeCanvasLayout('repo', 'ctx', 'all', { ...grouped, camera: current });
+        return renderToStaticMarkup(React.createElement(AgentCanvas, {
+          project: 'repo', context: 'ctx', view: 'all', sessions: entries, visible: entries,
+          conversations: new Map(), attentionSessions: [], activity: {}, closing: [],
+        }));
+      };
+      const overview = render(camera);
+      assert.match(overview, /data-detail="mini"/);
+      const cards = overview.match(/<article\b[^>]+>/g);
+      assert.equal(cards.length, 3);
+      assert(cards.every(card => !card.includes('hidden') && card.includes('data-tone="running"')));
+      assert.match(overview, /<svg class="canvas-edges".*?<path[^>]*class="canvas-flow"/);
+      assert.match(render({ ...camera, zoom: 1 }), /data-detail="full"/);
+    } finally { delete global.localStorage; }
+  });
+
+  test(driver + ': menu principal persiste e Ctrl+B preserva atalhos locais', () => {
+    const storage = new Map();
+    global.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+    try {
+      assert.equal(readWorkspaceSidebarHidden(), false);
+      writeWorkspaceSidebarHidden(true);
+      assert.equal(readWorkspaceSidebarHidden(), true);
+      writeWorkspaceSidebarHidden(false);
+      assert.equal(readWorkspaceSidebarHidden(), false);
+    } finally { delete global.localStorage; }
+    const ctrlB = { ctrlKey: true, key: 'b' };
+    assert.equal(isWorkspaceSidebarShortcut(ctrlB), true);
+    for (const selector of ['.monaco-editor', '.xterm', 'textarea', 'dialog']) {
+      const target = { closest: choices => choices.includes(selector) };
+      assert.equal(isWorkspaceSidebarShortcut({ ...ctrlB, target }), false);
+    }
+    assert.equal(isWorkspaceSidebarShortcut({ ...ctrlB, defaultPrevented: true }), false);
+  });
+
+  test(driver + ': vínculos lógicos recuperam colisões em coluna sem perder geometria manual', () => {
+    const parent = { id: 'parent', canvasId: 'anchor', driver };
+    const children = ['new-a', 'new-b', 'manual', 'overlap', 'loose'].map(id => ({ id, parentId: 'parent', driver }));
+    const sessions = [parent, ...children];
+    const root = { x: 0, y: 0, width: 520, height: 350 };
+    const manual = { x: 100, y: 420, width: 360, height: 200 };
+    const original = areas.createCanvasArea({ camera: { x: 10, y: 20, zoom: .4 },
+      nodes: { anchor: root, manual, overlap: { ...root, width: 330 } } }, 'team', ['anchor', 'manual', 'overlap'], root);
+    const layout = prepareCanvasNodes({ ...original, detached: ['loose'] }, sessions, sessions);
+    const [team] = layout.areas;
+    assert.deepEqual(team.members, ['anchor', 'manual', 'overlap', 'new-a', 'new-b']);
+    assert.deepEqual(layout.nodes.manual, manual);
+    assert.equal(layout.nodes.overlap.width, 330);
+    const [a, b, repaired] = ['new-a', 'new-b', 'overlap'].map(id => layout.nodes[id]);
+    assert.equal(a.x, root.x + root.width + 48);
+    assert.equal(b.x, a.x);
+    assert.equal(repaired.x, a.x);
+    assert(b.y >= a.y + a.height + 24 && repaired.y >= b.y + b.height + 24);
+    for (const id of team.members) assert(areas.areaContainsCard(team, layout.nodes[id]));
+    assert.equal(prepareCanvasNodes(layout, sessions, sessions), layout);
+
+    for (const zoom of [.22, .78, 1.45]) {
+      const before = { ...layout, camera: { ...layout.camera, zoom } };
+      const moved = areas.moveCanvasArea(before, team, 48 / zoom, -32 / zoom);
+      for (const id of team.members) {
+        assert(Math.abs((moved.nodes[id].x - before.nodes[id].x) * zoom - 48) < 1e-9);
+        assert(Math.abs((moved.nodes[id].y - before.nodes[id].y) * zoom + 32) < 1e-9);
+      }
+      assert.equal(moved.nodes.loose, before.nodes.loose);
+    }
+  });
+
+  test(driver + ': prévia ajusta margens em cada borda, com retirada e transferência explícitas', () => {
+    const card = { x: 0, y: 0, width: 420, height: 285 };
+    let layout = areas.createCanvasArea({ camera: { x: 0, y: 0, zoom: .55 }, nodes: { card } }, 'source', ['card'], card);
+    layout = areas.createCanvasArea(layout, 'target', [], { x: 800, y: 0 });
+    const [source, destination] = layout.areas;
+    for (const [edge, dx, dy] of [['w', -70, 0], ['n', 0, -70], ['e', 70, 0], ['s', 0, 70]]) {
+      const resized = resizeCanvasCard(card, edge, dx, dy);
+      const preview = areas.fitCanvasAreas({ ...layout, nodes: { card: resized } }, ['card']);
+      assert(areas.areaContainsCard(preview.areas[0], resized));
+      const translated = { ...card, x: dx, y: dy };
+      const drag = areas.previewAreaCardDrag(layout, { card: translated }, ['card'], { x: translated.x + 10, y: translated.y + 10 });
+      assert.deepEqual(drag.layout.areas[0].members, ['card']);
+      assert(areas.areaContainsCard(drag.layout.areas[0], translated));
+      assert.notDeepEqual(drag.layout.areas[0].rect, source.rect);
+    }
+    const removed = areas.previewAreaCardDrag(layout, { card: { ...card, x: -600 } }, ['card'], { x: -590, y: 10 });
+    assert.deepEqual(removed.layout.areas[0].members, []);
+    assert.deepEqual(removed.layout.detached, ['card']);
+    assert.deepEqual(removed.layout.areas[0].rect, source.rect);
+    const moved = areas.previewAreaCardDrag(layout, { card: { ...card, x: 820 } }, ['card'], { x: 830, y: 10 });
+    assert.equal(moved.target, destination.id);
+    assert(areas.areaContainsCard(moved.layout.areas[1], moved.layout.nodes.card));
+    assert.deepEqual(layout.areas[0].members, ['card']);
+  });
+
   test(driver + ' · áreas seguem canvasId, sem alterar vínculos de delegação', () => {
     const sessions = [{ id: 'root', canvasId: 'anchor', driver },
       { id: 'child', parentId: 'root', canvasId: 'task', driver }];
@@ -57,7 +179,6 @@ for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
 
   test(driver + ' · área recolhida anuncia erro, aprovação e execução e busca membros ocultos', () => {
     const { createElement } = require('react');
-    const { renderToStaticMarkup } = require('react-dom/server');
     const sessions = ['error', 'approval', 'running'].map((id, index) => ({
       id, driver, name: driver, customTitle: 'Sessão ' + id, mode: 'interactive',
       interrupted: index === 0, exitCode: index === 0 ? 1 : undefined,

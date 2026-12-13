@@ -117,7 +117,7 @@
 .canvas-area-edge:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--canvas-area-color) 35%, transparent); }
 .canvas-area:not([data-far]):is(:hover, :focus-within, [data-active]) .canvas-area-more { opacity: 1; }
 .canvas-area[data-far] .canvas-area-header {
-  width: max-content; max-width: 100%; min-height: 76px; gap: .3em; font-size: 36px;
+  width: max-content; max-width: 100%; gap: .3em; line-height: 1;
 }
 .canvas-area[data-far] .canvas-area-name, .canvas-area[data-far] input { font-size: inherit; }
 .canvas-area[data-far] .canvas-area-more:focus-visible, .canvas-area[data-far]:hover .canvas-area-more { opacity: 1; }
@@ -146,7 +146,15 @@
 .agent-canvas-terminal > div { display: flex; }
 .agent-canvas-output .terminal-output-pane { height: 100%; }
 .agent-canvas-previous { padding: 3px 16px 3px 8px; max-height: 35%; overflow: auto; }
-.agent-canvas-resize { position: absolute; right: 0; bottom: 0; width: 18px; height: 18px; cursor: nwse-resize; background: linear-gradient(135deg, transparent 62%, var(--border-strong) 63%); }
+.agent-canvas-resize { position: absolute; }
+.agent-canvas-resize[data-card-edge="se"] { right: 0; bottom: 0; width: 18px; height: 18px; cursor: nwse-resize; background: linear-gradient(135deg, transparent 62%, var(--border-strong) 63%); }
+.agent-canvas-resize:is([data-card-edge="n"], [data-card-edge="s"]) { left: 12px; right: 18px; height: 6px; cursor: ns-resize; }
+.agent-canvas-resize[data-card-edge="n"] { top: 0; }
+.agent-canvas-resize[data-card-edge="s"] { bottom: 0; }
+.agent-canvas-resize:is([data-card-edge="e"], [data-card-edge="w"]) { top: 12px; bottom: 18px; width: 6px; cursor: ew-resize; }
+.agent-canvas-resize[data-card-edge="e"] { right: 0; }
+.agent-canvas-resize[data-card-edge="w"] { left: 0; }
+.agent-canvas-resize:hover { background: var(--border-strong); }
 .agent-canvas-marker { padding: 10px 14px; width: 140px; color: var(--text-secondary); pointer-events: none; }
 .agent-canvas-chat.terminal-dock { flex: 1; height: auto; min-width: 0; min-height: 0; overflow: hidden; border-top: 1px solid var(--border-default); }
 .agent-canvas-chat .terminal-panel { overflow-y: auto; overscroll-behavior: contain; }
