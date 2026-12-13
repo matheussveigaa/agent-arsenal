@@ -158,6 +158,28 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode, ...(key === 'Enter' ? { text: '\r' } : {}) });
       await app.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
     };
+    const shortcut = async (key, modifiers) => {
+      const event = { key, code: 'Key' + key.toUpperCase(), windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0), modifiers };
+      await app.send('Input.dispatchKeyEvent', { ...event, type: 'keyDown' });
+      await app.send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' });
+    };
+    const mainSidebar = 'document.querySelector("#workspace-sidebar")';
+    const mainToggle = 'document.querySelector(".workspace-sidebar-toggle")';
+    async function zoomTo(detail, action) {
+      for (let i = 0; i < 14 && await app.run('document.querySelector(".agent-canvas-world").dataset.detail') !== detail; i++) {
+        await tool(action);
+      }
+      assert.equal(await app.run('document.querySelector(".agent-canvas-world").dataset.detail'), detail);
+    }
+    const drag = async (x, y, dx, dy, preview = async () => {}) => {
+      await app.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', buttons: 1, x, y, clickCount: 1 });
+      try {
+        await app.send('Input.dispatchMouseEvent', { type: 'mouseMoved', button: 'left', buttons: 1, x: x + dx, y: y + dy });
+        await preview();
+      } finally {
+        await app.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', buttons: 0, x: x + dx, y: y + dy, clickCount: 1 });
+      }
+    };
     const dragHeader = async title => {
       const [x, y] = await app.run(`(() => {
         const rect = ${card(title)}.querySelector('.agent-canvas-card-select').getBoundingClientRect();
@@ -192,6 +214,11 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await click('dialog[open] [aria-label="Tipo de sessão"] button', kind);
       assert.equal(await app.run('document.querySelector(\'dialog[open] [aria-label="Tipo de sessão"] [aria-pressed="true"]\').textContent'), kind);
       await app.run(`document.querySelector("dialog[open] .harness-logo.${driver}").closest("button").click()`);
+      if (options.parentId) await app.run(`(() => {
+        const parent = document.querySelector('#parent-agent');
+        parent.value = ${JSON.stringify(options.parentId)};
+        parent.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
       if (kind === 'Orquestrador') await app.run(`(() => {
         const control = document.querySelector('dialog .orchestrator-mode input');
         if (!control.checked) control.click();
@@ -280,8 +307,18 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       }
       await action(terminal, 'Focar terminal');
       await waitFor(() => app.run('document.activeElement.classList.contains("xterm-helper-textarea")'));
+      await shortcut('b', 2);
+      assert.equal(await app.run(`${mainSidebar}.hidden`), false);
       await key('F6', 'F6', 117);
       assert(await app.run(`document.activeElement === ${card(terminal)}.querySelector('.agent-canvas-card-select')`));
+      const availableWidth = await app.run('document.querySelector(".agent-canvas-viewport").clientWidth');
+      await shortcut('b', 2);
+      assert(await app.run(`${mainSidebar}.hidden && ${mainToggle}.getAttribute('aria-expanded') === 'false'
+        && document.querySelector('.agent-canvas-viewport').clientWidth > ${availableWidth}
+        && document.querySelector('.agent-canvas-sidebar').getBoundingClientRect().width > 0`));
+      await app.run(`${mainToggle}.focus()`);
+      await key('Enter', 'Enter', 13);
+      assert(await app.run(`!${mainSidebar}.hidden && document.activeElement === ${mainToggle}`));
       await action(terminal, 'Ocultar nó');
       await waitFor(async () => !(await sessionId(terminal)));
       await app.run('document.querySelector(".agent-canvas-sidebar .canvas-hidden").click()');
@@ -383,13 +420,17 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await key('Escape', 'Escape', 27);
       await waitFor(() => app.run('!document.querySelector("[data-maximized]")'));
       assert.deepEqual(await geometry(task), overview);
-      await app.run(`document.querySelector('[data-sidebar-session-id="${childId}"]').click()`);
+      await app.run(`${childRow}.parentElement.querySelector('.canvas-more').click()`);
+      await click('.agent-canvas-sidebar-menu button', 'Focar sessão');
       await waitFor(() => app.run(`(() => {
         const board = document.querySelector('.agent-canvas-viewport').getBoundingClientRect();
         const rect = ${card(task)}.getBoundingClientRect();
         return Math.abs(rect.left + rect.right - board.left - board.right) < 2;
       })()`));
+      assert.equal((await geometry(task))[0], overview[0]);
+      assert(await app.run(`!${card(task)}.hasAttribute('data-maximized') && document.querySelector('.agent-canvas-world').dataset.detail === 'mini'`));
       assert.equal(await app.run('document.activeElement.dataset.sidebarSessionId'), childId);
+      await zoomTo('full', 'Aumentar zoom');
       await click('.agent-canvas-folders button', title);
       await waitFor(() => app.run(`(() => {
         const board = document.querySelector('.agent-canvas-viewport').getBoundingClientRect();
@@ -526,11 +567,6 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       const member = await app.run(`${card(customTitle)}.dataset.logicalId`);
       const shell = 'Shell Canvas ' + driver;
       const shellMember = await app.run(`${card(shell)}.dataset.logicalId`);
-      const shortcut = async (key, modifiers) => {
-        const event = { key, code: 'Key' + key.toUpperCase(), windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0), modifiers };
-        await app.send('Input.dispatchKeyEvent', { ...event, type: 'keyDown' });
-        await app.send('Input.dispatchKeyEvent', { ...event, type: 'keyUp' });
-      };
       await app.run(`${card(customTitle)}.querySelector('.agent-canvas-card-select').click()`);
       await app.run(`${card(shell)}.querySelector('.agent-canvas-card-select').dispatchEvent(new MouseEvent('click', {
           bubbles: true, ctrlKey: true, detail: 1,
@@ -575,6 +611,43 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       const addedId = await sessionId(areaTerminal);
       const addedMember = await app.run(`${card(areaTerminal)}.dataset.logicalId`);
       assert.deepEqual((await savedArea()).members, [member, shellMember, addedMember]);
+      await zoomTo('full', 'Aumentar zoom');
+      const listToggle = `${areaButton}.parentElement.querySelector('.canvas-toggle')`;
+      if (!await app.run(`${listToggle}.getAttribute('aria-expanded') === 'true'`)) await app.run(`${listToggle}.click()`);
+      const areaMember = title => `[...${areaButton}.closest('[data-color]').querySelectorAll('.canvas-area-member')]
+        .find(button => button.textContent.trim() === ${JSON.stringify(title)})`;
+      const focusMember = async title => {
+        await app.run(`${areaMember(title)}.click()`);
+        await waitFor(() => app.run('!document.querySelector(".agent-canvas-world[data-smooth]")'));
+      };
+      await focusMember(areaTerminal);
+      const readLayout = () => app.run(allLayout);
+      const beforeResize = await readLayout();
+      const sourceRect = (await savedArea()).rect;
+      const centerOf = expression => app.run(`(() => {
+        const rect = ${expression}.getBoundingClientRect();
+        return [(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2];
+      })()`);
+      const [resizeX, resizeY] = await centerOf(`${card(areaTerminal)}.querySelector('[data-card-edge="s"]')`);
+      await drag(resizeX, resizeY, 0, 28, async () => {
+        await waitFor(() => app.run(`parseFloat(${areaNode}.style.height) > ${sourceRect.height}`));
+        assert.deepEqual(await readLayout(), beforeResize);
+      });
+      assert((await savedArea()).rect.height > sourceRect.height);
+      await app.run('document.querySelector(".agent-canvas-viewport").focus()');
+      await shortcut('z', 2);
+      assert.deepEqual(await readLayout(), beforeResize);
+      const [dragX, dragY] = await centerOf(`${card(areaTerminal)}.querySelector('.agent-canvas-card-select')`);
+      const terminalBounds = await app.run(`${card(areaTerminal)}.getBoundingClientRect().width`);
+      const sourceX = sourceRect.x;
+      await drag(dragX, dragY, -Math.round(terminalBounds * .65), 0, async () => {
+        await waitFor(() => app.run(`parseFloat(${areaNode}.style.left) < ${sourceX}`));
+        assert.deepEqual(await readLayout(), beforeResize);
+      });
+      assert((await savedArea()).rect.x < sourceX && (await savedArea()).members.includes(addedMember));
+      await app.run('document.querySelector(".agent-canvas-viewport").focus()');
+      await shortcut('z', 2);
+      assert.deepEqual(await readLayout(), beforeResize);
       await app.run(`${card(areaTerminal)}.querySelector('.session-delete').click()`);
       await click('dialog[open] button', 'Excluir permanentemente');
       await removed(areaTerminal, addedId);
@@ -619,11 +692,66 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await shortcut('z', 2);
       await waitFor(() => app.run(`Boolean(${areaButton})`));
       assert.deepEqual((await savedArea()).members, [member, shellMember]);
-      await app.run(`${areaNode}.querySelector('.canvas-area-more').click()`);
-      await click('.canvas-action-menu button', 'Desagrupar');
-      await waitFor(() => app.run(`!${areaButton}`));
+      const linked = [];
+      for (const title of ['Primeiro subagente da área ' + driver, 'Segundo subagente da área ' + driver]) {
+        await app.run(`${areaNode}.querySelector('.canvas-area-more').click()`);
+        await launch('Subagente', driver, title, { area: areaName, parentId });
+        linked.push({ title, id: await app.run(`${card(title)}.dataset.logicalId`) });
+      }
+      const [first, second] = linked.map(entry => entry.id);
+      assert.deepEqual((await savedArea()).members, [member, shellMember, first, second]);
+      const arranged = await readLayout();
+      assert.equal(arranged.nodes[first].x, arranged.nodes[member].x + arranged.nodes[member].width + 48);
+      assert.equal(arranged.nodes[second].x, arranged.nodes[first].x);
+      assert(arranged.nodes[second].y >= arranged.nodes[first].y + arranged.nodes[first].height + 24);
+      await app.run(`${areaButton}.click()`);
+      await waitFor(() => app.run('!document.querySelector(".agent-canvas-world[data-smooth]")'));
+      const grouped = await readLayout();
+      const [groupX, groupY] = await app.run(`(() => {
+        const header = ${areaNode}.querySelector('.canvas-area-header');
+        const rect = header.getBoundingClientRect();
+        const y = Math.round(rect.top + rect.height / 2);
+        for (let x = Math.ceil(rect.left + 8); x < rect.right; x += 4) {
+          const hit = document.elementFromPoint(x, y);
+          if (header.contains(hit) && !hit.closest('input, .canvas-area-more')) return [x, y];
+        }
+        throw new Error('Cabeçalho da área inacessível para arraste');
+      })()`);
+      const groupLeft = (await savedArea()).rect.x;
+      await drag(groupX, groupY, 34, 26, async () => {
+        await waitFor(() => app.run(`parseFloat(${areaNode}.style.left) > ${groupLeft}`));
+        assert.deepEqual(await readLayout(), grouped);
+      });
+      await waitFor(async () => (await savedArea()).rect.x > groupLeft);
+      const movedGroup = await readLayout();
+      for (const id of (await savedArea()).members) {
+        assert(Math.abs((movedGroup.nodes[id].x - grouped.nodes[id].x) * grouped.camera.zoom - 34) < 1);
+        assert(Math.abs((movedGroup.nodes[id].y - grouped.nodes[id].y) * grouped.camera.zoom - 26) < 1);
+      }
+      await app.run('document.querySelector(".agent-canvas-viewport").focus()');
+      await shortcut('z', 2);
+      await waitFor(async () => (await savedArea()).rect.x === groupLeft);
+      assert.deepEqual(await readLayout(), grouped);
+      await zoomTo('mini', 'Diminuir zoom');
+      const control = await readLayout();
+      const links = () => app.run('document.querySelectorAll(".canvas-edges g").length');
+      const connectionCount = await links();
+      assert(connectionCount >= 2);
+      for (const title of [customTitle, shell, ...linked.map(entry => entry.title)]) {
+        assert(await app.run(`!${card(title)}.hidden && ${card(title)}.getBoundingClientRect().width > 0
+          && ${card(title)}.querySelector('.agent-status').getBoundingClientRect().height > 0`));
+      }
+      if (!await app.run(`${listToggle}.getAttribute('aria-expanded') === 'true'`)) await app.run(`${listToggle}.click()`);
+      await focusMember(linked[0].title);
+      assert.equal((await readLayout()).camera.zoom, control.camera.zoom);
+      assert.deepEqual((await readLayout()).nodes, control.nodes);
+      assert.equal(await links(), connectionCount);
+      assert(await app.run(`!${card(linked[0].title)}.hasAttribute('data-maximized')`));
+      await zoomTo('full', 'Aumentar zoom');
+      assert.equal(await links(), connectionCount);
+      await waitFor(() => app.run(`!${card(linked[0].title)}.hasAttribute('data-compact')`));
       assert.equal(await sessionId(customTitle), parentId);
-      launched.push({ driver, title: customTitle, parentId });
+      launched.push({ driver, title: customTitle, parentId, member, areaName, linked, firstRect: grouped.nodes[first] });
       console.log(`${driver}: lançamento, recuperação da confirmação, PTY, pastas, chat, repasse e áreas`);
     }
 
@@ -632,7 +760,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await app.send('Input.insertText', { text: 'Nome cancelado' });
     await key('Escape', 'Escape', 27);
     const emptyAreaId = await app.run('document.querySelector(".canvas-area[data-active]").dataset.areaId');
-    assert.equal(await app.run('document.querySelector(".canvas-area-name").textContent'), 'Área 1');
+    assert.equal(await app.run(`document.querySelector('.canvas-area[data-area-id="${emptyAreaId}"] .canvas-area-name').textContent`), 'Área 1');
     await app.run(`(() => {
       const board = document.querySelector('.agent-canvas-viewport');
       const rect = board.getBoundingClientRect();
@@ -643,7 +771,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await click('.canvas-action-menu button', 'Criar área');
     await waitFor(() => app.run('document.activeElement.getAttribute("aria-label") === "Nome da área"'));
     await key('Escape', 'Escape', 27);
-    assert.equal(await app.run('document.querySelectorAll(".canvas-area").length'), 2);
+    assert.equal(await app.run('document.querySelectorAll(".canvas-area").length'), launched.length + 2);
     await app.run('document.querySelector(".canvas-area[data-active] .canvas-area-more").click()');
     await click('.canvas-action-menu button', 'Desagrupar');
     const narrowTitle = 'Mapa de agentes antigravity';
@@ -669,7 +797,8 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     const viewportWidth = await app.run('document.querySelector(".agent-canvas-viewport").clientWidth');
     await action(narrowTitle, 'Fechar conversa');
     await action(narrowTitle, 'Conversa');
-    await waitFor(() => app.run('Boolean(document.querySelector(".agent-canvas-chat .orchestrator-composer"))'));
+    const narrowChat = `${card(narrowTitle)}.querySelector('.agent-canvas-chat')`;
+    await waitFor(() => app.run(`Boolean(${narrowChat}?.querySelector('.orchestrator-composer'))`));
     assert(await app.run(`(() => {
       const node = ${card(narrowTitle)};
       const panel = node.querySelector('.agent-canvas-chat');
@@ -679,9 +808,9 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         && bounds.right >= chatBounds.right && !document.querySelector('.agent-canvas-conversation')
         && document.querySelector('.agent-canvas-viewport').clientWidth === ${viewportWidth};
     })()`));
-    await app.run('document.querySelector(".agent-canvas-chat").focus()');
+    await app.run(`${narrowChat}.focus()`);
     await key('Escape', 'Escape', 27);
-    await waitFor(() => app.run('!document.querySelector(".agent-canvas-chat")'));
+    await waitFor(() => app.run(`!${narrowChat}`));
     assert.deepEqual(await geometry(narrowTitle), beforeInlineChat);
     assert(await app.run(`${card(narrowTitle)}.contains(document.activeElement)`));
 
@@ -696,6 +825,19 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await key('ArrowLeft', 'ArrowLeft', 37);
     const savedGeometry = await geometry(narrowTitle);
     const savedSession = await sessionId(narrowTitle);
+    const layoutKey = 'arsenal-canvas-v1:' + JSON.stringify([project, 'geral', 'all']);
+    await app.run(`(() => {
+      const key = ${JSON.stringify(layoutKey)};
+      const layout = JSON.parse(localStorage.getItem(key));
+      for (const { member, linked } of ${JSON.stringify(launched)}) {
+        const parent = layout.nodes[member];
+        const child = layout.nodes[linked[1].id];
+        Object.assign(child, { x: parent.x, y: parent.y });
+      }
+      localStorage.setItem(key, JSON.stringify(layout));
+    })()`);
+    await app.run(`${mainToggle}.click()`);
+    assert(await app.run(`${mainSidebar}.hidden`));
     const exited = once(child, 'exit', { signal: AbortSignal.timeout(20000) });
     await main.run('setTimeout(() => process.mainModule.require("electron").app.quit(), 10); true');
     app.close();
@@ -703,12 +845,22 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await exited;
     await boot();
     await waitFor(() => app.run('document.querySelector(".projects summary")?.textContent.includes("Projeto Canvas")'));
+    assert(await app.run(`${mainSidebar}.hidden && ${mainToggle}.getAttribute('aria-expanded') === 'false'`));
+    await app.run(`${mainToggle}.click()`);
     await click('.sidebar nav button', 'Canvas');
     await waitFor(async () => await sessionId(narrowTitle) === savedSession);
-    assert.equal(await app.run('document.querySelector(".canvas-area").dataset.areaId'), emptyAreaId);
+    assert(await app.run(`Boolean(document.querySelector('.canvas-area[data-area-id="${emptyAreaId}"]'))`));
     assert.deepEqual(await geometry(narrowTitle), savedGeometry);
     assert.equal(await sessionId(hiddenTerminal), undefined);
     assert.equal(await app.run('Boolean(document.querySelector(".agent-canvas-terminal"))'), false);
+    const recovered = await app.run(`JSON.parse(localStorage.getItem(${JSON.stringify(layoutKey)}))`);
+    for (const { areaName, member, linked, firstRect } of launched) {
+      const [first, second] = linked.map(entry => entry.id);
+      assert.deepEqual(recovered.nodes[first], firstRect);
+      assert.equal(recovered.nodes[second].x, recovered.nodes[member].x + recovered.nodes[member].width + 48);
+      assert(recovered.nodes[second].y >= recovered.nodes[first].y + recovered.nodes[first].height + 24);
+      assert(recovered.areas.find(area => area.name === areaName).members.includes(second));
+    }
     for (const { driver, title, parentId } of launched) {
       await action(title, 'Conversa');
       await waitFor(() => history(`Resposta urgente (canvas-${driver}) por`));
@@ -726,8 +878,16 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     assert(hiddenId);
 
     await app.send('Emulation.setDeviceMetricsOverride', { width: 540, height: 720, deviceScaleFactor: 1, mobile: false });
-    for (const { driver, title, parentId } of launched) {
+    for (const { driver, title, parentId, linked } of launched) {
       await click('.agent-canvas-folders button', title);
+      // A folder survives deletion of its parent while it still has children.
+      for (const child of linked) {
+        const childId = await sessionId(child.title);
+        assert(childId);
+        await app.run(`${card(child.title)}.querySelector('.session-delete').click()`);
+        await click('dialog[open].session-delete-dialog button', 'Excluir permanentemente');
+        await removed(child.title, childId);
+      }
       const row = `document.querySelector('[data-sidebar-session-id="${parentId}"]')`;
       assert(await app.run(`${row}.closest('.canvas-section').querySelector('summary').textContent === 'Fixadas'`));
       await app.run(`${row}.parentElement.querySelector('.canvas-more').click()`);
@@ -746,7 +906,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await waitFor(() => app.run('document.querySelector("dialog[open].session-delete-dialog")?.textContent.includes("A execução em andamento será encerrada.")'));
       await click('dialog[open].session-delete-dialog button', 'Excluir permanentemente');
       await removed(title, parentId);
-      assert(await app.run(`!${row} && document.querySelector('.agent-canvas-folders [aria-current="true"]').textContent === 'Todas as instâncias'`));
+      await waitFor(() => app.run(`!${row} && document.querySelector('.agent-canvas-folders [aria-current="true"]')?.textContent === 'Todas as instâncias'`));
       console.log(`${driver}: exclusão pelo card e pelo menu lateral confirmada`);
     }
 

@@ -1,4 +1,4 @@
-import { ChevronRight, CircleAlert, CircleCheck, CircleDot, Clock3, Ellipsis, EyeOff, Folder, LayoutGrid, PauseCircle, PencilLine, Pin, Search, TerminalSquare, Trash2 } from 'lucide-react';
+import { ChevronRight, CircleAlert, CircleCheck, CircleDot, Clock3, Ellipsis, EyeOff, Folder, LayoutGrid, LocateFixed, PauseCircle, PencilLine, Pin, Search, TerminalSquare, Trash2 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
@@ -21,7 +21,7 @@ const clamp = (width: number) => Math.min(420, Math.max(168, width));
 type Tree = ReturnType<typeof sidebarTree>['trees'][number];
 
 export function CanvasSidebar({ project, projectPicker, context, contexts, sessions, groups, activity, hiddenIds,
-  view, selected, closing, navigate, selectView, selectContext, openHidden, rename, onDelete, hide, areaSidebar }:
+  view, visible, selected, closing, navigate, selectView, selectContext, openHidden, rename, onDelete, hide, areaSidebar }:
   ComponentProps<typeof AgentCanvas> & { areaSidebar: Omit<ComponentProps<typeof CanvasAreaSidebar>, 'activity' | 'hidden' | 'query'> }) {
   const pinKey = 'canvas-pins:' + JSON.stringify([project, context]);
   const [pins, setPins] = useState<string[]>(() => {
@@ -248,6 +248,11 @@ export function CanvasSidebar({ project, projectPicker, context, contexts, sessi
           <Pin size={13}/> {pins.includes(canvasId(menuSession)) ? 'Desafixar sessão' : 'Fixar sessão'}</button>
         <button type="button" role="menuitem" className="context-action" disabled={closing.includes(menuSession.id)}
           onClick={() => { closeSidebarMenu(); hide(menuSession); }}><EyeOff size={13}/> Ocultar nó</button>
+        <button type="button" role="menuitem" className="context-action" onClick={() => {
+          const node = visible.find(session => canvasId(session) === canvasId(menuSession));
+          closeSidebarMenu();
+          navigate(node ?? menuSession, node ? view : 'all');
+        }}><LocateFixed size={13} aria-hidden="true"/> Focar sessão</button>
       </div>, sidebarMenu.trigger.ownerDocument.body)}
 
   </>;

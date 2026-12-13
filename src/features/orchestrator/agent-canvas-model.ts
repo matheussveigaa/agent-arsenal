@@ -1,11 +1,12 @@
 import { sessionStatus, sessionStatusTone, type AgentSession, type SessionGroup } from './agents';
 import type { Conversation, ConversationPreview, SessionActivity } from './orchestrator';
-import { canvasBounds, fitAreaMembers, moveCanvasArea, normalizeCanvasAreas, type CanvasArea } from './canvas-area-model';
+import { areaContainsCard, canvasBounds, canvasRectsOverlap, fitAreaMembers, fitCanvasAreas, moveCanvasArea, normalizeCanvasAreas, type AreaEdge, type CanvasArea } from './canvas-area-model';
 
 export type CanvasPoint = { x: number; y: number };
 export type CanvasRect = CanvasPoint & { width: number; height: number };
 export type CanvasCamera = CanvasPoint & { zoom: number };
-export type CanvasLayout = { camera: CanvasCamera; nodes: Record<string, CanvasRect>; areas?: CanvasArea[] };
+export type CanvasLayout = { camera: CanvasCamera; nodes: Record<string, CanvasRect>; areas?: CanvasArea[]; detached?: string[] };
+export type CanvasCardEdge = AreaEdge | 'se';
 export type CanvasLaunchKind = 'terminal' | 'orchestrator' | 'subagent';
 export type CanvasOrigin = { project: string; context: string; view: string; kind: CanvasLaunchKind; point?: CanvasPoint; parent?: string; areaId?: string };
 export const canvasId = (session: AgentSession) => session.canvasId ?? session.id;
@@ -85,7 +86,8 @@ export function readCanvasLayout(project: string, context: string, view: string)
     if (saved && Number.isFinite(saved.camera?.x) && Number.isFinite(saved.camera?.y)
       && Number.isFinite(saved.camera?.zoom) && saved.camera.zoom > 0 && saved.nodes) {
       return view === 'all' && saved.areas !== undefined
-        ? { ...saved, areas: normalizeCanvasAreas(saved.areas).map(area => fitAreaMembers(area, saved.nodes)) }
+        ? { ...saved, areas: normalizeCanvasAreas(saved.areas).map(area => fitAreaMembers(area, saved.nodes)),
+          ...(Array.isArray(saved.detached) ? { detached: saved.detached.filter(id => typeof id === 'string') } : {}) }
         : { camera: saved.camera, nodes: saved.nodes };
     }
   } catch { /* A missing preference starts with an empty layout. */ }
@@ -108,8 +110,7 @@ export function placeCanvasNode(layout: CanvasLayout, id: string, point?: Canvas
   if (!point) {
     const existing = [...Object.values(layout.nodes), ...(layout.areas ?? []).map(area => area.rect)];
     let index = 0;
-    while (existing.some(node => x < node.x + node.width + 16 && x + initialSize.width + 16 > node.x
-      && y < node.y + node.height + 16 && y + initialSize.height + 16 > node.y)) {
+    while (existing.some(node => canvasRectsOverlap({ x, y, ...initialSize }, node, 16))) {
       index++;
       x = index % 3 * 452;
       y = Math.floor(index / 3) * 317;
@@ -119,6 +120,14 @@ export function placeCanvasNode(layout: CanvasLayout, id: string, point?: Canvas
   const owner = layout.areas?.find(area => area.members.includes(id));
   return owner ? { ...layout, nodes, areas: layout.areas?.map(area => area === owner ? fitAreaMembers(area, nodes) : area) }
     : { ...layout, nodes };
+}
+
+export function resizeCanvasCard(rect: CanvasRect, edge: CanvasCardEdge, dx: number, dy: number): CanvasRect {
+  const left = edge === 'w' ? Math.min(rect.x + dx, rect.x + rect.width - 280) : rect.x;
+  const top = edge === 'n' ? Math.min(rect.y + dy, rect.y + rect.height - 180) : rect.y;
+  const right = rect.x + (edge.includes('e') ? Math.max(280, rect.width + dx) : rect.width);
+  const bottom = rect.y + (edge.includes('s') ? Math.max(180, rect.height + dy) : rect.height);
+  return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
 export function zoomCanvas(camera: CanvasCamera, point: CanvasPoint, scale: number): CanvasCamera {
@@ -162,8 +171,12 @@ export function centerCanvas(rect: CanvasRect, width: number, height: number, cu
   if (onlyOutside && current.zoom >= .75 && left >= 0 && top >= 0 &&
     left + rect.width * current.zoom <= width && top + rect.height * current.zoom <= height) return current;
   const zoom = Math.max(.15, Math.min(1, (width - 32) / rect.width, (height - 32) / rect.height));
-  return { x: (width - rect.width * zoom) / 2 - rect.x * zoom,
-    y: (height - rect.height * zoom) / 2 - rect.y * zoom, zoom };
+  return centerCanvasAtZoom(rect, width, height, { ...current, zoom });
+}
+
+export function centerCanvasAtZoom(rect: CanvasRect, width: number, height: number, { zoom }: CanvasCamera): CanvasCamera {
+  return { x: width / 2 - (rect.x + rect.width / 2) * zoom,
+    y: height / 2 - (rect.y + rect.height / 2) * zoom, zoom };
 }
 
 export function canvasLinks(visible: AgentSession[], sessions: AgentSession[]) {
@@ -174,6 +187,67 @@ export function canvasLinks(visible: AgentSession[], sessions: AgentSession[]) {
     const child = canvasId(session);
     return parent && parent !== child && ids.has(parent) ? [{ parent, child, session }] : [];
   });
+}
+
+export function prepareCanvasNodes(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[]): CanvasLayout {
+  const placed = visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)), layout);
+  return reconcileCanvasAreaLinks(placed, sessions, layout.nodes);
+}
+
+export function reconcileCanvasAreaLinks(layout: CanvasLayout, sessions: AgentSession[], saved = layout.nodes): CanvasLayout {
+  if (!layout.areas?.length) return layout;
+  const links = canvasLinks(canvasSessions(sessions, [], 'all'), sessions);
+  const owned = new Map(layout.areas.flatMap(area => area.members.map(id => [id, area.id] as const)));
+  const areas = new Map(layout.areas.map(area => [area.id, area]));
+  const detached = new Set(layout.detached);
+  const nodes = { ...layout.nodes };
+  const changed = new Set<string>();
+  const inherited = new Set<string>();
+  const ordered: typeof links = [];
+  const byChild = new Map(links.map(link => [link.child, link]));
+  const visited = new Set<string>();
+
+  function assign(link: (typeof links)[number]) {
+    const { child, parent } = link;
+    if (visited.has(child)) return;
+    visited.add(child);
+    const ancestor = byChild.get(parent);
+    if (ancestor) assign(ancestor);
+    const area = areas.get(owned.get(parent) ?? '');
+    const owner = owned.get(child);
+    if (!area || (owner ? owner !== area.id : detached.has(child))) return;
+    if (!owner) {
+      areas.set(area.id, { ...area, members: [...area.members, child] });
+      owned.set(child, area.id);
+      changed.add(child);
+      inherited.add(child);
+    }
+    ordered.push(link);
+  }
+
+  for (const link of links) assign(link);
+  const unplaced = new Set(ordered.filter(({ child, parent }) => nodes[parent] && !saved[child]).map(({ child }) => child));
+
+  for (const { child, parent } of ordered) {
+    const area = areas.get(owned.get(parent)!)!;
+    const anchor = nodes[parent], card = nodes[child];
+    if (!anchor || !card) continue;
+    unplaced.delete(child);
+    const occupied = Object.entries(nodes).filter(([id]) => id !== child && !unplaced.has(id));
+    if (saved[child] && (!inherited.has(child) || areaContainsCard(area, card)) && !occupied.some(([id, rect]) =>
+      owned.get(id) === area.id && canvasRectsOverlap(card, rect))) continue;
+    const next = { ...card, x: anchor.x + anchor.width + 48, y: anchor.y };
+    const column = occupied.map(([, rect]) => rect)
+      .filter(rect => next.x < rect.x + rect.width + 24 && next.x + next.width + 24 > rect.x)
+      .sort((a, b) => a.y - b.y);
+    for (const rect of column) {
+      if (canvasRectsOverlap(next, rect, 24)) next.y = rect.y + rect.height + 24;
+    }
+    nodes[child] = next;
+    changed.add(child);
+  }
+
+  return changed.size ? fitCanvasAreas({ ...layout, nodes, areas: [...areas.values()] }, [...changed]) : layout;
 }
 
 export function canvasCurve(a: CanvasRect, b: CanvasRect) {
