@@ -1187,20 +1187,35 @@ async function verifyChatHistory(app, task) {
         dock.style.removeProperty('width');
         return { singleRow, withinBar, ordered, forceLabel };
       })()`), { singleRow: true, withinBar: true, ordered: true, forceLabel: 'Forçar envio' });
-      const respondToDelegation = async (task, decision) => {
+      const respondToDelegation = async (task, decision, verify = []) => {
         await waitFor(() => app.run(`document.querySelector('.conversation-approval')?.textContent.includes(${JSON.stringify(task)})`));
+        const preview = await app.run('document.querySelector(".conversation-approval").textContent');
+        for (const detail of verify) assert(preview.includes(detail), preview);
         await app.run(`Array.from(document.querySelectorAll('.conversation-approval button'))
           .find(button => button.textContent === ${JSON.stringify(decision)}).click()`);
       };
       await respondToDelegation('Tarefa recusada pelo chat', 'Negar');
-      await respondToDelegation('Conferir a documentação pelo chat', 'Permitir uma vez');
+      const model = { claude: 'claude-sonnet-test', codex: 'gpt-6.2-sol', antigravity: 'gemini-pro' }[target];
+      await respondToDelegation('Conferir a documentação pelo chat', 'Permitir uma vez',
+        [`Modelo: ${model} (escolhido)`, 'Esforço: high (escolhido)', 'Provedor:']);
       await waitFor(() => chatContains('Repasse de documentação recebido por ' + target));
+      await fill(composer, 'chat-mcp-status-test');
+      await sendChat();
+      await waitFor(() => chatContains('Subagente concluído confirmado pelo MCP'));
+      if (target === 'codex') {
+        for (const [action, button] of [['decline', 'Negar'], ['accept', 'Permitir uma vez']]) {
+          await fill(composer, 'codex-mcp-approval-test ' + action);
+          await sendChat();
+          await respondToDelegation('Permitir a consulta MCP de teste?', button);
+          await waitFor(() => chatContains('Decisão MCP recebida: ' + action));
+        }
+      }
       assert(await chatContains('Integração MCP verificada por ' + target));
       assert(await chatContains('Skills aplicadas · Skill multi teste A'));
       assert.equal(await app.run('document.querySelector(".chat-integrations input:checked")'), null);
       const delegated = (await readAgentMemory()).agents.filter(agent => agent.parentId === original.id && agent.driver === target);
-      assert.deepEqual(delegated.map(({ task, driver }) => ({ task, driver })),
-        [{ task: 'Conferir a documentação pelo chat', driver: target }]);
+      assert.deepEqual(delegated.map(({ task, driver, model, effort }) => ({ task, driver, model, effort })),
+        [{ task: 'Conferir a documentação pelo chat', driver: target, model, effort: 'high' }]);
       const bridge = (await fixtureEvents()).findLast(event => event.name === target && event.value.mcpUrl).value.mcpUrl;
       await assert.rejects(fetch(bridge));
       await app.run(`document.querySelector('${integrations}').click()`);

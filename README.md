@@ -50,6 +50,10 @@ No chat integrado, use **Skills** ou `/skills` para anexar uma ou mais skills à
 
 No Claude Code, Codex e Antigravity, o chat pode consultar a biblioteca do Agent Arsenal e delegar pelo próprio texto. Envie, por exemplo, “Lance um subagente para revisar a documentação da API e me traga os achados”. Aprove o lançamento no chat. O subagente usa o provedor e a configuração de modelo do turno, aparece na árvore do contexto e encaminha o resultado ao orquestrador quando concluir. Com **Modo autônomo** ativo, o chat aprova o lançamento automaticamente. O atalho `/subagente` abre o formulário para configurar a delegação manualmente.
 
+O chat do Arsenal centraliza as aprovações de lançamento de subagentes e agendamento de crons da integração interna. No Codex, o chat também apresenta pedidos simples de confirmação de servidores MCP externos. Quando o servidor exige preencher um formulário ou confirmar uma URL, o chat cancela a solicitação e informa a limitação.
+
+Peça no chat para consultar os modelos e esforços do provedor atual ou para lançar um subagente com uma combinação específica. O cartão de aprovação e o retorno do lançamento mostram o provedor, o modelo e o esforço. Campos omitidos seguem a configuração automática. Peça também o estado dos subagentes vinculados ao chat, incluindo os que aguardam vaga ou liberação de escopo.
+
 Abra **MCP** ou digite `/mcp` para ver os comandos do provedor. Configure servidores externos no CLI, seguindo o transporte e a autenticação do serviço. Para testar com a documentação pública da OpenAI, execute um dos comandos abaixo no terminal do projeto e peça ao chat para consultar o servidor `openai_docs` na próxima mensagem.
 
 ```sh

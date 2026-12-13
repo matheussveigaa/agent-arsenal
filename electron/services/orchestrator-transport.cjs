@@ -1,18 +1,18 @@
 const { EventEmitter } = require('node:events');
 const { randomUUID } = require('node:crypto');
-const { configuredArgs, reportedModel, lightweightRole, remainingQuota, subagentOptions } = require('../providers/models.cjs');
+const { configuredArgs, reportedModel, lightweightRole, remainingQuota, subagentOptions, explicitSubagentOptions } = require('../providers/models.cjs');
 const { accumulateProviderUsage, conversationTokenTotals } = require('../providers/usage.cjs');
 const { startWorker } = require('./worker-transport.cjs');
 const { approvalAdapter } = require('../providers/registry.cjs');
 const { snapshotOpenSpecChanges } = require('./plan-review.cjs');
-const { openChatMcp, toolText } = require('./chat-mcp.cjs');
+const { openChatMcp, toolText, toolData } = require('./chat-mcp.cjs');
 const { extractOrchestratorContext, workflowSummary, stepOutcome, nextWorkflowStep, finishWorkflow, workflowBatch, workflowInput, nextWorkflowBatch, hasWorkflowLoop, stopWorkflowLoop, resolvePlanReviewWorkflowStep, requestPlanRevisionWorkflowStep } = require('./workflows.cjs');
 const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode, parseCavemanMode } = require('./caveman.cjs');
 const { subagentScopePrompt } = require('./subagent-scheduler.cjs');
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
-  cronActions, onPlanReviewReady, loadModels = undefined, getLimits = () => [], saveTaskUsage = undefined, prepareWorkflowPrompt = undefined,
+  cronActions, onPlanReviewReady, loadModels = undefined, listChatChildren = undefined, getLimits = () => [], saveTaskUsage = undefined, prepareWorkflowPrompt = undefined,
   cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
   const events = new EventEmitter();
   const queue = [];
@@ -44,22 +44,85 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   let effective = {};
   const emptyPreview = { drafts: [], tools: [] };
   const mcpName = 'agent_arsenal_' + randomUUID().slice(0, 8);
+  const queuedChatChildren = new Map();
+  const failedChatChildren = new Map();
   let catalogProbe;
+
+  function chatModelCatalog(turnDriver) {
+    if (!catalogProbe || catalogProbe.driver !== turnDriver || catalogProbe.expires <= Date.now()) {
+      const probe = { driver: turnDriver, expires: Date.now() + 300000,
+        result: Promise.resolve().then(() => loadModels?.(turnDriver)).then(models => {
+          if (!models?.length) probe.expires = Date.now() + 15000;
+          return models ?? [];
+        }).catch(() => {
+          probe.expires = Date.now() + 15000;
+          return [];
+        }) };
+      catalogProbe = probe;
+    }
+    return catalogProbe.result;
+  }
 
   async function childSettings(turnDriver, inherited, explicit, role) {
     const limits = getLimits();
     if ((!explicit?.model && (role === 'explore' || role === 'test')) || remainingQuota(limits) <= 40) {
-      if (!catalogProbe || catalogProbe.driver !== turnDriver || catalogProbe.expires <= Date.now()) {
-        const probe = { driver: turnDriver, expires: Date.now() + 300000,
-          result: Promise.resolve().then(() => loadModels?.(turnDriver)).then(models => models ?? []).catch(() => {
-            probe.expires = Date.now() + 15000;
-            return [];
-          }) };
-        catalogProbe = probe;
-      }
-      return subagentOptions(inherited, explicit, await catalogProbe.result, role, limits);
+      return subagentOptions(inherited, explicit, await chatModelCatalog(turnDriver), role, limits);
     }
     return subagentOptions(inherited, explicit, [], role, limits);
+  }
+
+  async function listSubagents(id, offset) {
+    const saved = await listChatChildren?.() ?? [];
+    const children = new Map([...failedChatChildren, ...queuedChatChildren]);
+    for (const child of saved) children.set(child.id, child);
+    if (id) {
+      const child = children.get(id);
+      return child ? toolData({ subagents: [child] }) : toolText('Subagente não encontrado neste chat.', true);
+    }
+    const ordered = [...children.values()].sort((a, b) => Number(b.status === 'queued') - Number(a.status === 'queued')
+      || b.startedAt.localeCompare(a.startedAt));
+    const end = offset + 25;
+    return toolData({ subagents: ordered.slice(offset, end), nextOffset: end < ordered.length ? end : null });
+  }
+
+  function startChatChild(child, signal, onStarted, canQueue) {
+    const { id, task, driver: provider, configuration: { model, effort }, modelSource, effortSource } = child;
+    const details = { id, task: task.slice(0, 500), provider, model: model ?? null, effort: effort ?? null,
+      modelSource, effortSource, startedAt: new Date().toISOString() };
+    const queued = { ...details, status: 'queued' };
+    const launchAbort = new AbortController();
+    const cancel = () => launchAbort.abort(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+    if (signal.aborted) cancel();
+    const detach = () => signal.removeEventListener('abort', cancel);
+    const describe = (message, info) => toolData(info, `${message} (ID: ${info.id}). ${child.preview}\nO repasse será entregue ao chat quando houver resultado.`);
+    let replyQueued;
+    const waiting = new Promise(resolve => { replyQueued = resolve; });
+    const started = Promise.resolve().then(() => launchChatChild({ ...child, signal: launchAbort.signal, onWait() {
+      queuedChatChildren.set(id, queued);
+      activity('notice', 'Subagente aguardando vaga ou liberação do escopo · ' + task.slice(0, 300));
+      if (canQueue && !launchAbort.signal.aborted) {
+        replyQueued(describe('Subagente na fila', queued));
+      }
+    } })).then(session => {
+      onStarted(session);
+      activity('notice', 'Subagente iniciado · ' + task.slice(0, 300));
+      return describe('Subagente iniciado', { ...details, id: session.id, status: 'running' });
+    }).catch(error => {
+      if (queuedChatChildren.has(id)) {
+        failedChatChildren.set(id, { ...details, status: launchAbort.signal.aborted ? 'interrupted' : 'failed' });
+        if (failedChatChildren.size > 25) failedChatChildren.delete(failedChatChildren.keys().next().value);
+        if (canQueue && !launchAbort.signal.aborted) activity('error', 'Falha ao iniciar subagente da fila. ' + error.message);
+      }
+      return toolText(error.message, true);
+    }).finally(() => {
+      detach();
+      queuedChatChildren.delete(id);
+    });
+    return canQueue ? Promise.race([started, waiting]).then(result => {
+      detach();
+      return result;
+    }) : started;
   }
 
   function state() {
@@ -273,25 +336,38 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             const workflowManaged = Boolean(activeStep?.transitions.some(item => item.waitForSubagents));
             chatMcp = await openChatMcp(mcpName, {
               skills: loadSkills,
-              async launch(task, signal, role, scope) {
+              async models() {
+                const models = await chatModelCatalog(turnDriver);
+                if (!models.length) throw new Error('O provedor atual não retornou seu catálogo de modelos.');
+                return { provider: turnDriver.id, models };
+              },
+              subagents: listSubagents,
+              async launch(task, signal, role, scope, requested) {
                 if (signal.aborted || closing || interrupted || !worker) return toolText('O turno foi encerrado.', true);
-                const launchKey = JSON.stringify([task, role, scope]);
+                const launchKey = JSON.stringify([task, role, scope, requested]);
                 if (launched.has(launchKey)) return launched.get(launchKey);
                 if (launching) return toolText('Aguarde a solicitação de subagente em andamento.', true);
                 launching = true;
                 try {
-                  const detail = [task, subagentScopePrompt(scope)].filter(Boolean).join('\n\n');
+                  const childRole = role ?? lightweightRole(task);
+                  const explicit = requested.model !== undefined || requested.effort !== undefined;
+                  const options = explicit
+                    ? explicitSubagentOptions(turnDriver.id, { ...settings, model: settings.model ?? effective.model },
+                      requested, await chatModelCatalog(turnDriver), childRole, getLimits())
+                    : await childSettings(turnDriver, settings, undefined, childRole);
+                  if (closing || interrupted || signal.aborted || !worker) return toolText('O turno foi encerrado.', true);
+                  const modelSource = requested.model !== undefined ? 'escolhido' : 'automático';
+                  const effortSource = requested.effort !== undefined ? 'escolhido' : 'automático';
+                  const preview = `Provedor: ${turnDriver.displayName}\nModelo: ${options.model ?? 'padrão do provedor'} (${modelSource})\nEsforço: ${options.effort ?? 'padrão do modelo'} (${effortSource})`;
+                  const detail = [preview, task, subagentScopePrompt(scope)].filter(Boolean).join('\n\n');
                   const allowed = await worker.requestApproval({ title: 'Lançar subagente no Agent Arsenal', detail, cwd }, signal);
                   if (!allowed || closing || interrupted || signal.aborted) return toolText('Lançamento não autorizado.', true);
-                  const options = await childSettings(turnDriver, settings, undefined, role ?? lightweightRole(task));
-                  if (closing || interrupted || signal.aborted) return toolText('O turno foi encerrado.', true);
-                  const child = await launchChatChild({ driver: turnDriver.id, task, configuration: options, signal, workflowManaged, scope,
-                    onWait: () => activity('notice', 'Subagente aguardando vaga ou liberação do escopo · ' + task.slice(0, 300)),
-                    taskId: activeWorkflow?.id ?? turn.id, role: role ?? lightweightRole(task) });
-                  if (activeWorkflow && child?.wait) launchedSubagents.push({ id: child.id, task, wait: child.wait, stop: child.stop });
-                  const reply = toolText(`Subagente iniciado na árvore da sessão (ID: ${child.id}). O repasse será entregue ao chat quando houver resultado.`);
-                  launched.set(launchKey, reply);
-                  activity('notice', 'Subagente iniciado · ' + task.slice(0, 300));
+                  const reply = await startChatChild({ id: randomUUID(), driver: turnDriver.id, task, configuration: options,
+                    workflowManaged, scope, preview, modelSource, effortSource,
+                    taskId: activeWorkflow?.id ?? turn.id, role: childRole }, signal, child => {
+                    if (activeWorkflow && child?.wait) launchedSubagents.push({ id: child.id, task, wait: child.wait, stop: child.stop });
+                  }, !activeWorkflow);
+                  if (!reply.isError) launched.set(launchKey, reply);
                   return reply;
                 } finally {
                   launching = false;

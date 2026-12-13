@@ -5,6 +5,7 @@ const { normalizeSubagentScope } = require('./subagent-scheduler.cjs');
 
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const text = (value, isError = false) => ({ content: [{ type: 'text', text: value }], ...(isError && { isError }) });
+const data = (value, message = JSON.stringify(value)) => ({ ...text(message), structuredContent: value });
 const field = (name, type, extra) => [name, { type, ...extra }];
 const schema = (fields, required = fields.map(([name]) => name)) => ({
   type: 'object', properties: Object.fromEntries(fields), required, additionalProperties: false,
@@ -23,9 +24,23 @@ const baseTools = [
     annotations: { readOnlyHint: true },
   },
   {
+    name: 'list_subagent_models',
+    description: 'Lista os modelos e esforços disponíveis para subagentes do provedor atual. Consulte antes de escolher model ou effort.',
+    inputSchema: schema([]),
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'list_subagents',
+    description: 'Consulta os subagentes vinculados a este chat e seus estados. Use id para consultar um subagente específico ou offset para consultar lançamentos mais antigos.',
+    inputSchema: schema([field('id', 'string', { minLength: 1, maxLength: 100 }),
+      field('offset', 'integer', { minimum: 0 })], []),
+    annotations: { readOnlyHint: true },
+  },
+  {
     name: 'launch_subagent',
-    description: 'Inicia um subagente vinculado a este chat, com o mesmo provedor e pasta. Declare em scope os caminhos relativos de leitura e escrita para permitir trabalho paralelo seguro. Use explore para busca e leitura, test para executar testes sem corrigir código e general para as demais tarefas. Use quando o usuário solicitar delegação. O repasse chegará ao chat quando terminar.',
+    description: 'Inicia ou coloca na fila um subagente vinculado a este chat, com o mesmo provedor e pasta. Use model e effort para aplicar escolhas explícitas de list_subagent_models. Declare em scope os caminhos de leitura e escrita. Use explore para busca e leitura, test para executar testes e general para as demais tarefas. Consulte list_subagents para acompanhar. O repasse chegará ao chat quando terminar.',
     inputSchema: schema([field('task', 'string', { minLength: 1, maxLength: 10000 }), field('role', 'string', { enum: ['explore', 'test', 'general'] }),
+      field('model', 'string', { minLength: 1, maxLength: 160 }), field('effort', 'string', { minLength: 1, maxLength: 12 }),
       field('scope', 'object', schema(['read', 'write'].map(key => field(key, 'array', { items: { type: 'string', maxLength: 240 }, maxItems: 32 })), []))], ['task']),
     annotations: { destructiveHint: false, openWorldHint: true },
   },
@@ -72,7 +87,7 @@ const cronTools = [
   },
 ];
 
-async function callTool({ name, arguments: rawArgs = {} }, actions, signal) {
+async function callTool({ name, arguments: rawArgs = {} }, actions, signal, activeTools) {
   /** @type {Record<string, any>} */
   const args = rawArgs;
   if (!args || typeof args !== 'object' || Array.isArray(args)) return text('Argumentos inválidos.', true);
@@ -87,12 +102,18 @@ async function callTool({ name, arguments: rawArgs = {} }, actions, signal) {
     if (!skill) return text('Skill indisponível. Consulte list_skills.', true);
     return text([skill.name, skill.skillDirectory && 'Pasta da skill: ' + skill.skillDirectory, skill.instructions].filter(Boolean).join('\n\n'));
   }
+  if (name === 'list_subagent_models' && actions.models) return data(await actions.models());
+  if (name === 'list_subagents' && actions.subagents
+    && (args.id === undefined || (typeof args.id === 'string' && args.id.trim() && args.id.length <= 100))
+    && (args.offset === undefined || (Number.isSafeInteger(args.offset) && args.offset >= 0))) {
+    return actions.subagents(args.id?.trim(), args.offset ?? 0);
+  }
   if (name === 'launch_subagent' && typeof args.task === 'string' && args.task.trim() && args.task.length <= 10000
     && !args.task.includes('\0') && (args.role === undefined || ['explore', 'test', 'general'].includes(args.role))) {
     let scope;
     try { scope = normalizeSubagentScope(args.scope); }
     catch (error) { return text(error.message, true); }
-    return scope ? actions.launch(args.task.trim(), signal, args.role, scope) : actions.launch(args.task.trim(), signal, args.role);
+    return actions.launch(args.task.trim(), signal, args.role, scope, { model: args.model, effort: args.effort });
   }
   if (actions.cron) {
     if (name === 'schedule_cron' && typeof args.task === 'string' && args.task.trim()
@@ -110,11 +131,15 @@ async function callTool({ name, arguments: rawArgs = {} }, actions, signal) {
       return actions.cron.cancel(args.id.trim());
     }
   }
-  return text('Ferramenta desconhecida ou argumentos inválidos.', true);
+  const available = activeTools.some(tool => tool.name === name);
+  return text(available ? 'Argumentos inválidos. Consulte o esquema em tools/list.'
+    : 'Ferramenta indisponível neste chat. Consulte tools/list.', true);
 }
 
 async function openChatMcp(name, actions) {
-  const activeTools = actions?.cron ? [...baseTools, ...cronTools] : baseTools;
+  const activeTools = (actions.cron ? [...baseTools, ...cronTools] : baseTools)
+    .filter(tool => tool.name !== 'list_subagent_models' || actions.models)
+    .filter(tool => tool.name !== 'list_subagents' || actions.subagents);
   const path = '/' + randomUUID();
   let active = 0;
   const server = createServer(async (req, res) => {
@@ -161,7 +186,7 @@ async function openChatMcp(name, actions) {
       } else if (method === 'ping') result = {};
       else if (method === 'tools/list') result = { tools: activeTools };
       else if (method === 'tools/call') {
-        try { result = await callTool(params ?? {}, actions, controller.signal); }
+        try { result = await callTool(params ?? {}, actions, controller.signal, activeTools); }
         catch (error) { result = text(error.message, true); }
       } else return json(200, { ...reply, error: { code: -32601, message: 'Method not found' } });
       json(200, { ...reply, result });
@@ -180,7 +205,12 @@ async function openChatMcp(name, actions) {
     acpServer: { type: 'http', name, url, headers: [] },
     args(driver, args) {
       if (driver === 'codex') {
-        return [...args, '-c', `mcp_servers.${name}.url=${JSON.stringify(url)}`, '-c', `mcp_servers.${name}.tool_timeout_sec=300`];
+        const serverConfig = `mcp_servers.${name}`;
+        const approvalArgs = activeTools.filter(tool => ['launch_subagent', 'schedule_cron'].includes(tool.name))
+          .flatMap(tool => ['-c', `${serverConfig}.tools.${tool.name}.approval_mode="approve"`]);
+        // These operations request approval in the Arsenal chat after the call reaches the local bridge.
+        return [...args, '-c', `${serverConfig}.url=${JSON.stringify(url)}`,
+          '-c', `${serverConfig}.tool_timeout_sec=300`, ...approvalArgs];
       }
       return [...args, '--mcp-config', JSON.stringify({ mcpServers: { [name]: { type: 'http', url } } }),
         '--allowedTools', activeTools.map(tool => `mcp__${name}__${tool.name}`).join(',')];
@@ -192,4 +222,4 @@ async function openChatMcp(name, actions) {
   };
 }
 
-module.exports = { openChatMcp, toolText: text };
+module.exports = { openChatMcp, toolText: text, toolData: data };

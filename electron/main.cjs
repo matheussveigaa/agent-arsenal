@@ -888,6 +888,18 @@ async function startSession(options, directory, contextStorage, restore, workflo
             markdown: report,
           }),
           loadSkills: () => registry.load(directory),
+          listChatChildren: async () => {
+            const { agents } = await memory.getContext(contextStorage, contextId, { sessionId: id });
+            return agents.filter(agent => agent.parentId === id && agent.mode === 'background-subagent').map(agent => {
+              const live = sessions.get(agent.id);
+              const exitCode = live?.exitCode ?? agent.exitCode;
+              const status = live?.stopping || agent.interrupted || exitCode === 130 ? 'interrupted'
+                : exitCode === 0 ? 'completed' : exitCode !== undefined ? 'failed'
+                  : live || agent.live ? 'running' : 'unknown';
+              return { id: agent.id, task: agent.task, provider: agent.driver, model: agent.effective?.model ?? agent.model ?? null,
+                effort: agent.effective?.effort ?? agent.effort ?? null, startedAt: agent.startedAt, status, exitCode };
+            });
+          },
           cronActions: {
             create: input => cronScheduler.create({ ...input, parentId: id, project: directory, contextId: context.id }),
             list: () => cronScheduler.listForParent(id),
@@ -896,7 +908,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
           },
           launchChatChild: async child => {
             const session = await launchSession({ ...child.configuration, driver: child.driver, mode: 'background-subagent',
-              contextId, parentId: id, prompt: child.task, workflowManaged: Boolean(child.workflowManaged),
+              contextId, parentId: id, reservedId: child.id, prompt: child.task, workflowManaged: Boolean(child.workflowManaged),
               taskId: child.taskId, taskRole: child.role, autoRouted: true, subagentScope: child.scope, onWait: child.onWait,
               cavemanMode: terminal.state().cavemanMode },
               directory, contextStorage, undefined, undefined, child.signal);
