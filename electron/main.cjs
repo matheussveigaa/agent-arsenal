@@ -48,6 +48,7 @@ const { createShellTerminalService } = require('./services/shell-terminal.cjs');
 const { registerShellTerminalIpc } = require('./ipc/shell-terminal.ipc.cjs');
 const pkg = require('../package.json');
 const worktrees = require('./services/worktrees.cjs');
+const { createCheckpointStore } = require('./services/turn-checkpoints.cjs');
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.agentarsenal.desktop');
 const windowIcon = path.join(__dirname, process.platform === 'win32' ? '../resources/icon.ico' : '../resources/icon-512.png');
@@ -87,7 +88,8 @@ function watchContexts(directory) {
   void contextWatcher?.close();
   contextWatcher = chokidar.watch(directory, { ignoreInitial: true, followSymlinks: false });
   contextWatcher.on('all', (_, file) => {
-    if (!file.endsWith('.tmp') && !file.endsWith('.log') && !file.endsWith('.chat.json')) contextChanged();
+    if (!file.endsWith('.tmp') && !file.endsWith('.log') && !file.endsWith('.chat.json')
+      && !file.includes('.checkpoints')) contextChanged();
   }).on('error', error => console.warn('Context watcher:', error.message));
 }
 
@@ -637,6 +639,9 @@ registerShellTerminalIpc(ipcMain, { shellTerminal, getProject: () => project });
 
 ipcMain.handle('agent:conversation-git', (_, expected, contextId, id, includePulls) => controller.readConversationGit(expected, contextId, id, includePulls));
 ipcMain.handle('agent:conversation', (_, expected, contextId, id, before) => controller.readConversation(expected, contextId, id, before));
+ipcMain.handle('checkpoint:list', (_, expected, contextId, id) => controller.listCheckpoints(expected, contextId, id));
+ipcMain.handle('checkpoint:preview', (_, expected, contextId, id, checkpointId) => controller.previewCheckpoint(expected, contextId, id, checkpointId));
+ipcMain.handle('checkpoint:restore', (_, expected, contextId, id, checkpointId, options) => controller.restoreCheckpoint(expected, contextId, id, checkpointId, options));
 
 ipcMain.handle('session:refresh-limits', (event, expected, contextId, id) => {
   if (event.senderFrame !== window?.webContents.mainFrame) return;
@@ -895,9 +900,10 @@ async function startSession(options, directory, contextStorage, restore, workflo
     parentName: parentRecord?.name, taskId: options.taskId ?? workflowChild?.taskId ?? restore?.previous.taskId,
     skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName,
     skills: skills.length ? skills.map(({ id, scope }) => ({ id, scope })) : restore?.previous.skills,
+    ...(restore?.previous.pendingRestoreNotice && !background ? { pendingRestoreNotice: restore.previous.pendingRestoreNotice } : {}),
     startedAt,
   });
-  activeMemoryRuns.set(id, { storage: contextStorage, contextId: context.id, directory, rename: run.rename });
+  activeMemoryRuns.set(id, { storage: contextStorage, contextId: context.id, directory, rename: run.rename, pendingRestoreNotice: run.pendingRestoreNotice });
   const complete = async (code, report) => {
     try {
       const wasInterrupted = Boolean(record?.interrupted) && (!background || code !== 0);
@@ -941,6 +947,10 @@ async function startSession(options, directory, contextStorage, restore, workflo
         }
       });
     }
+    const checkpointStore = integrated
+      ? createCheckpointStore(memory.sessionCheckpointsDir(contextStorage, context.id, id))
+      : undefined;
+    let activeTurnStartSeq = null;
     terminal = workflowChild ? workflowChild.start(workingDirectory) : background
       ? startWorker(command, commandArgs, workingDirectory, driver, undefined, undefined,
         { resumed: Boolean(nativeResume), nativeTotal: usage.nativeTotal })
@@ -948,6 +958,33 @@ async function startSession(options, directory, contextStorage, restore, workflo
         ? startOrchestrator({ command, prefix: commandArgs, cwd: workingDirectory, driver,
           configuration, nativeId: nativeResume ? savedIdentity : undefined, newIdentity, commandApprovals, usage,
           persistHandoff: () => record.saveOutput(true),
+          checkpoints: checkpointStore ? {
+            async beforeTurn({ turnId, label }) {
+              activeTurnStartSeq = (record?.conversation?.history()?.at(-1)?.seq ?? 0) + 1;
+              return checkpointStore.capture({ workingDirectory, phase: 'before', turnId, label });
+            },
+            async afterTurn({ turnId, label, exitCode, interrupted: wasInterrupted, failed: wasFailed }) {
+              const afterCp = await checkpointStore.capture({ workingDirectory, phase: 'after', turnId, label });
+              if (record?.conversation && activeTurnStartSeq !== null) {
+                const history = record.conversation.history();
+                for (let i = history.length - 1; i >= 0; i--) {
+                  const entry = history[i];
+                  if (entry.seq < activeTurnStartSeq) break;
+                  if (entry.kind === 'assistant') {
+                    record.conversation.setCheckpoint(entry, afterCp.id, 'after');
+                    break;
+                  }
+                }
+                await record.saveOutput(true).catch(error => console.warn('Checkpoint conversation save:', error.message));
+                updated();
+              }
+              activeTurnStartSeq = null;
+              if (exitCode === 0 && !wasInterrupted && !wasFailed) {
+                await run.pendingRestoreNotice(null).catch(error => console.warn('Consume restore notice:', error.message));
+              }
+              return afterCp;
+            },
+          } : undefined,
           chatProviders: drivers,
           loadModels: async (provider, binary) => {
             const executable = binary ?? await provider.detectBinaryPath();

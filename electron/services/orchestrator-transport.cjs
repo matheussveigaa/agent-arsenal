@@ -14,7 +14,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
   cronActions, onPlanReviewReady, loadModels = undefined, chatProviders = { [driver.id]: driver },
   listChatChildren = undefined, getLimits = () => [], saveTaskUsage = undefined, prepareWorkflowPrompt = undefined,
-  persistHandoff = async () => {},
+  persistHandoff = async () => {}, checkpoints = undefined,
   cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
   const events = new EventEmitter();
   const queue = [];
@@ -266,6 +266,36 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       let mainInterrupted = false;
       const launchedSubagents = [];
       let chatMcp;
+      let beforeCheckpoint;
+      let turnLabel = '';
+      let checkpointFinalized = false;
+      const finalizeTurnCheckpoint = async ({ exitCode, interrupted: wasInterrupted, failed: wasFailed }) => {
+        if (checkpointFinalized || change || !checkpoints?.afterTurn) return;
+        if (!beforeCheckpoint && !dispatched && !childResults.length) return;
+        checkpointFinalized = true;
+        const afterCheckpoint = await checkpoints.afterTurn({
+          turnId: turn.id,
+          beforeCheckpointId: beforeCheckpoint?.id,
+          label: turnLabel,
+          exitCode,
+          interrupted: wasInterrupted,
+          failed: wasFailed,
+        }).catch(error => {
+          activity('error', 'Falha ao registrar checkpoint pós-turno. ' + error.message);
+          return undefined;
+        });
+        if (afterCheckpoint) {
+          events.emit('checkpoint', {
+            phase: 'after',
+            checkpoint: afterCheckpoint,
+            turnId: turn.id,
+            beforeCheckpointId: beforeCheckpoint?.id,
+            exitCode,
+            interrupted: wasInterrupted,
+            failed: wasFailed,
+          });
+        }
+      };
       try {
         if (workflowControl === 'cancel') {
           workflowCancelRequested = false;
@@ -352,9 +382,28 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           if (closing) break;
           continue;
         }
+        if (!change && checkpoints?.beforeTurn) {
+          turnLabel = message
+            || (activeWorkflow ? `${activeWorkflow.name}${workflowStep ? ' · ' + workflowStep.name : ''}` : '')
+            || (handoff ? (label || source || 'Repasse') : '');
+          beforeCheckpoint = await checkpoints.beforeTurn({
+            turnId: turn.id,
+            label: turnLabel,
+            isWorkflow: Boolean(activeWorkflow),
+            isHandoff: Boolean(handoff),
+          }).catch(error => {
+            activity('error', 'Falha ao registrar checkpoint pré-turno. ' + error.message);
+            return undefined;
+          });
+        }
         if (batch) {
           if (turn.initial && (message || activeWorkflow.images?.length)) {
-            events.emit('activity', { kind: 'user', text: message, images: activeWorkflow.images });
+            events.emit('activity', {
+              kind: 'user',
+              text: message,
+              images: activeWorkflow.images,
+              ...(beforeCheckpoint ? { checkpointId: beforeCheckpoint.id, checkpointPhase: 'before' } : {}),
+            });
           }
           for (const step of batch) activity('notice', `${activeWorkflow.name} · ${step.name} · ${step.execution === 'subagent' ? 'Subagente iniciado' : 'Etapa iniciada'}`);
           childResults = batch.filter(step => step.execution === 'subagent').map(step => runWorkflowChild(activeWorkflow, step, settings, turnAbort.signal));
@@ -542,11 +591,21 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           events.emit('data', '\r\n' + (change ? '[Transferindo contexto para a nova sessão]' : (label || '[Repasse]')) + '\r\n');
           if (activeWorkflow && !batch) {
             if (turn.initial && (message || images?.length)) {
-              events.emit('activity', { kind: 'user', text: message, images });
+              events.emit('activity', {
+                kind: 'user',
+                text: message,
+                images,
+                ...(beforeCheckpoint ? { checkpointId: beforeCheckpoint.id, checkpointPhase: 'before' } : {}),
+              });
             }
             workflowNotice(activeWorkflow, turn.continuation ? `Início após ${activeWorkflow.event}` : 'Etapa iniciada');
           } else if (!activeWorkflow && !change && !handoff) {
-            events.emit('activity', { kind: 'user', text: message, images });
+            events.emit('activity', {
+              kind: 'user',
+              text: message,
+              images,
+              ...(beforeCheckpoint ? { checkpointId: beforeCheckpoint.id, checkpointPhase: 'before' } : {}),
+            });
             if (skills?.length) activity('notice', 'Skills aplicadas · ' + skills.map(skill => skill.name).join(', '));
           }
           worker.onData(data => events.emit('data', data));
@@ -621,6 +680,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         events.emit('data', '\r\n[Falha ao iniciar o turno: ' + error.message + ']\r\n');
         activity('error', 'Falha ao iniciar o turno. ' + error.message);
         if (activeWorkflow && !dispatched && !childResults.length) {
+          await finalizeTurnCheckpoint({ exitCode: result.exitCode, interrupted: true, failed: true });
           workflow = { ...activeWorkflow, status: 'interrupted', uncertain: activeWorkflow.uncertain,
             event: 'Falha ao salvar ou iniciar a etapa' };
           events.emit('state');
@@ -689,6 +749,11 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
               await recordTask({ id: next.id, kind: 'workflow', status: next.status, provider: driver.id });
             }
             workflowNotice(activeWorkflow, next.status === 'interrupted' ? 'Etapa interrompida' : next.event);
+            await finalizeTurnCheckpoint({
+              exitCode: result.exitCode,
+              interrupted: closing || interrupted || mainInterrupted,
+              failed,
+            });
             if (next.status === 'awaiting-review' && typeof onPlanReviewReady === 'function') {
               const reviewStep = activeWorkflow.steps.find(item => item.id === next.stepId);
               await Promise.resolve(onPlanReviewReady({ run: next, step: reviewStep, report: result.fullReport ?? result.report ?? '' }))
@@ -733,6 +798,11 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           activity('error', 'Falha ao salvar o resultado do workflow. ' + error.message);
         }
       }
+      await finalizeTurnCheckpoint({
+        exitCode: result.exitCode,
+        interrupted: closing || interrupted || mainInterrupted,
+        failed,
+      });
       if (finish) {
         const deliveryState = (closing || interrupted || mainInterrupted)
           ? 'pending'
@@ -892,6 +962,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     onLimits: callback => subscribe('limits', callback),
     onState: callback => subscribe('state', callback),
     onPreview: callback => subscribe('preview', callback),
+    onCheckpoint: callback => subscribe('checkpoint', callback),
     preview: () => worker?.preview() ?? emptyPreview,
     getPids: () => workers().map(active => active.pid).filter(pid => Number.isInteger(pid) && pid > 0),
     state,

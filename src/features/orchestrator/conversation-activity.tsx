@@ -16,6 +16,8 @@ export type ActivityEntry = {
   text: string;
   summary?: string;
   file?: FileChange;
+  checkpointId?: string;
+  checkpointPhase?: 'before' | 'after' | 'pre-restore';
 };
 
 const legacyFileLabels = [
@@ -54,44 +56,87 @@ function activityItems(entry: ActivityEntry): ActivityItem[] {
   });
 }
 
-type CodeLine = { kind: 'add' | 'remove' | 'context' | 'meta'; text: string; mark?: string; before?: number; after?: number };
+export type CodeLine = { kind: 'add' | 'remove' | 'context' | 'meta'; text: string; mark?: string; before?: number; after?: number };
 
-function readCode(body: string, format: FileChange['format']): CodeLine[] {
-  const lines = body.replace(/\r\n/g, '\n').split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  if (format === 'content') return lines.map((text, index) => ({ kind: 'context', text, after: index + 1 }));
+export function parseDiffCode(body: string, format: FileChange['format'] = 'diff'): {
+  lines: CodeLine[];
+  added: number;
+  removed: number;
+  numbered: boolean;
+} {
+  const rawLines = body.replace(/\r\n/g, '\n').split('\n');
+  if (rawLines.at(-1) === '') rawLines.pop();
+  if (format === 'content') {
+    const lines: CodeLine[] = rawLines.map((text, index) => ({ kind: 'context', text, after: index + 1 }));
+    return { lines, added: 0, removed: 0, numbered: lines.length > 0 };
+  }
 
   let before = 0;
   let after = 0;
   let remainingBefore = 0;
   let remainingAfter = 0;
-  return lines.map((text, index) => {
+  let added = 0;
+  let removed = 0;
+  let numbered = false;
+  const lines = rawLines.map((text, index) => {
     const hunk = text.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
     if (hunk) {
       before = Number(hunk[1]);
       after = Number(hunk[3]);
       remainingBefore = Number(hunk[2] ?? 1);
       remainingAfter = Number(hunk[4] ?? 1);
-      return { kind: 'meta', text };
+      return { kind: 'meta' as const, text };
     }
-    const numbered = remainingBefore > 0 || remainingAfter > 0;
-    if (!numbered && ((text.startsWith('--- ') && lines[index + 1]?.startsWith('+++ '))
-      || (text.startsWith('+++ ') && lines[index - 1]?.startsWith('--- ')))) return { kind: 'meta', text };
+    const isNumbered = remainingBefore > 0 || remainingAfter > 0;
+    if (!isNumbered && ((text.startsWith('--- ') && rawLines[index + 1]?.startsWith('+++ '))
+      || (text.startsWith('+++ ') && rawLines[index - 1]?.startsWith('--- ')))) return { kind: 'meta' as const, text };
     const mark = text[0];
-    const kind = mark === '+' ? 'add' : mark === '-' ? 'remove' : mark === ' ' ? 'context' : 'meta';
+    const kind = mark === '+' ? 'add' as const : mark === '-' ? 'remove' as const : mark === ' ' ? 'context' as const : 'meta' as const;
     if (kind === 'meta') return { kind, text };
+    if (kind === 'add') added++;
+    else if (kind === 'remove') removed++;
     const line: CodeLine = { kind, text: text.slice(1), mark };
     if (kind !== 'add' && remainingBefore > 0) {
       line.before = before++;
       remainingBefore--;
+      numbered = true;
     }
     if (kind !== 'remove' && remainingAfter > 0) {
       line.after = after++;
       remainingAfter--;
+      numbered = true;
     }
     return line;
   });
+  return { lines, added, removed, numbered };
 }
+
+export const CodeDiffBlock = memo(function CodeDiffBlock({
+  body,
+  format = 'diff',
+  ariaLabel,
+  emptyText,
+}: {
+  body: string;
+  format?: FileChange['format'];
+  ariaLabel: string;
+  emptyText?: string;
+}) {
+  const { lines, numbered } = useMemo(() => parseDiffCode(body, format), [body, format]);
+  if (!lines.length) {
+    return <p className="activity-empty">{emptyText ?? (format === 'content' ? 'Arquivo vazio.' : 'Sem diff fornecido pelo CLI.')}</p>;
+  }
+  return <div className="conversation-diff" tabIndex={0} role="region" aria-label={ariaLabel}>
+    <pre className={numbered ? (format === 'diff' ? 'diff-numbered' : 'code-numbered') : undefined}><code>
+      {lines.map(({ kind, text, mark, before, after }, index) => <span className={'diff-line diff-' + kind} key={index}>
+        {numbered && format === 'diff' && <span className="diff-number" aria-hidden="true">{before}</span>}
+        {numbered && <span className="diff-number" aria-hidden="true">{after}</span>}
+        <span className="diff-text">{mark}{text || (!mark && '\u00a0')}</span>
+        {index < lines.length - 1 && '\n'}
+      </span>)}
+    </code></pre>
+  </div>;
+});
 
 const operations: Record<string, string> = { add: 'Criação', delete: 'Exclusão', update: 'Edição', write: 'Gravação' };
 
@@ -107,18 +152,7 @@ const FileActivity = memo(function FileActivity({
   onOpenCodeFile?: (target: CodeFileTarget) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const { lines, added, removed, numbered } = useMemo(() => {
-    const parsed = readCode(text.slice(file.path.length + 1), file.format);
-    let addCount = 0;
-    let removeCount = 0;
-    let hasNumbers = false;
-    for (const line of parsed) {
-      if (line.kind === 'add') addCount++;
-      else if (line.kind === 'remove') removeCount++;
-      if (!hasNumbers && (line.before !== undefined || line.after !== undefined)) hasNumbers = true;
-    }
-    return { lines: parsed, added: addCount, removed: removeCount, numbered: hasNumbers };
-  }, [text, file.path.length, file.format]);
+  const { added, removed } = useMemo(() => parseDiffCode(text.slice(file.path.length + 1), file.format), [text, file.path.length, file.format]);
   const label = file.status === 'failed' ? 'Falhou' : file.status === 'declined' ? 'Negada'
     : operations[file.operation ?? ''] ?? 'Alteração';
 
@@ -155,16 +189,7 @@ const FileActivity = memo(function FileActivity({
       {removed > 0 && <span className="activity-remove" aria-label={`${removed} linhas removidas`}>−{removed}</span>}
     </summary>
     {open && <>
-      {lines.length ? <div className="conversation-diff" tabIndex={0} role="region" aria-label={`Código de ${file.path}`}>
-        <pre className={numbered ? (file.format === 'diff' ? 'diff-numbered' : 'code-numbered') : undefined}><code>
-          {lines.map(({ kind, text, mark, before, after }, index) => <span className={'diff-line diff-' + kind} key={index}>
-            {numbered && file.format === 'diff' && <span className="diff-number" aria-hidden="true">{before}</span>}
-            {numbered && <span className="diff-number" aria-hidden="true">{after}</span>}
-            <span className="diff-text">{mark}{text || (!mark && '\u00a0')}</span>
-            {index < lines.length - 1 && '\n'}
-          </span>)}
-        </code></pre>
-      </div> : <p className="activity-empty">{file.format === 'content' ? 'Arquivo vazio.' : 'Sem diff fornecido pelo CLI.'}</p>}
+      <CodeDiffBlock body={text.slice(file.path.length + 1)} format={file.format} ariaLabel={`Código de ${file.path}`}/>
       {file.truncated && <p className="activity-empty">Prévia limitada aos primeiros 48.000 caracteres.</p>}
     </>}
   </details>;

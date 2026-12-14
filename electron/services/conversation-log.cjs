@@ -44,13 +44,33 @@ function conversationLog(previous = []) {
   }
 
   return {
-    add({ kind, text, source = undefined, images = undefined, summary = undefined, file = undefined }) {
+    add({ kind, text, source = undefined, images = undefined, summary = undefined, file = undefined,
+      checkpointId = undefined, checkpointPhase = undefined }) {
       if (typeof text !== 'string' || (!text.trim() && !images?.length)) return;
-      const entry = { seq: ++seq, kind, text, source, ...(summary ? { summary } : {}),
-        ...(file ? { file } : {}), ...(images?.length ? { images } : {}) };
+      const entry = {
+        seq: ++seq,
+        kind,
+        text,
+        source,
+        ...(summary ? { summary } : {}),
+        ...(file ? { file } : {}),
+        ...(images?.length ? { images } : {}),
+        ...(typeof checkpointId === 'string' && checkpointId ? { checkpointId } : {}),
+        ...(checkpointPhase === 'before' || checkpointPhase === 'after' || checkpointPhase === 'pre-restore'
+          ? { checkpointPhase } : {}),
+      };
       history.push(entry);
       revision++;
       return entry;
+    },
+    setCheckpoint(entry, checkpointId, checkpointPhase = undefined) {
+      if (!entry || typeof checkpointId !== 'string' || !checkpointId) return false;
+      entry.checkpointId = checkpointId;
+      if (checkpointPhase === 'before' || checkpointPhase === 'after' || checkpointPhase === 'pre-restore') {
+        entry.checkpointPhase = checkpointPhase;
+      }
+      revision++;
+      return true;
     },
     markDelivered(entry) {
       if (!entry || entry.delivered) return false;

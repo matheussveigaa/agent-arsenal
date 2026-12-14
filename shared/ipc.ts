@@ -598,6 +598,75 @@ export interface UpdaterState {
 
 export type CavemanMode = 'off' | 'lite' | 'full' | 'ultra';
 
+export interface TurnCheckpointSkipped {
+  secrets: number;
+  tooLarge: number;
+  outsideRoot: number;
+}
+
+export type TurnCheckpointAction = 'create' | 'modify' | 'delete';
+export type TurnCheckpointConflict = 'modified-after-turn' | 'created-after-turn' | 'deleted-after-turn' | null;
+
+export interface TurnCheckpointSummary {
+  id: string;
+  kind: 'turn' | 'pre-restore';
+  phase: 'before' | 'after' | 'pre-restore';
+  turnId?: string;
+  label?: string;
+  createdAt: string;
+  isBaseline?: boolean;
+  skipped: TurnCheckpointSkipped;
+}
+
+export interface TurnCheckpointListResult {
+  workingDirectory: string;
+  exists: boolean;
+  isGitRepo: boolean;
+  checkpoints: TurnCheckpointSummary[];
+}
+
+export interface TurnCheckpointDiffFile {
+  path: string;
+  action: TurnCheckpointAction;
+  conflict: TurnCheckpointConflict;
+  binary: boolean;
+  diff: string;
+  added: number;
+  removed: number;
+  truncated?: boolean;
+}
+
+export interface TurnCheckpointPreview {
+  checkpoint: TurnCheckpointSummary;
+  workingDirectory: string;
+  isGitRepo: boolean;
+  hasWorkflow: boolean;
+  stateToken: string;
+  files: TurnCheckpointDiffFile[];
+  skipped: TurnCheckpointSkipped;
+  counts: {
+    total: number;
+    create: number;
+    modify: number;
+    delete: number;
+    conflicts: number;
+  };
+}
+
+export interface TurnCheckpointRestoreOptions {
+  stateToken: string;
+  includePaths?: string[];
+}
+
+export interface TurnCheckpointRestoreResult {
+  checkpointId: string;
+  targetCheckpointId: string;
+  appliedCount: number;
+  appliedPaths: string[];
+  skipped: TurnCheckpointSkipped;
+  isGitRepo: boolean;
+}
+
 export type ConversationGit = {
   branch?: string;
   detached?: string;
@@ -814,6 +883,9 @@ export interface ArsenalApi {
   readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>;
   readConversationGit(project: string, context: string, id: string, includePulls: boolean): Promise<ConversationGit>;
   readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>;
+  listCheckpoints(project: string, context: string, id: string): Promise<TurnCheckpointListResult>;
+  previewCheckpoint(project: string, context: string, id: string, checkpointId: string): Promise<TurnCheckpointPreview>;
+  restoreCheckpoint(project: string, context: string, id: string, checkpointId: string, options: TurnCheckpointRestoreOptions): Promise<TurnCheckpointRestoreResult>;
   sendPrompt(id: string, text: string, images?: string[], workflow?: string, skills?: ChatSkillRef[], options?: { force?: boolean; workflow?: WorkflowRunOptions }): Promise<void>;
   removeMessage(id: string, messageId: string): Promise<void>;
   recoverMessage(id: string, messageId: string): Promise<ComposerDraft>;

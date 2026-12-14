@@ -10,6 +10,8 @@ const { readProjectInstructions } = require('./project-instructions.cjs');
 const { validateMessageImages } = require('./message-images.cjs');
 const { readGitBranch, listBranchPulls } = require('./conversation-git.cjs');
 const { conversationLog } = require('./conversation-log.cjs');
+const { invalidateWorkspaceFileCache } = require('./code-workspace.cjs');
+const { createCheckpointStore, isGitRepository } = require('./turn-checkpoints.cjs');
 const { tokenSnapshot, aggregateOrchestratorUsage } = require('../providers/usage.cjs');
 const { modelCatalog, launchOptions } = require('../providers/models.cjs');
 const { prepareWorkflow, restoreWorkflow, workflowSummary } = require('./workflows.cjs');
@@ -210,6 +212,19 @@ function createSessionController(deps) {
     return aggregateOrchestratorUsage(ownUsage, merged);
   }
 
+  async function resolveSessionWorkingDir(storage, expected, contextId, id) {
+    const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
+    if (session?.contextStorage === storage && session.contextId === contextId) {
+      return session.workingDirectory ?? expected;
+    }
+    const agent = await memory.readAgentRecord(storage, contextId, id);
+    return agent.worktree?.path ?? expected;
+  }
+
+  async function readSessionCheckpoints(storage, contextId, id) {
+    return createCheckpointStore(memory.sessionCheckpointsDir(storage, contextId, id)).list().catch(() => []);
+  }
+
   async function readConversation(expected, contextId, id, before) {
     const storage = selectedMemory(expected);
     const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
@@ -217,10 +232,19 @@ function createSessionController(deps) {
       const usage = await resolveConversationUsage(storage, contextId, id, session.usage, session.mode === 'background-subagent', before);
       const page = { ...session.conversation.page(before), usage, limits: session.limits };
       const planReview = before === undefined ? await memory.readPlanReview(storage, contextId, id) : undefined;
+      const checkpoints = before === undefined && session.mode !== 'background-subagent'
+        ? await readSessionCheckpoints(storage, contextId, id)
+        : undefined;
       if (session.mode === 'background-subagent') {
         return { ...page, running: !session.exited, queued: 0, ...(planReview !== undefined ? { planReview } : {}) };
       }
-      return { ...page, ...session.pty.state(), preview: session.pty.preview(), ...(planReview !== undefined ? { planReview } : {}) };
+      return {
+        ...page,
+        ...session.pty.state(),
+        preview: session.pty.preview(),
+        ...(planReview !== undefined ? { planReview } : {}),
+        ...(checkpoints !== undefined ? { checkpoints } : {}),
+      };
     }
     if (session?.driver === 'antigravity' && session.contextStorage === storage && session.contextId === contextId) {
       const usage = await resolveConversationUsage(storage, contextId, id, session.usage, session.mode === 'background-subagent', before);
@@ -238,7 +262,130 @@ function createSessionController(deps) {
     const usage = await resolveConversationUsage(storage, contextId, id, agent.usage, agent.mode === 'background-subagent', before);
     const workflow = agent.integrated && before === undefined ? restoreWorkflow(await memory.readWorkflow(storage, contextId, id)) : undefined;
     const planReview = agent.integrated && before === undefined ? await memory.readPlanReview(storage, contextId, id) : undefined;
-    return { ...log.page(before), usage, workflow: workflowSummary(workflow), ...(planReview !== undefined ? { planReview } : {}), running: false, queued: 0 };
+    const checkpoints = before === undefined && agent.mode !== 'background-subagent'
+      ? await readSessionCheckpoints(storage, contextId, id)
+      : undefined;
+    return {
+      ...log.page(before),
+      usage,
+      workflow: workflowSummary(workflow),
+      ...(planReview !== undefined ? { planReview } : {}),
+      ...(checkpoints !== undefined ? { checkpoints } : {}),
+      running: false,
+      queued: 0,
+    };
+  }
+
+  async function listCheckpoints(expected, contextId, id) {
+    const storage = selectedMemory(expected);
+    const workingDirectory = await resolveSessionWorkingDir(storage, expected, contextId, id);
+    const exists = Boolean(workingDirectory && fs.statSync(workingDirectory, { throwIfNoEntry: false })?.isDirectory());
+    const checkpoints = await readSessionCheckpoints(storage, contextId, id);
+    return {
+      workingDirectory,
+      exists,
+      isGitRepo: exists ? await isGitRepository(workingDirectory) : false,
+      checkpoints,
+    };
+  }
+
+  async function previewCheckpoint(expected, contextId, id, checkpointId) {
+    const storage = selectedMemory(expected);
+    const workingDirectory = await resolveSessionWorkingDir(storage, expected, contextId, id);
+    if (!workingDirectory || !fs.statSync(workingDirectory, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error('A pasta de trabalho desta sessão não está disponível no disco.');
+    }
+    const store = createCheckpointStore(memory.sessionCheckpointsDir(storage, contextId, id));
+    const preview = await store.previewRestore({ workingDirectory, checkpointId });
+    const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
+    const liveWorkflow = session?.contextStorage === storage && session.contextId === contextId
+      ? session.pty?.getWorkflow?.()
+      : undefined;
+    const savedWorkflow = liveWorkflow ?? await memory.readWorkflow(storage, contextId, id).catch(() => undefined);
+    const savedPlanReview = await memory.readPlanReview(storage, contextId, id).catch(() => null);
+    return {
+      ...preview,
+      hasWorkflow: Boolean(savedWorkflow || savedPlanReview),
+    };
+  }
+
+  async function restoreCheckpoint(expected, contextId, id, checkpointId, options = {}) {
+    const storage = selectedMemory(expected);
+    return withMemory(storage, async () => {
+      if (deletingSessions.has(id)) throw new Error('A sessão está sendo excluída.');
+      const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
+      const ownedLive = session && session.contextStorage === storage && session.contextId === contextId ? session : undefined;
+      if (ownedLive?.pty?.state?.().running || (ownedLive?.mode === 'background-subagent' && !ownedLive.exited)) {
+        throw new Error('Aguarde o turno atual terminar antes de restaurar arquivos.');
+      }
+      const workingDirectory = await resolveSessionWorkingDir(storage, expected, contextId, id);
+      if (!workingDirectory || !fs.statSync(workingDirectory, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new Error('A pasta de trabalho desta sessão não está disponível no disco.');
+      }
+      const store = createCheckpointStore(memory.sessionCheckpointsDir(storage, contextId, id));
+      const target = await store.get(checkpointId);
+      if (!target) {
+        throw new Error('Checkpoint não encontrado para esta sessão.');
+      }
+      const result = await store.applyRestore({
+        workingDirectory,
+        checkpointId,
+        stateToken: options?.stateToken,
+        includePaths: options?.includePaths,
+      });
+      invalidateWorkspaceFileCache(workingDirectory);
+
+      const targetDesc = target.phase === 'before'
+        ? 'antes da mensagem'
+        : target.phase === 'after'
+          ? 'após a resposta'
+          : target.kind === 'pre-restore'
+            ? 'o estado anterior à restauração'
+            : 'o ponto selecionado';
+      const labelPart = target.label ? ` ("${target.label}")` : '';
+      const fileWord = result.appliedCount === 1 ? 'arquivo' : 'arquivos';
+      const noticeText = `Arquivos restaurados para ${targetDesc}${labelPart} (${result.appliedCount} ${fileWord}). Histórico da conversa e progresso do workflow preservados.`;
+      const noticePayload = {
+        restoredAt: new Date().toISOString(),
+        targetCheckpointId: checkpointId,
+        preRestoreCheckpointId: result.checkpointId,
+        targetLabel: target.label,
+        targetPhase: target.phase,
+        appliedCount: result.appliedCount,
+        appliedPaths: result.appliedPaths,
+      };
+
+      if (ownedLive?.conversation) {
+        ownedLive.conversation.add({
+          kind: 'notice',
+          text: noticeText,
+          checkpointId: result.checkpointId,
+          checkpointPhase: 'pre-restore',
+        });
+        await ownedLive.saveOutput?.(true);
+      } else {
+        const entries = await memory.readConversation(storage, contextId, id);
+        const log = conversationLog(entries);
+        log.add({
+          kind: 'notice',
+          text: noticeText,
+          checkpointId: result.checkpointId,
+          checkpointPhase: 'pre-restore',
+        });
+        await memory.saveConversation(storage, contextId, id, log.history());
+      }
+
+      const activeRun = activeMemoryRuns.get(id);
+      if (activeRun?.storage === storage && activeRun.contextId === contextId && activeRun.pendingRestoreNotice) {
+        await activeRun.pendingRestoreNotice(noticePayload);
+      } else {
+        await memory.savePendingRestoreNotice(storage, contextId, id, noticePayload);
+      }
+
+      emit({ type: 'conversation-changed', id });
+      contextChanged();
+      return result;
+    });
   }
 
   async function launch(options, { announce = false } = {}) {
@@ -1035,6 +1182,9 @@ function createSessionController(deps) {
     saveHandoff,
     readConversation,
     readConversationGit,
+    listCheckpoints,
+    previewCheckpoint,
+    restoreCheckpoint,
     launch,
     resumeAgent,
     renameAgent,
