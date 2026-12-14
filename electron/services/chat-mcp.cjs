@@ -10,6 +10,8 @@ const field = (name, type, extra) => [name, { type, ...extra }];
 const schema = (fields, required = fields.map(([name]) => name)) => ({
   type: 'object', properties: Object.fromEntries(fields), required, additionalProperties: false,
 });
+const providerField = field('provider', 'string', { minLength: 1, maxLength: 100,
+  description: 'ID retornado por list_subagent_providers. Ao omitir, usa o provedor do chat.' });
 const baseTools = [
   {
     name: 'list_skills',
@@ -24,9 +26,15 @@ const baseTools = [
     annotations: { readOnlyHint: true },
   },
   {
-    name: 'list_subagent_models',
-    description: 'Lista os modelos e esforços disponíveis para subagentes do provedor atual. Consulte antes de escolher model ou effort.',
+    name: 'list_subagent_providers',
+    description: 'Lista os provedores com CLI detectado para delegação e identifica o provedor do chat.',
     inputSchema: schema([]),
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'list_subagent_models',
+    description: 'Lista os modelos e esforços disponíveis no provedor indicado ou no provedor do chat. Consulte antes de escolher model ou effort.',
+    inputSchema: schema([providerField], []),
     annotations: { readOnlyHint: true },
   },
   {
@@ -38,8 +46,9 @@ const baseTools = [
   },
   {
     name: 'launch_subagent',
-    description: 'Inicia ou coloca na fila um subagente vinculado a este chat, com o mesmo provedor e pasta. Use model e effort para aplicar escolhas explícitas de list_subagent_models. Declare em scope os caminhos de leitura e escrita. Use explore para busca e leitura, test para executar testes e general para as demais tarefas. Consulte list_subagents para acompanhar. O repasse chegará ao chat quando terminar.',
+    description: 'Inicia ou coloca na fila um subagente vinculado a este chat e na mesma pasta. O campo opcional provider seleciona um provedor de list_subagent_providers. Use model e effort de list_subagent_models para o mesmo provedor. Declare em scope os caminhos de leitura e escrita. Use explore para busca e leitura, test para executar testes e general para as demais tarefas. Consulte list_subagents para acompanhar. O repasse chegará ao chat quando terminar.',
     inputSchema: schema([field('task', 'string', { minLength: 1, maxLength: 10000 }), field('role', 'string', { enum: ['explore', 'test', 'general'] }),
+      providerField,
       field('model', 'string', { minLength: 1, maxLength: 160 }), field('effort', 'string', { minLength: 1, maxLength: 12 }),
       field('scope', 'object', schema(['read', 'write'].map(key => field(key, 'array', { items: { type: 'string', maxLength: 240 }, maxItems: 32 })), []))], ['task']),
     annotations: { destructiveHint: false, openWorldHint: true },
@@ -102,18 +111,23 @@ async function callTool({ name, arguments: rawArgs = {} }, actions, signal, acti
     if (!skill) return text('Skill indisponível. Consulte list_skills.', true);
     return text([skill.name, skill.skillDirectory && 'Pasta da skill: ' + skill.skillDirectory, skill.instructions].filter(Boolean).join('\n\n'));
   }
-  if (name === 'list_subagent_models' && actions.models) return data(await actions.models());
+  if (name === 'list_subagent_providers' && actions.providers) return data(await actions.providers());
+  const validProvider = args.provider === undefined
+    || (typeof args.provider === 'string' && args.provider.length <= 100 && args.provider.trim());
+  if (name === 'list_subagent_models' && actions.models && validProvider) {
+    return data(await actions.models(args.provider?.trim()));
+  }
   if (name === 'list_subagents' && actions.subagents
     && (args.id === undefined || (typeof args.id === 'string' && args.id.trim() && args.id.length <= 100))
     && (args.offset === undefined || (Number.isSafeInteger(args.offset) && args.offset >= 0))) {
     return actions.subagents(args.id?.trim(), args.offset ?? 0);
   }
-  if (name === 'launch_subagent' && typeof args.task === 'string' && args.task.trim() && args.task.length <= 10000
+  if (name === 'launch_subagent' && validProvider && typeof args.task === 'string' && args.task.trim() && args.task.length <= 10000
     && !args.task.includes('\0') && (args.role === undefined || ['explore', 'test', 'general'].includes(args.role))) {
     let scope;
     try { scope = normalizeSubagentScope(args.scope); }
     catch (error) { return text(error.message, true); }
-    return actions.launch(args.task.trim(), signal, args.role, scope, { model: args.model, effort: args.effort });
+    return actions.launch(args.task.trim(), signal, args.role, scope, { model: args.model, effort: args.effort }, args.provider?.trim());
   }
   if (actions.cron) {
     if (name === 'schedule_cron' && typeof args.task === 'string' && args.task.trim()
@@ -138,6 +152,7 @@ async function callTool({ name, arguments: rawArgs = {} }, actions, signal, acti
 
 async function openChatMcp(name, actions) {
   const activeTools = (actions.cron ? [...baseTools, ...cronTools] : baseTools)
+    .filter(tool => tool.name !== 'list_subagent_providers' || actions.providers)
     .filter(tool => tool.name !== 'list_subagent_models' || actions.models)
     .filter(tool => tool.name !== 'list_subagents' || actions.subagents);
   const path = '/' + randomUUID();
