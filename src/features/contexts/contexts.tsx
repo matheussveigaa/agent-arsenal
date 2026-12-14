@@ -1,10 +1,12 @@
-import { useEffect, useId, useState } from 'react';
-import { BookOpen, Clipboard, Layers3, Plus, Search } from 'lucide-react';
+import { DisclosureSection, PathActions, SegmentedControl } from '../../shared/ui/patterns';
+import { Button, LoadingState, Modal, SearchField, TextArea, ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../../shared/ui/ui';
+import { useRef, useEffect, useId, useState } from 'react';
+import { BookOpen, Clipboard, Layers3, Plus } from 'lucide-react';
 import './contexts.css';
 import type { Delivery } from '../orchestrator/orchestrator';
 import type { SessionModel } from '../orchestrator/session-models';
 import type { SessionWorktree } from '../../../shared/ipc';
-import { ConfirmDialog, EmptyState, ErrorAlert, ProjectRequired } from '../../shared/ui/ui';
+
 
 export type ContextSummary = { id: string; name: string };
 type Run = { id: string; canvasId?: string; canvasRole?: 'terminal' | 'orchestrator'; startedAt?: string;
@@ -127,10 +129,8 @@ export function ContextSwitcher({
     <div className="context-switcher-head">
       <h2><Layers3 size={17}/> Contextos do projeto <span className="context-count-badge">{groups.length}</span></h2>
       <div className="context-switcher-tools">
-        {groups.length > 5 && <label className="context-filter">
-          <Search size={13} aria-hidden="true"/>
-          <input type="search" aria-label="Filtrar contextos" placeholder="Filtrar contextos…" value={query} onChange={event => setQuery(event.target.value)}/>
-        </label>}
+        {groups.length > 5 && <SearchField className="context-filter" label="Filtrar contextos"
+          placeholder="Filtrar contextos…" value={query} onChange={setQuery}/>}
         <button type="button" className="context-action" onClick={() => creating ? cancel() : setCreating(true)} aria-expanded={creating} disabled={busy}>
           <Plus size={15}/> Novo contexto
         </button>
@@ -175,10 +175,8 @@ export function MemoryLibrary({ project, groups, selected, select, memory, loadi
   return <div className="memory-library">
     <aside className="panel memory-index" aria-label="Contextos do projeto">
       <h2><Layers3 size={16}/> Contextos</h2>
-      <label className="memory-search">
-        <Search size={15} aria-hidden="true"/>
-        <input aria-label="Buscar contexto" placeholder="Buscar contexto" value={query} onChange={event => setQuery(event.target.value)}/>
-      </label>
+      <SearchField className="memory-search" label="Buscar contexto" placeholder="Buscar contexto"
+        value={query} onChange={setQuery}/>
       <ul>{visible.map(group => <li key={group.id}>
         <button type="button" aria-pressed={group.id === selected} onClick={() => select(group.id)}>{group.name}</button>
       </li>)}</ul>
@@ -201,22 +199,31 @@ const archiveViews = {
   output: { title: 'Saída do terminal', filename: 'sessions/{id}.log', empty: 'Esta sessão não tem saída de terminal arquivada.' },
 } as const;
 
-export function HandoffEditor({ project, contextId, id, initialText, close }: {
-  project: string; contextId: string; id: string; initialText?: string; close(saved?: boolean): void;
+const handoffDrafts = new Map<string, { initialText?: string; text: string }>();
+
+export function HandoffEditor({ project, contextId, id, initialText, close, host }: {
+  project: string; contextId: string; id: string; initialText?: string; close(saved?: boolean): void; host?: Document;
 }) {
   const editorId = useId();
-  const [text, setText] = useState(initialText);
+  const draftKey = JSON.stringify([project, contextId, id]);
+  const handoffInput = useRef<HTMLTextAreaElement>(null);
+  const [text, setText] = useState(() => {
+    const retained = handoffDrafts.get(draftKey);
+    return retained && (initialText === undefined || retained.initialText === initialText) ? retained.text : initialText;
+  });
+  const [retry, setRetry] = useState(0);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   useEffect(() => {
-    if (initialText !== undefined) return;
+    if (initialText !== undefined || handoffDrafts.has(draftKey)) return;
+    setError('');
     let active = true;
     void window.arsenal.readAgentArchive(project, contextId, id).then(
       archive => { if (active) setText(archive.handoff || archive.result); },
       failure => { if (active) setError(failure instanceof Error ? failure.message : String(failure)); },
     );
     return () => { active = false; };
-  }, [project, contextId, id, initialText]);
+  }, [project, contextId, id, initialText, draftKey, retry]);
 
   async function save() {
     if (text === undefined || text.length > 1500 || saving) return;
@@ -224,6 +231,7 @@ export function HandoffEditor({ project, contextId, id, initialText, close }: {
     setError('');
     try {
       await window.arsenal.saveHandoff(project, contextId, id, text);
+      handoffDrafts.delete(draftKey);
       close(true);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
@@ -232,21 +240,27 @@ export function HandoffEditor({ project, contextId, id, initialText, close }: {
     }
   }
 
-  return <form className="memory-editor session-handoff-editor" onSubmit={event => { event.preventDefault(); void save(); }}
-    onKeyDown={event => { if (event.key === 'Escape' && !saving) close(); }}>
-    {text !== undefined ? <>
-      <label htmlFor={editorId}>Repasse da sessão</label>
-      <textarea id={editorId} autoFocus value={text} disabled={saving} onChange={event => setText(event.target.value)}/>
-      <p className={text.length > 1500 ? 'char-count-over' : undefined}>{text.length} / 1.500 caracteres</p>
-    </> : !error && <p role="status">Carregando repasse…</p>}
-    <div className="ui-actions">
-      <button type="submit" className="primary ui-compact" disabled={saving || text === undefined || text.length > 1500}>
-        {saving ? 'Salvando…' : 'Salvar repasse'}
-      </button>
-      <button className="context-action" type="button" disabled={saving} onClick={() => close()}>Cancelar</button>
-    </div>
-    {error && <ErrorAlert>{error}</ErrorAlert>}
+  const actions = <div className="ui-actions">
+    <Button className="context-action" disabled={saving} onClick={() => close()}>Cancelar</Button>
+    <Button type="submit" form={editorId + '-form'} variant="primary" busy={saving} disabled={text === undefined || text.length > 1500}>
+      {saving ? 'Salvando…' : 'Salvar repasse'}
+    </Button>
+  </div>;
+  const form = <form id={editorId + '-form'} className="memory-editor session-handoff-editor"
+    onSubmit={event => { event.preventDefault(); void save(); }}
+    onKeyDown={event => { if (!host && event.key === 'Escape' && !saving) close(); }}>
+    {text !== undefined ? <TextArea ref={handoffInput} id={editorId} label="Repasse da sessão" autoFocus value={text} disabled={saving}
+      onChange={event => {
+        handoffDrafts.set(draftKey, { initialText, text: event.target.value });
+        setText(event.target.value);
+      }} hint={text.length + ' / 1.500 caracteres'}
+      error={text.length > 1500 ? 'Reduza o repasse para até 1.500 caracteres.' : undefined}/>
+      : !error && <LoadingState>Carregando repasse…</LoadingState>}
+    {error && <ErrorAlert action={text === undefined && <Button onClick={() => setRetry(value => value + 1)}>Tentar novamente</Button>}>{error}</ErrorAlert>}
+    {!host && actions}
   </form>;
+  return host ? <Modal title="Editar repasse da sessão" className="delegate-dialog" size="compact" host={host}
+    busy={saving} onClose={() => close()} footer={actions} initialFocus={text === undefined ? undefined : handoffInput}>{form}</Modal> : form;
 }
 
 function AgentMemoryContent({ project, contextId, id }: { project: string; contextId: string; id: string }) {
@@ -283,7 +297,7 @@ function AgentMemoryContent({ project, contextId, id }: { project: string; conte
       {(Object.keys(archiveViews) as (keyof AgentArchive)[]).map(key => <button key={key} type="button"
         aria-pressed={key === tab} onClick={() => setSelection(key)}>{archiveViews[key].title}</button>)}
     </div>
-    {error ? <ErrorAlert>{error}</ErrorAlert> : !archive ? <p role="status">Carregando sessão…</p> :
+    {error ? <ErrorAlert>{error}</ErrorAlert> : !archive ? <LoadingState>Carregando sessão…</LoadingState> :
       <MemoryDocument filename={view.filename.replace('{id}', id)} text={archive[tab]} empty={view.empty}/>}
     {archive && (editing
       ? <HandoffEditor project={project} contextId={contextId} id={id} initialText={archive.handoff || archive.result} close={saved => { setEditing(false); if (saved) setSelection('handoff'); }}/>
@@ -304,11 +318,8 @@ function MemoryContent({ project, memory }: { project: string; memory: ContextMe
   const agent = memory.agents.find(item => item.id === agentId);
   return <section className="memory-content" aria-label="Conteúdo da memória">
     <h3>Conteúdo salvo</h3>
-    <div className="memory-content-tabs ui-selector" role="group" aria-label="Arquivos de memória">
-      <button type="button" aria-pressed={source === 'context'} onClick={() => setSource('context')}>Notas do contexto</button>
-      <button type="button" aria-pressed={source === 'project'} onClick={() => setSource('project')}>Notas do projeto</button>
-      <button type="button" aria-pressed={source === 'agent'} onClick={() => setSource('agent')}>Sessões</button>
-    </div>
+    <SegmentedControl<typeof source> className="memory-content-tabs" label="Arquivos de memória" value={source} onChange={setSource}
+      options={[{ value: 'context', label: 'Notas do contexto' }, { value: 'project', label: 'Notas do projeto' }, { value: 'agent', label: 'Sessões' }]}/>
     {source === 'context' && <MemoryDocument filename="memory.md" text={memory.notes} empty="Ainda não há notas salvas neste contexto."/>}
     {source === 'project' && <MemoryDocument filename="project-context.md" text={memory.projectNotes} empty="Ainda não há notas gerais salvas neste projeto."/>}
     {source === 'agent' && (memory.agents.length ? <>
@@ -326,6 +337,21 @@ function MemoryContent({ project, memory }: { project: string; memory: ContextMe
 
 export function MemoryPanel({ project, memory, detailed = false }: { project: string; memory: ContextMemory; detailed?: boolean }) {
   const [editor, setEditor] = useState<Editor | null>(null);
+  const [locationStatus, setLocationStatus] = useState('');
+  const [locationError, setLocationError] = useState('');
+  async function useLocation(action: 'open' | 'copy') {
+    setLocationStatus('');
+    setLocationError('');
+    try {
+      if (action === 'open') await window.arsenal.telemetryOpenPath(memory.location);
+      else {
+        await window.arsenal.copyTerminal(memory.location);
+        setLocationStatus('Copiado');
+      }
+    } catch (failure) {
+      setLocationError(failure instanceof Error ? failure.message : String(failure));
+    }
+  }
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [preparing, setPreparing] = useState<string>();
@@ -376,21 +402,22 @@ export function MemoryPanel({ project, memory, detailed = false }: { project: st
 
   return <section className={'panel context-memory' + (detailed ? ' detailed-memory' : '')}>
     <div className="context-memory-head"><div><h2>{memory.name}</h2><p title={memory.location}>Memória local fora do repositório</p></div><BookOpen size={20}/></div>
-    {detailed && <details className="memory-location">
-      <summary>Local dos arquivos</summary>
-      <code>{memory.location}</code>
-    </details>}
+    {detailed && <DisclosureSection className="memory-location" summary="Local dos arquivos">
+      <PathActions path={memory.location} copied={locationStatus === 'Copiado'} onCopy={() => void useLocation('copy')}
+        onOpen={() => void useLocation('open')}/>
+      {locationError && <ErrorAlert>{locationError}</ErrorAlert>}
+    </DisclosureSection>}
     {detailed && <MemoryContent project={project} memory={memory}/>}
     {detailed ? <div className="memory-content-tabs">
-      <button className="context-action" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={busy}>Editar contexto</button>
+      <button className="context-action" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={busy}>{memory.notes ? 'Editar contexto' : 'Escrever primeira nota'}</button>
       <button className="context-action" onClick={() => setEditor({ kind: 'project', text: memory.projectNotes })} disabled={busy}>Editar projeto</button>
     </div> : <div className="memory-notes">
       <div className="memory-note-card">
         <div className="memory-note-head">
           <h3>Este contexto</h3>
-          <button className="context-action memory-edit-btn" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={busy}>Editar contexto</button>
+          <button className="context-action memory-edit-btn" onClick={() => setEditor({ kind: 'context', text: memory.notes })} disabled={busy}>{memory.notes ? 'Editar contexto' : 'Escrever primeira nota'}</button>
         </div>
-        <p className={memory.notes ? undefined : 'memory-note-empty'}>{memory.notes || 'Registre o objetivo, decisões e próximos passos.'}</p>
+        <p className={memory.notes ? undefined : 'memory-note-empty'}>{memory.notes || 'A primeira nota será salva neste contexto.'}</p>
       </div>
       <div className="memory-note-card">
         <div className="memory-note-head">

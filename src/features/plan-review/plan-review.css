@@ -1,37 +1,7 @@
-.plan-review-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  background: rgba(8, 10, 14, 0.72);
-  backdrop-filter: blur(4px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-}
-
-.plan-review-modal {
-  width: min(1180px, 100%);
-  height: min(860px, 92vh);
-  background: var(--bg-panel, #14171d);
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
-  border-radius: var(--radius-xl);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-}
-
-.plan-review-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
-  background: rgba(255, 255, 255, 0.02);
-}
-
+.plan-review-modal.ui-modal { width: min(1180px, calc(100% - 32px)); height: min(860px, calc(100dvh - 32px)); }
+.plan-review-modal .ui-modal-shell { height: 100%; }
+.plan-review-modal .ui-modal-body { display: flex; flex-direction: column; flex: 1; padding: 0; gap: 0; }
+.plan-review-modal .ui-modal-footer { padding: 0; }
 .plan-review-title-group {
   display: flex;
   flex-direction: column;
@@ -157,7 +127,7 @@
   white-space: nowrap;
 }
 
-.plan-review-tab[aria-pressed='true'] {
+.plan-review-tab[aria-selected='true'] {
   background: rgba(185, 231, 129, 0.14);
   border-color: rgba(185, 231, 129, 0.4);
   color: var(--text-primary, #f3f6fa);
@@ -459,9 +429,6 @@
 }
 
 @media (max-width: 560px) {
-  .plan-review-backdrop {
-    padding: 8px;
-  }
 
   .plan-review-header {
     flex-wrap: wrap;

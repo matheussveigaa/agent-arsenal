@@ -212,7 +212,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(areas[1], 'Checar endpoint /health e logs');
       areas[1].dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
-    await app.run('document.querySelector(".cron-create-form button[type=submit]").click()');
+    await app.run('Array.from(document.querySelector(".cron-create-form").elements).find(el => el.type === "submit").click()');
     await waitFor(() => app.run('document.querySelector(".cron-modal")?.textContent.includes("Monitorar API Chat 1")'));
     await waitFor(() => app.run('document.querySelector(".cron-composer-badge")?.textContent?.trim() === "1"'));
 
@@ -255,9 +255,11 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(areas[0], 'Checar fila');
       areas[0].dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
-    await app.run('document.querySelector(".cron-create-form button[type=submit]").click()');
+    await app.run('Array.from(document.querySelector(".cron-create-form").elements).find(el => el.type === "submit").click()');
     await waitFor(() => app.run('document.querySelector(".cron-modal")?.textContent.includes("Cron Chat 2")'));
     await app.run('document.querySelector(".cron-cancel-btn").click()');
+    await waitFor(() => app.run('document.querySelector("dialog.ui-confirm:modal")?.textContent.includes("Cron Chat 2")'));
+    await app.run('document.querySelector("dialog.ui-confirm:modal button.ui-danger").click()');
     await waitFor(() => app.run('document.querySelector(".cron-modal")?.textContent.includes("Nenhuma cron ativa")'));
     await app.run(`(() => {
       const tab = Array.from(document.querySelectorAll('.cron-tab')).find(b => b.textContent.includes('Finalizadas'));

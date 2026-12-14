@@ -75,3 +75,6 @@
 
 .cron-composer-open { display: inline-flex; align-items: center; gap: 5px; }
 .cron-composer-open.has-running { border-color: var(--accent-soft); color: var(--accent-soft); }
+
+.cron-form-fields { display: grid; padding: 0; margin: 0; border: 0; gap: var(--space-3); min-width: 0; }
+.cron-modal .ui-modal-footer > .ui-error { margin: 0 0 var(--space-2); }

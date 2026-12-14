@@ -503,7 +503,7 @@ async function verifyChatHistory(app, task) {
           || label.querySelector('.sr-only')?.textContent?.trim() === ${JSON.stringify(label)}
           || label.querySelector('.workflow-label-row > span:first-child')?.textContent?.trim() === ${JSON.stringify(label)}
           || label.querySelector('select')?.getAttribute('aria-label') === ${JSON.stringify(label)});
-        const input = container.querySelector('input, select, textarea');
+        const input = container.control || container.querySelector('input, select, textarea');
         Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)});
         input.dispatchEvent(new Event(${JSON.stringify(event)}, { bubbles: true }));
       })()`);
@@ -525,11 +525,11 @@ async function verifyChatHistory(app, task) {
       const modelFields = '.workflow-model-fields';
       const providerLabels = { claude: 'Claude Code', codex: 'OpenAI Codex', antigravity: 'Antigravity' };
       const providerOptions = () => workflowUi.run(`Array.from(document.querySelectorAll('.workflow-provider-pills button'), button => {
-        const text = button.textContent.replace(/\\s*·$/, '').trim();
+        const text = button.textContent.replace(/(?:\\s*·|\\s+Configurado)$/, '').trim();
         return text === 'Claude Code' ? 'claude' : text === 'OpenAI Codex' ? 'codex' : text === 'Antigravity' ? 'antigravity' : text;
       })`);
       const selectProvider = provider => workflowUi.run(`Array.from(document.querySelectorAll('.workflow-provider-pills button'))
-        .find(button => button.textContent.replace(/\\s*·$/, '').trim() === ${JSON.stringify(providerLabels[provider])}).click()`);
+        .find(button => button.textContent.replace(/(?:\\s*·|\\s+Configurado)$/, '').trim() === ${JSON.stringify(providerLabels[provider])}).click()`);
       const modelSettings = () => workflowUi.run(`({
         model: document.querySelector('${modelFields} input').value,
         effort: document.querySelector('${modelFields} select').value,
@@ -781,7 +781,7 @@ async function verifyChatHistory(app, task) {
       } else {
         await app.run('document.querySelector(".terminal-delegate").click()');
       }
-      await waitFor(() => app.run('Boolean(document.querySelector("[role=dialog] .launch"))'));
+      await waitFor(() => app.run('Boolean(document.querySelector("dialog.delegate-dialog:modal .launch"))'));
       if (parent === 'claude') assert.equal(await app.run('document.querySelector("#session-task").value'), 'Revisar a tarefa');
       await chooseHarness(child);
       await selectSkills();
@@ -850,18 +850,18 @@ async function verifyChatHistory(app, task) {
       await waitFor(() => app.run('document.querySelector(".session-handoff-editor textarea")?.value.includes(' + JSON.stringify('Manual reply from ' + parent) + ')'));
       const handoff = 'Repasse salvo pelo app em ' + parent;
       await fill('.session-handoff-editor textarea', handoff);
-      await app.run('document.querySelector(".session-handoff-editor button").click()');
+      await app.run('document.querySelector("dialog:modal:has(.session-handoff-editor) .ui-modal-footer button[type=submit]").click()');
       await waitFor(() => app.run('!document.querySelector(".session-handoff-editor")'));
       await app.run('Array.from(document.querySelectorAll(".terminal-actions button")).find(button => button.textContent === "Editar repasse").click()');
       await waitFor(() => app.run('document.querySelector(".session-handoff-editor textarea")?.value === ' + JSON.stringify(handoff)));
-      await app.run('document.querySelector(".session-handoff-editor button[type=button]").click()');
+      await app.run('document.querySelector("dialog:modal:has(.session-handoff-editor) .ui-modal-footer button[type=button]").click()');
       const previousModel = parent === 'codex' ? 'gpt-6.2-sol' : 'claude-sonnet-test';
       const newModel = parent === 'codex' ? 'gpt-6-luna' : 'claude-haiku-test';
       const modelLabel = '[aria-label="Modelo atual"]';
       assert(await app.run(`document.querySelector('${modelLabel}').textContent.startsWith('${previousModel}')`));
       await app.run('document.querySelector(".conversation-model-status button").click()');
-      const modelSelect = '.conversation-model .model-inputs label:first-child select';
-      const effortSelect = '.conversation-model .model-inputs > label select';
+      const modelSelect = '.conversation-model .model-inputs > .ui-field:first-child select';
+      const effortSelect = '.conversation-model .model-inputs > .ui-field:nth-child(2) select';
       const catalog = parent === 'codex' ? [previousModel, newModel] : [previousModel, newModel, 'haiku'];
       const expectedOptions = ['', ...catalog, ':manual'];
       const modelOptions = () => app.run(`Array.from(document.querySelector(${JSON.stringify(modelSelect)}).options, option => option.value)`);

@@ -12,7 +12,8 @@ const { createSessionController } = require('../../electron/services/session-con
 const memory = require('../../electron/services/contexts.cjs');
 
 function load(name, imports) {
-  const source = fs.readFileSync(path.join(__dirname, '../../src/features/orchestrator', name), 'utf8');
+  const file = path.join(__dirname, '../../src/features/orchestrator', name);
+  const source = fs.readFileSync(file, 'utf8').replaceAll('import.meta.url', JSON.stringify(require('node:url').pathToFileURL(file).href));
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
@@ -23,9 +24,17 @@ function load(name, imports) {
 }
 
 const titles = require('../../shared/session-title.mjs');
-const agents = load('agents.tsx', { '../../../shared/session-title.mjs': titles, './session-models': { providerIcons: {} } });
+const controls = load('../../shared/ui/controls.tsx', {});
+const ui = load('../../shared/ui/ui.tsx', { './controls': controls });
+const registry = { ...require('../../shared/providers.json'), future: { id: 'future', displayName: 'Novo provedor' } };
+const providers = load('../../shared/ui/providers.tsx', {
+  './controls': controls, '../../../shared/providers.json': { default: registry },
+});
+const shared = { '../../shared/ui/ui': ui, '../../shared/ui/providers': providers,
+  '../../shared/ui/patterns': load('../../shared/ui/patterns.tsx', {}) };
+const agents = load('agents.tsx', { ...shared, '../../../shared/session-title.mjs': titles });
 const areas = load('canvas-area-model.ts', {});
-const canvasImports = { './agents': agents, './canvas-area-model': areas };
+const canvasImports = { ...shared, './agents': agents, './canvas-area-model': areas };
 const canvasModel = load('agent-canvas-model.ts', canvasImports);
 const { arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasHasChat, canvasLinks, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
   canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas, arrangeAreaSessions,
@@ -46,7 +55,15 @@ const { AgentCanvas } = load('agent-canvas.tsx', {
   react: { ...React, useLayoutEffect: React.useEffect },
 });
 
-for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
+for (const driver of Object.keys(registry)) {
+  test(driver + ': marca acessível e alternativa sem imagem', () => {
+    assert.equal(providers.isRegisteredProvider(driver), true);
+    const html = renderToStaticMarkup(React.createElement(providers.ProviderIcon, { id: driver, decorative: false }));
+    assert.ok(html.includes('aria-label="' + registry[driver].displayName + '"'));
+    assert.match(html, /<img|<svg|data-glyph/);
+    if (driver === 'future') assert.match(html, /<svg/);
+  });
+
   test(driver + ': foco preserva geometria e zoom registrado, e o zoom distante preserva vínculos', () => {
     const parent = { id: 'parent', driver };
     const child = { id: 'child', parentId: 'parent', driver };

@@ -1,3 +1,6 @@
+import { DisclosureSection, StatusBadge } from '../../shared/ui/patterns';
+import { ModelFields, ProviderIcon } from '../../shared/ui/providers';
+import { EmptyState, ErrorAlert, LoadingState, TextInput } from '../../shared/ui/ui';
 import { Children, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, ClipboardCheck, Clock, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
@@ -8,7 +11,7 @@ import { ActivityGroup, type ActivityEntry } from './conversation-activity';
 import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
 import { applyFileMention, extractFileMentionCandidates, findFileMention, formatCodeFileTarget, segmentFileMentions } from './file-mentions';
 import { useResolvedFileMentions } from './use-resolved-file-mentions';
-import { levelLabels, providerIcons, type HarnessModel, type SessionModel } from './session-models';
+import { levelLabels, type HarnessModel, type SessionModel } from './session-models';
 import type { WorkspaceEntry } from '../code-viewer/code-viewer';
 import imageLimits from '../../../shared/limits.json';
 import providerMetadata from '../../../shared/providers.json';
@@ -60,7 +63,7 @@ export type ChatPanel = 'model' | 'status' | 'resume';
 const sameSkill = (left: ChatSkillRef, right: ChatSkillRef) => left.id === right.id && left.scope === right.scope;
 
 function McpHelp({ provider, project, onOpenMcpManager }: { provider: string; project: string; onOpenMcpManager?: () => void }) {
-  const meta = providerMetadata[provider as keyof typeof providerMetadata] ?? providerMetadata.claude;
+  const meta = Object.hasOwn(providerMetadata, provider) ? providerMetadata[provider as keyof typeof providerMetadata] : undefined;
   const [servers, setServers] = useState<{ id: string; name: string; transport: string; enabled: boolean; state?: string }[]>([]);
   useEffect(() => {
     let active = true;
@@ -77,7 +80,7 @@ function McpHelp({ provider, project, onOpenMcpManager }: { provider: string; pr
     return () => { active = false; };
   }, [provider, project]);
   return <div className="mcp-chat-summary">
-    <p>Gerencie e sincronize servidores MCP entre Claude Code, Codex e Antigravity sem rodar comandos manuais.</p>
+    <p>Gerencie e sincronize servidores MCP nos CLIs compatíveis.</p>
     {servers.length > 0 && <div className="mcp-chat-list">
       {servers.map(item => <span key={item.id} className="mcp-badge">
         {item.name} ({item.transport}) · {item.enabled ? (item.state === 'synced' ? 'sincronizado' : item.state || 'ativo') : 'desabilitado'}
@@ -86,9 +89,11 @@ function McpHelp({ provider, project, onOpenMcpManager }: { provider: string; pr
     {onOpenMcpManager && <div>
       <button type="button" className="context-action" onClick={onOpenMcpManager}>Abrir gerenciador MCP</button>
     </div>}
-    <p>Comando manual de referência ({meta.displayName}):</p>
-    <code>{meta.mcpCommand}</code>
-    <p>Verifique com <code>{meta.cli} mcp list</code> · <a href={meta.mcpDocs} target="_blank" rel="noreferrer">Documentação MCP</a></p>
+    {meta ? <>
+      <p>Comando manual de referência ({meta.displayName})</p>
+      <code>{meta.mcpCommand}</code>
+      <p>Verifique com <code>{meta.cli} mcp list</code> · <a href={meta.mcpDocs} target="_blank" rel="noreferrer">Documentação MCP</a></p>
+    </> : <p>Consulte o gerenciador MCP para ver a disponibilidade e a sincronização deste provedor.</p>}
   </div>;
 }
 const manualModelOption = ':manual';
@@ -347,33 +352,19 @@ function ConversationModel({ session, conversation, openPanel, closePanel, compa
     </div>
     {editable && draft && <fieldset className="model-fields" disabled={saving}>
       <legend>Modelo e esforço da conversa</legend>
-      <div className="model-inputs">
-        <div>
-          <label>Modelo
-            <select autoFocus className="session-skill" value={manualModel ? manualModelOption : draft.model ?? ''}
-              onChange={event => {
-                const model = event.target.value;
-                setManualModel(model === manualModelOption);
-                if (model !== manualModelOption) setDraft({ model: model || undefined });
-              }}>
-              <option value="">Padrão do provedor</option>
-              {draft.model && (!selected || draft.model === 'default') && <option value={draft.model}>{draft.model}</option>}
-              {models?.filter(model => model.id !== 'default').map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
-              <option value={manualModelOption}>Informar ID do modelo…</option>
-            </select>
-          </label>
-          {manualModel && <label>ID do modelo
-            <input autoFocus value={draft.model ?? ''} maxLength={160} placeholder="Padrão do provedor"
-              onChange={event => setDraft({ model: event.target.value.trim() || undefined })}/>
-          </label>}
-        </div>
-        <label>Esforço
-          <select className="session-skill" value={draft.effort ?? ''} onChange={event => setDraft({ ...draft, effort: event.target.value || undefined })}>
-            <option value="">Padrão</option>
-            {Array.from(new Set([...levels, ...(draft.effort ? [draft.effort] : [])])).map(level => <option key={level} value={level}>{levelLabels[level] ?? level}</option>)}
-          </select>
-        </label>
-      </div>
+      <ModelFields catalog={[
+        ...(draft.model && (!selected || draft.model === 'default') ? [{ id: draft.model, label: draft.model }] : []),
+        ...(models?.filter(model => model.id !== 'default') ?? []),
+      ]} efforts={Array.from(new Set([...levels, ...(draft.effort ? [draft.effort] : [])]))}
+        model={manualModel ? manualModelOption : draft.model} effort={draft.effort} autoFocus
+        defaultModel="Padrão do provedor" effortLabel={level => levelLabels[level] ?? level}
+        modelExtras={<option value={manualModelOption}>Informar ID do modelo…</option>}
+        onModel={model => {
+          setManualModel(model === manualModelOption);
+          if (model !== manualModelOption) setDraft({ model: model || undefined });
+        }} onEffort={effort => setDraft({ ...draft, effort: effort || undefined })}/>
+      {manualModel && <TextInput autoFocus label="ID do modelo" value={draft.model ?? ''} maxLength={160} placeholder="Padrão do provedor"
+        onChange={event => setDraft({ model: event.target.value.trim() || undefined })}/>}
       {models === undefined && <p role="status">Consultando modelos do provedor…</p>}
       {models?.length === 0 && <p role="status">Catálogo indisponível. Você pode informar o ID do modelo.</p>}
       {draft.model !== configuration.model && <p>A troca de modelo abre uma nova sessão no provedor com o histórico desta conversa.</p>}
@@ -553,7 +544,9 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const approvals = conversation?.approvals?.filter(item => item.id !== answered) ?? [];
   const questions = conversation?.questions ?? [];
   const pendingMessages = conversation?.pendingMessages ?? [];
-  const hasStatus = Boolean(waiting || approvals.length > 0 || questions.length > 0 || queued > 0);
+  const executing = Boolean(waiting && !approvals.length && !questions.length);
+  const sessionPresence = approvals.length ? 'Aguardando permissão' : questions.length ? 'Aguardando resposta' : executing ? 'Em execução' : 'Ocioso';
+  const hasStatus = Boolean(executing || approvals.length > 0 || questions.length > 0 || queued > 0);
 
   async function openHistory(cursors: number[]) {
     setHistoryError('');
@@ -655,27 +648,15 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       }}>
         {error && <p className="conversation-note error" role="alert">{error}</p>}
         {historyError && <p className="conversation-note error" role="alert">{historyError}</p>}
-        {!error && !conversation && <div className="conversation-empty" role="status">
-          <span className="conversation-empty-icon" aria-hidden="true"><LoaderCircle size={18} className="conversation-spinner"/></span>
-          <p className="conversation-empty-title">Carregando conversa…</p>
-        </div>}
-        {conversation && !activity.length && !hasStatus && !live?.drafts.length && <div className="conversation-empty">
-          <span className="conversation-empty-icon" aria-hidden="true">
-            {session.archived ? <Terminal size={18}/>
-              : background ? <Bot size={18}/>
-                : <ChatProviderIcon provider={session.driver}/>}
-          </span>
-          <p className="conversation-empty-title">
-            {session.archived ? 'Sessão arquivada'
-              : background ? 'Aguardando atividade do subagente…'
-                : 'Envie uma mensagem para começar.'}
-          </p>
-          <p className="conversation-empty-subtitle">
-            {session.archived ? 'A saída das sessões anteriores está disponível em Saída do CLI.'
-              : background ? 'As respostas e ações executadas pelo subagente aparecerão aqui.'
-                : <>Digite abaixo para iniciar a conversa, use <code>/</code> para comandos rápidos ou <code>@</code> para referenciar arquivos.</>}
-          </p>
-        </div>}
+        {!error && !conversation && <LoadingState className="conversation-empty">Carregando conversa…</LoadingState>}
+        {conversation && !activity.length && !hasStatus && !live?.drafts.length && <EmptyState density="plain"
+          className="conversation-empty"
+          icon={session.archived ? <Terminal size={18}/> : background ? <Bot size={18}/> : <ChatProviderIcon provider={session.driver}/>}
+          title={session.archived ? 'Sessão arquivada' : background ? 'Aguardando atividade do subagente…' : 'Envie uma mensagem para começar.'}>
+          {session.archived ? 'A saída das sessões anteriores está disponível em Saída do CLI.'
+            : background ? 'As respostas e ações executadas pelo subagente aparecerão aqui.'
+            : <>Digite abaixo para iniciar a conversa, use <code>/</code> para comandos rápidos ou <code>@</code> para referenciar arquivos.</>}
+        </EmptyState>}
         {activity.map(group => group.tools
           ? <ActivityGroup key={group.key} entries={group.items} project={session.project} onOpenCodeFile={onOpenCodeFile}/>
           : <Message key={group.key} entry={group.items[0]} agent={session.name} project={session.project}
@@ -686,13 +667,13 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
         {!historyPage && hasStatus && <article className="conversation-message assistant conversation-status" role="status" aria-live="polite">
           {!live?.drafts.length && <span className="conversation-author">{session.name}</span>}
           <div className="conversation-status-body">
-            {waiting && <div className="conversation-status-activity">
+            {waiting && <div className="conversation-status-activity" data-paused={!executing || undefined}>
               <LoaderCircle size={13} className="conversation-spinner" aria-hidden="true"/>
               <div className="conversation-command" title={commandTitle}>{commandTitle}</div>
             </div>}
-            {approvals.length > 0 && <span className="conversation-status-badge">Aguardando permissão ({approvals.length})</span>}
-            {questions.length > 0 && <span className="conversation-status-badge">Aguardando resposta ({questions.length})</span>}
-            {queued > 0 && <span className="conversation-status-badge">{queued} na fila</span>}
+            {approvals.length > 0 && <StatusBadge className="conversation-status-badge" tone="warning">Aguardando permissão ({approvals.length})</StatusBadge>}
+            {questions.length > 0 && <StatusBadge className="conversation-status-badge" tone="info">Aguardando resposta ({questions.length})</StatusBadge>}
+            {queued > 0 && <StatusBadge className="conversation-status-badge">{queued} na fila</StatusBadge>}
           </div>
         </article>}
         {requests}
@@ -702,11 +683,10 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
     </div>}
     {panel === 'resume' && <ResumePicker sessions={resumable} resume={resume} close={closePanel}/>}
     {panel === 'status' && <div className="conversation-panel" aria-label="Estado da sessão">
-      <span>{session.name} · {waiting ? 'Em execução' : 'Ocioso'} · {queued} na fila · {approvals.length} permissões · {questions.length} perguntas</span>
+      <span>{session.name} · {sessionPresence} · {queued} na fila · {approvals.length} permissões · {questions.length} perguntas</span>
       <button autoFocus type="button" onClick={closePanel}>Fechar</button>
     </div>}
-    {!!pendingMessages.length && <details className="conversation-queue">
-      <summary>Mensagens aguardando envio ({pendingMessages.length})</summary>
+    {!!pendingMessages.length && <DisclosureSection className="conversation-queue" summary={'Mensagens aguardando envio (' + pendingMessages.length + ')'}>
       <ul>{pendingMessages.map(({ id, message, imageCount }) => <li key={id}>
         <span>{message}{imageCount ? ` [${imageCount} ${imageCount === 1 ? 'imagem anexada' : 'imagens anexadas'}]` : ''}</span>
         <button type="button" onClick={() => void forceMessage(id)}>Forçar envio</button>
@@ -714,8 +694,8 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
         <button type="button" disabled={!canRecover} title={!canRecover ? 'Esvazie o campo de mensagem para recuperar o item' : undefined}
           onClick={() => void removeMessage(id, true)}>Voltar ao rascunho</button>
       </li>)}</ul>
-    </details>}
-    {queueError && <p className="conversation-note error" role="alert">{queueError}</p>}
+    </DisclosureSection>}
+    {queueError && <ErrorAlert onDismiss={() => setQueueError('')}>{queueError}</ErrorAlert>}
   </>;
   return <section className={'orchestrator-pane' + (raw ? ' raw' : '')} aria-label={background ? 'Conversa do subagente' : 'Orquestrador integrado'}>
     <div className="conversation-content">{content}</div>
@@ -744,10 +724,7 @@ function imageBytes(url: string) {
 }
 
 function ChatProviderIcon({ provider }: { provider: string }) {
-  const icon = Object.hasOwn(providerIcons, provider) ? providerIcons[provider] : <Bot size={16}/>;
-  return <span className="orchestrator-provider-icon" aria-hidden="true" data-glyph={typeof icon === 'string' ? icon : undefined}>
-    {typeof icon !== 'string' && icon}
-  </span>;
+  return <ProviderIcon id={provider} glyphMode="pseudo" className="orchestrator-provider-icon"/>;
 }
 
 export function OrchestratorComposer({ session, conversation, modelOpen, closePanel, draft, updateDraft, delegate, openPanel, entries, running, recovering,

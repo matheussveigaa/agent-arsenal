@@ -1,3 +1,4 @@
+import { PopupMenu } from '../../shared/ui/patterns';
 import { ChevronRight, Ellipsis, Plus } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { Modal } from '../../shared/ui/ui';
@@ -163,29 +164,17 @@ export function CanvasActionMenu({ point, actions, close }: {
     const bounds = element.getBoundingClientRect();
     element.style.left = Math.max(0, Math.min(point.x, innerWidth - bounds.width)) + 'px';
     element.style.top = Math.max(0, Math.min(point.y, innerHeight - bounds.height)) + 'px';
-    element.querySelector('button')?.focus({ preventScroll: true });
-    function outside(event: MouseEvent) { if (!element.contains(event.target as Node)) close(false); }
-    function dismiss() { close(false); }
-    document.addEventListener('pointerdown', outside);
+    const dismiss = () => close(false);
     window.addEventListener('resize', dismiss);
-    return () => { document.removeEventListener('pointerdown', outside); window.removeEventListener('resize', dismiss); };
+    return () => window.removeEventListener('resize', dismiss);
   }, [point]);
-  return <div className="agent-canvas-sidebar-menu canvas-action-menu" ref={menu} role="menu" aria-label="Ações do Canvas"
-    style={{ left: point.x, top: point.y } as CSSProperties} onKeyDown={event => {
-      if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); close(true); }
-      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault();
-      const buttons = [...event.currentTarget.querySelectorAll('button')];
-      const index = buttons.indexOf(event.target as HTMLButtonElement);
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
-        : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
-      buttons[next]?.focus();
-    }}>
+  return <PopupMenu className="agent-canvas-sidebar-menu canvas-action-menu" elementRef={menu} menu label="Ações do Canvas"
+    onClose={close} style={{ left: point.x, top: point.y } as CSSProperties}>
     {actions.map(({ label, run }) => <button key={label} role="menuitem" className="context-action" onClick={() => {
       close(true);
       run();
     }}>{label}</button>)}
-  </div>;
+  </PopupMenu>;
 }
 
 export function AreaColorPicker({ area, close, change }: {

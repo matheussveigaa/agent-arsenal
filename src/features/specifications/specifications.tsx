@@ -1,6 +1,8 @@
+import { DisclosureSection, SegmentedControl } from '../../shared/ui/patterns';
+import { LoadingState, ErrorAlert, ProjectRequired } from '../../shared/ui/ui';
 import { useEffect, useState, type ReactNode } from 'react';
 import { ClipboardCheck, FileText, RefreshCw } from 'lucide-react';
-import { ErrorAlert, ProjectRequired } from '../../shared/ui/ui';
+
 
 type SpecFile = { name: string; content: string; truncated: boolean };
 type Change = { name: string; files: SpecFile[] };
@@ -18,10 +20,8 @@ function Documents({ files }: { files: SpecFile[] }) {
   const file = files.find(item => item.name === selected) ?? files[0];
   if (!file) return <p>Nenhum documento nesta mudança.</p>;
   return <>
-    <div className="ui-selector" role="group" aria-label="Documentos da especificação">
-      {files.map(item => <button type="button" key={item.name}
-        aria-pressed={item === file} onClick={() => setSelected(item.name)}>{item.name}</button>)}
-    </div>
+    <SegmentedControl label="Documentos da especificação" value={file.name} onChange={setSelected}
+      options={files.map(item => ({ value: item.name, label: item.name }))}/>
     <pre>{file.content}</pre>
     {file.truncated && <p>Prévia limitada. Consulte o arquivo no projeto para ler o restante.</p>}
   </>;
@@ -74,15 +74,11 @@ export function Specifications({
         <RefreshCw size={15} className={loading ? 'spin' : undefined}/> {loading ? 'Atualizando…' : 'Atualizar'}
       </button>
     </div>
-    {loading && !groups && <p className="ui-actions" role="status"><span className="loading-ring" aria-hidden="true"/> Procurando especificações no workspace…</p>}
+    {loading && !groups && <LoadingState>Procurando especificações no workspace…</LoadingState>}
     {error && <ErrorAlert>{error}</ErrorAlert>}
     {!loading && !error && groups?.length === 0 && emptyContent}
     {groups?.map((group, index) => <details className="panel spec" key={group.directory} open={index === 0 || undefined}>
-      <summary><strong>{group.name}</strong> · <code>{group.relativePath}</code></summary>
-      {group.specs.length > 0 && <details className="spec">
-        <summary><strong>Especificações vigentes</strong> ({group.specs.length})</summary>
-        <Documents files={group.specs}/>
-      </details>}
+      <summary><strong>{group.name}</strong> · <code>{group.relativePath}</code> · {group.changes.length} em andamento · {group.specs.length} vigentes · {group.archive.length} arquivadas</summary>
       {group.changes.length > 0 && <section className="spec">
         <h2><FileText size={16}/> Mudanças em andamento</h2>
         {group.changes.map(change => <details className="spec" key={change.name}>
@@ -103,6 +99,9 @@ export function Specifications({
           <Documents files={change.files}/>
         </details>)}
       </section>}
+      {group.specs.length > 0 && <DisclosureSection className="spec" summary={<><strong>Especificações vigentes</strong> ({group.specs.length})</>}>
+        <Documents files={group.specs}/>
+      </DisclosureSection>}
       {group.archive.length > 0 && <details className="spec">
         <summary><strong>Mudanças arquivadas</strong> ({group.archive.length})</summary>
         {group.archive.map(change => <details className="spec" key={change.name}>

@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { ActionBar } from '../../shared/ui/patterns';
+import { useRef, useCallback, useEffect, useState } from 'react';
+
 import { ExternalLink, FolderOpen, GitBranch, GitMerge, RefreshCw, TerminalSquare, Trash2 } from 'lucide-react';
 import type { SessionWorktree, WorktreeHooksConfig, WorktreeInfo, WorktreeInspection } from '../../../shared/ipc';
-import { ConfirmDialog, ErrorAlert, Modal } from '../../shared/ui/ui';
+import { Button, ConfirmDialog, ErrorAlert, LoadingState, Modal, TextArea } from '../../shared/ui/ui';
 import './worktrees.css';
 
 const cleanError = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -111,11 +113,17 @@ export function WorktreesManagerModal({
   const [loading, setLoading] = useState(false);
   const [busyPath, setBusyPath] = useState('');
   const [error, setError] = useState('');
+  const [hooksError, setHooksError] = useState('');
   const [notice, setNotice] = useState('');
   const [copyFilesText, setCopyFilesText] = useState('');
   const [setupText, setSetupText] = useState('');
   const [teardownText, setTeardownText] = useState('');
   const [savingHooks, setSavingHooks] = useState(false);
+  const [hooksOpen, setHooksOpen] = useState(false);
+  const hooksProject = useRef<string>();
+  const activeProject = useRef(project);
+  activeProject.current = project;
+  const hooksDirty = useRef(false);
   const [pendingRemove, setPendingRemove] = useState<{ item: WorktreeInfo; force: boolean; deleteBranch: boolean; reason?: string } | null>(null);
 
   const load = useCallback(async () => {
@@ -126,11 +134,16 @@ export function WorktreesManagerModal({
         window.arsenal.inspectWorktrees(project),
         window.arsenal.listWorktrees(project),
       ]);
+      if (activeProject.current !== project) return;
       setInspection(info);
       setItems(list);
-      setCopyFilesText((info.config.copyFiles ?? []).join('\n'));
-      setSetupText((info.config.setup ?? []).join('\n'));
-      setTeardownText((info.config.teardown ?? []).join('\n'));
+      if (hooksProject.current !== project || !hooksDirty.current) {
+        hooksProject.current = project;
+        hooksDirty.current = false;
+        setCopyFilesText((info.config.copyFiles ?? []).join('\n'));
+        setSetupText((info.config.setup ?? []).join('\n'));
+        setTeardownText((info.config.teardown ?? []).join('\n'));
+      }
     } catch (failure) {
       setError(cleanError(failure));
     } finally {
@@ -148,7 +161,7 @@ export function WorktreesManagerModal({
 
   async function saveHooks() {
     setSavingHooks(true);
-    setError('');
+    setHooksError('');
     setNotice('');
     try {
       const config: WorktreeHooksConfig = {
@@ -157,10 +170,11 @@ export function WorktreesManagerModal({
         teardown: parseLines(teardownText),
       };
       await window.arsenal.saveWorktreeConfig(project, config);
+      hooksDirty.current = false;
       setNotice('Configuração salva em .arsenal/worktree.json.');
       await load();
     } catch (failure) {
-      setError(cleanError(failure));
+      setHooksError(cleanError(failure));
     } finally {
       setSavingHooks(false);
     }
@@ -204,7 +218,14 @@ export function WorktreesManagerModal({
   }
 
   return <Modal className="worktree-modal" title="Git Worktrees do projeto"
-    icon={<GitBranch size={17} aria-hidden="true"/>} onClose={onClose}
+    icon={<GitBranch size={17} aria-hidden="true"/>} onClose={onClose} busy={savingHooks || Boolean(busyPath)}
+    footer={hooksOpen && inspection?.available && <>
+      {hooksError && <ErrorAlert onDismiss={() => setHooksError('')}>{hooksError}</ErrorAlert>}
+      <ActionBar>
+      <Button variant="primary" busy={savingHooks} disabled={loading} onClick={() => void saveHooks()}>
+        {savingHooks ? 'Salvando…' : 'Salvar hooks'}
+      </Button>
+    </ActionBar></>}
     description={inspection?.available ? `Branch atual: ${inspection.currentBranch ?? 'detached'}` : undefined}
     actions={
           <button type="button" className="ui-secondary" disabled={loading} onClick={() => void load()}>
@@ -215,7 +236,7 @@ export function WorktreesManagerModal({
       {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
       {notice && <div className="worktree-feedback" role="status">{notice}</div>}
 
-      {loading ? <p className="hint">Consultando worktrees…</p>
+      {loading ? <LoadingState>Consultando worktrees…</LoadingState>
         : !inspection?.available ? <p className="hint">Inicialize um repositório Git com pelo menos um commit para usar worktrees isoladas.</p>
         : <>
           <div className="worktree-list">
@@ -272,26 +293,18 @@ export function WorktreesManagerModal({
             })}
           </div>
 
-          <details className="worktree-hooks">
+          <details className="worktree-hooks" open={hooksOpen} onToggle={event => setHooksOpen(event.currentTarget.open)}>
             <summary>Hooks do projeto (.arsenal/worktree.json)</summary>
             <div className="worktree-hooks-grid">
-              <label className="ui-field">
-                <span>Arquivos copiados para novas worktrees (um caminho relativo por linha, ex.: <code>.env</code>)</span>
-                <textarea value={copyFilesText} onChange={event => setCopyFilesText(event.target.value)} placeholder=".env&#10;.env.local"/>
-              </label>
-              <label className="ui-field">
-                <span>Comandos de setup (um comando por linha, executados na worktree recém-criada)</span>
-                <textarea value={setupText} onChange={event => setSetupText(event.target.value)} placeholder="npm ci"/>
-              </label>
-              <label className="ui-field">
-                <span>Comandos de teardown (um comando por linha, executados antes de remover a worktree)</span>
-                <textarea value={teardownText} onChange={event => setTeardownText(event.target.value)} placeholder="echo cleanup"/>
-              </label>
-              <div>
-                <button type="button" className="primary ui-compact" disabled={savingHooks} onClick={() => void saveHooks()}>
-                  {savingHooks ? 'Salvando…' : 'Salvar hooks'}
-                </button>
-              </div>
+              <TextArea label={<>Arquivos copiados para novas worktrees (um caminho relativo por linha, ex.: <code>.env</code>)</>}
+                disabled={savingHooks} value={copyFilesText} placeholder={'.env\n.env.local'}
+                onChange={event => { hooksDirty.current = true; setCopyFilesText(event.target.value); }}/>
+              <TextArea label="Comandos de setup (um comando por linha, executados na worktree recém-criada)"
+                disabled={savingHooks} value={setupText} placeholder="npm ci"
+                onChange={event => { hooksDirty.current = true; setSetupText(event.target.value); }}/>
+              <TextArea label="Comandos de teardown (um comando por linha, executados antes de remover a worktree)"
+                disabled={savingHooks} value={teardownText} placeholder="echo cleanup"
+                onChange={event => { hooksDirty.current = true; setTeardownText(event.target.value); }}/>
             </div>
           </details>
         </>}

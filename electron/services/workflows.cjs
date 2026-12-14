@@ -104,7 +104,7 @@ function validateWorkflow(input) {
     valid(step.kind !== 'plan-review' || step.execution !== 'subagent', `A etapa de planejamento e revisão ${name} deve ser executada pelo orquestrador.`);
     valid(step.isolateWorktree === undefined || typeof step.isolateWorktree === 'boolean', `Configuração de worktree inválida em ${name}.`);
     const models = {};
-    for (const provider of ['claude', 'codex', 'antigravity']) {
+    for (const provider of Object.keys(require('../../shared/providers.json'))) {
       const settings = launchOptions(step.models?.[provider], provider);
       if (settings.model || settings.effort) models[provider] = settings;
     }

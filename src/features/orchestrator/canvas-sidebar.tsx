@@ -1,4 +1,5 @@
-import { ChevronRight, CircleAlert, CircleCheck, CircleDot, Clock3, Ellipsis, EyeOff, Folder, LayoutGrid, LocateFixed, PauseCircle, PencilLine, Pin, Search, TerminalSquare, Trash2 } from 'lucide-react';
+import { SearchField } from '../../shared/ui/ui';
+import { ChevronRight, CircleAlert, CircleCheck, CircleDot, Clock3, Ellipsis, EyeOff, Folder, LayoutGrid, LocateFixed, PauseCircle, PencilLine, Pin, TerminalSquare, Trash2 } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
@@ -173,12 +174,10 @@ export function CanvasSidebar({ project, projectPicker, context, contexts, sessi
   return <>
     <aside ref={pane} className="agent-canvas-sidebar" aria-label="Projetos e sessões" style={{ flexBasis: width }}>
       {projectPicker}
-      <label className="canvas-search"><Search size={14}/>
-        <input ref={search} type="search" aria-label="Buscar sessões" placeholder="Buscar sessões" value={query}
-          onChange={event => { setQuery(event.target.value); setExpanded({}); }}
-          onKeyDown={event => { if (event.key === 'Escape') setQuery(''); }}/>
-        {!query && <kbd>{navigator.platform.includes('Mac') ? '⌘K' : 'Ctrl K'}</kbd>}
-      </label>
+      <SearchField className="canvas-search" ref={search} label="Buscar sessões" placeholder="Buscar sessões" value={query}
+        shortcut={navigator.platform.includes('Mac') ? 'Meta+K' : 'Control+K'}
+        onChange={value => { setQuery(value); setExpanded({}); }}
+        onKeyDown={event => { if (event.key === 'Escape' && query) { event.stopPropagation(); setQuery(''); } }}/>
       <div className="canvas-scroll">
         {contexts.map(item => <details key={item.id} open={item.id === context || undefined}>
           <summary onClick={() => { if (item.id !== context) selectContext(item.id); }}><Folder size={15}/> {item.name}</summary>
@@ -188,7 +187,9 @@ export function CanvasSidebar({ project, projectPicker, context, contexts, sessi
             <button className="canvas-nav" aria-current={view === 'terminals' || undefined} onClick={() => selectView('terminals')}>
               <TerminalSquare size={14}/><span>Terminais independentes</span><i data-count={terminals}/></button>
             <CanvasAreaSidebar {...areaSidebar} activity={activity} hidden={hiddenIds} query={query}/>
-            {!trees.length && <p role="status">{query ? 'Nenhuma sessão encontrada' : 'Nenhuma sessão visível'}</p>}
+            {!trees.length && <div className="canvas-search-empty"><p role="status">{query ? 'Nenhuma sessão encontrada' : 'Nenhuma sessão visível'}</p>
+              {query && <button type="button" className="context-action" onClick={() => { setQuery(''); search.current?.focus(); }}>Limpar filtros</button>}
+            </div>}
             {sections.map((label, index) => {
               const entries = trees.filter(tree => tree.section === index);
               return entries.length > 0 && <details className="canvas-section" key={label + Boolean(query)}

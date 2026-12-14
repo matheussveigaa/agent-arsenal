@@ -83,7 +83,7 @@ const { windows, root, pause, waitFor, client } = require('./helpers.cjs');
       await waitFor(() => app.run(`(() => {
         const select = document.querySelector('.orchestrator-provider-picker select');
         if (!select || select.value !== ${JSON.stringify(provider)}) return false;
-        const icon = document.querySelector('.conversation-empty-icon .orchestrator-provider-icon');
+        const icon = document.querySelector('.conversation-empty .ui-empty-icon .orchestrator-provider-icon');
         if (!icon) return false;
         if (${JSON.stringify(provider)} === 'claude') return icon.dataset.glyph === '✳';
         const img = icon.querySelector('img');
@@ -91,7 +91,7 @@ const { windows, root, pause, waitFor, client } = require('./helpers.cjs');
       })()`)).catch(async error => {
         const diag = await app.run(`(() => {
           const select = document.querySelector('.orchestrator-provider-picker select');
-          const icon = document.querySelector('.conversation-empty-icon .orchestrator-provider-icon');
+          const icon = document.querySelector('.conversation-empty .ui-empty-icon .orchestrator-provider-icon');
           return { provider: ${JSON.stringify(provider)}, value: select?.value, hasEmpty: Boolean(document.querySelector('.conversation-empty')), glyph: icon?.dataset.glyph, hasImg: Boolean(icon?.querySelector('img')) };
         })()`);
         throw new Error(error.message + '\nDIAG: ' + JSON.stringify(diag));
@@ -107,9 +107,9 @@ const { windows, root, pause, waitFor, client } = require('./helpers.cjs');
         const rect = card.getBoundingClientRect();
         const style = getComputedStyle(card);
         return {
-          title: card.querySelector('.conversation-empty-title')?.textContent.trim(),
-          subtitle: card.querySelector('.conversation-empty-subtitle')?.textContent.trim(),
-          hasSlashHint: Boolean(card.querySelector('.conversation-empty-subtitle code')?.textContent === '/'),
+          title: card.querySelector('h2')?.textContent.trim(),
+          subtitle: card.querySelector('p')?.textContent.trim(),
+          hasSlashHint: Boolean(card.querySelector('p code')?.textContent === '/'),
           textAlign: style.textAlign,
           width: Math.round(rect.width),
           centerOffsetX: Math.abs((rect.left + rect.width / 2) - (scroll.left + scroll.width / 2)),

@@ -488,7 +488,7 @@ function createLimitsProbe(driver, command, prefix, cwd) {
         io.send({ id: 2, method: 'account/rateLimits/read' });
       } else if (reply.id === 2) {
         if (reply.result) io.limits(codexLimits(reply.result), true);
-        io.finish(0);
+        io.finish(reply.result ? 0 : 1);
       } else if (reply.id === 1) io.finish(1);
       return true;
     },
@@ -500,29 +500,28 @@ async function probeProviderLimits(driverId) {
   if (shuttingDown || (driverId !== 'claude' && driverId !== 'codex' && driverId !== 'antigravity')) return [];
   const driver = Object.hasOwn(drivers, driverId) ? drivers[driverId] : null;
   if (!driver) return [];
-  const binary = await driver.detectBinaryPath().catch(() => null);
+  const binary = await driver.detectBinaryPath();
   if (!binary) return [];
   let command = binary;
   let prefix = [];
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
-    try {
-      const shim = await driver.getNpmShimInvocation(binary, []);
-      command = shim.command;
-      prefix = shim.commandArgs;
-    } catch { return []; }
+    const shim = await driver.getNpmShimInvocation(binary, []);
+    command = shim.command;
+    prefix = shim.commandArgs;
   }
   const cwd = project && fs.existsSync(project) ? project : app.getPath('userData');
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     let latest = [];
     let settled = false;
-    const done = () => {
+    const done = ({ exitCode }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      resolve(latest);
+      if (exitCode === 0) resolve(latest);
+      else reject(new Error('Falha ao consultar cotas de ' + driverId));
     };
     const probe = createLimitsProbe(driver, command, prefix, cwd);
-    const timeout = setTimeout(() => { probe.kill(); done(); }, 15000);
+    const timeout = setTimeout(() => { probe.kill(); done({ exitCode: 1 }); }, 15000);
     probe.onLimits((windows, replace) => {
       latest = mergeLimits(latest, windows, replace);
     });

@@ -252,9 +252,11 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await app.run('document.querySelector(".projects summary").click(); document.querySelector(".projects-menu > button").click()');
     await waitFor(() => app.run('document.querySelector(".projects summary")?.textContent.includes("Projeto Canvas")'));
     await click('.sidebar nav button', 'Canvas');
-    await waitFor(() => app.run('Boolean(document.querySelector(".agent-canvas-toolbar .primary:enabled"))'));
+    await waitFor(() => app.run('Boolean(document.querySelector(".agent-canvas-toolbar .agent-canvas-tools > button:first-child:enabled"))'));
     assert.equal(await app.run('document.querySelectorAll(".agent-canvas-card").length'), 0);
-    await app.run('document.querySelector(".agent-canvas-toolbar .primary").focus()');
+    await waitFor(() => app.run('!!document.querySelector(".agent-canvas-empty .primary:enabled")'));
+    assert.equal(await app.run('document.querySelector(".agent-canvas-toolbar .agent-canvas-tools > button:first-child").textContent.trim()'), 'Novo');
+    await app.run('document.querySelector(".agent-canvas-toolbar .agent-canvas-tools > button:first-child").focus()');
     await key('Enter', 'Enter', 13);
     await waitFor(() => app.run('Boolean(document.querySelector("dialog[open] .launch"))'));
     assert(await app.run(`Array.from(document.querySelectorAll('dialog[open] [aria-label="Tipo de sessão"] button'))
@@ -263,7 +265,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await click('dialog[open] [aria-label="Tipo de sessão"] button', 'Terminal');
     assert.equal(await app.run('document.querySelector("dialog[open] #session-task").value'), 'Rascunho preservado');
     await key('Escape', 'Escape', 27);
-    await waitFor(() => app.run('!document.querySelector("dialog[open]") && document.activeElement.matches(".agent-canvas-toolbar .primary")'));
+    await waitFor(() => app.run('!document.querySelector("dialog[open]") && document.activeElement.matches(".agent-canvas-toolbar .agent-canvas-tools > button:first-child")'));
 
     if (installed) {
       const driver = process.argv.find(argument => argument.startsWith('--provider='))?.split('=')[1];

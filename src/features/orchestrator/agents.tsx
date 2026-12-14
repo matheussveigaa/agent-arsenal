@@ -1,10 +1,13 @@
+import { EmptyState, ErrorAlert, Modal } from '../../shared/ui/ui';
+import { SegmentedControl, StatusBadge } from '../../shared/ui/patterns';
 import { GitBranch, Network, PencilLine, Plus, TerminalSquare, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { ErrorAlert, Modal } from '../../shared/ui/ui';
+
 import { normalizeCustomSessionTitle, SESSION_TITLE_LIMIT, summarizeSessionTitle } from '../../../shared/session-title.mjs';
 import { TerminalSearch, textMatches } from '../terminal/terminal-search';
 import type { Delivery } from './orchestrator';
-import { providerIcons, type SessionModel } from './session-models';
+import type { SessionModel } from './session-models';
+import { ProviderIcon } from '../../shared/ui/providers';
 import type { SessionWorktree } from '../../../shared/ipc';
 import './agents.css';
 
@@ -88,9 +91,8 @@ export function RenameSessionDialog({ session, host, close }: { session: AgentSe
 }
 
 export function SessionProviderIcon({ session }: { session: AgentSession }) {
-  if (!Object.hasOwn(providerIcons, session.driver ?? '')) return null;
-  return <span className={`session-provider-icon ${session.driver}`}
-    role="img" title={session.name} aria-label={session.name}>{providerIcons[session.driver ?? '']}</span>;
+  return <ProviderIcon id={session.driver ?? ''} displayName={session.name} decorative={false}
+    className={'session-provider-icon ' + (session.driver ?? '')}/>;
 }
 
 export function subagentModelLabel(session: AgentSession) {
@@ -188,10 +190,10 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
       {session.worktree?.branch && <span className="worktree-badge" title={`Worktree: ${session.worktree.branch}`}>
         <GitBranch size={11} aria-hidden="true"/> {session.worktree.branch}
       </span>}
-      <span className={`agent-status tone-${tone}` + (isSessionRunning(session) ? ' running' : '')}>
+      <StatusBadge className={`agent-status tone-${tone}` + (isSessionRunning(session) ? ' running' : '')}>
         {tone === 'running' && <i className="agent-status-dot" aria-hidden="true"/>}
         {sessionStatus(session)}
-      </span>
+      </StatusBadge>
     </button><DeleteSessionButton session={session} disabled={closing.includes(session.id)} onDelete={onDelete}/></div>;
   }
 
@@ -201,20 +203,18 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
         <h2><Network size={18}/> Orquestração do contexto</h2>
         <span>{groups.filter(group => group.root && isSessionRunning(group.root)).length} orquestradores e {groups.flatMap(group => group.children).filter(isSessionRunning).length} subagentes em execução</span>
       </div>
-      {groups.length > 0 && <div className="agent-tree-filters ui-selector" role="group" aria-label="Filtrar sessões">
-        <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>Todas ({allSessions.length})</button>
-        <button type="button" aria-pressed={filter === 'running'} onClick={() => setFilter('running')}>Em execução ({runningCount})</button>
-        <button type="button" aria-pressed={filter === 'handoff'} onClick={() => setFilter('handoff')}>Com repasse ({handoffCount})</button>
-      </div>}
+      {groups.length > 0 && <SegmentedControl<AgentTreeFilter> className="agent-tree-filters" label="Filtrar sessões"
+        value={filter} onChange={setFilter} options={[
+          { value: 'all', label: 'Todas (' + allSessions.length + ')' },
+          { value: 'running', label: 'Em execução (' + runningCount + ')' },
+          { value: 'handoff', label: 'Com repasse (' + handoffCount + ')' },
+        ]}/>}
     </div>
-    {!groups.length && <div className="agent-tree-empty">
-      <div className="agent-tree-empty-icon"><Network size={18} aria-hidden="true"/></div>
-      <div>
-        <strong>Nenhuma sessão neste contexto</strong>
-        <p>Abra um orquestrador acima para iniciar o trabalho e lançar subagentes vinculados.</p>
-      </div>
-    </div>}
-    {groups.length > 0 && !filteredGroups.length && <p className="agent-tree-filter-empty">Nenhuma sessão corresponde ao filtro selecionado.</p>}
+    {!groups.length && <EmptyState density="plain" className="agent-tree-empty" title="Nenhuma sessão neste contexto"
+      icon={<Network size={18}/>}>
+      Abra um orquestrador acima para iniciar o trabalho e lançar subagentes vinculados.
+    </EmptyState>}
+    {groups.length > 0 && !filteredGroups.length && <p role="status" className="agent-tree-filter-empty">Nenhuma sessão corresponde ao filtro selecionado.</p>}
     {filteredGroups.map(group => <div className="agent-branch" key={group.id}>
       <div className="agent-root">
         <div className="agent-root-label">

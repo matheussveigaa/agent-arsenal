@@ -12,7 +12,7 @@
   gap: 12px;
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   padding: 14px 18px;
 }
 
@@ -51,7 +51,7 @@
 .mcp-card {
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   padding: 18px 20px;
   display: flex;
   flex-direction: column;
@@ -201,7 +201,7 @@
   color: var(--text-secondary, var(--text-muted));
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   padding: 8px 10px;
   word-break: break-all;
 }
@@ -305,7 +305,7 @@
   flex-direction: column;
   gap: 2px;
   padding: 6px 8px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
 }
@@ -371,3 +371,15 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+
+.mcp-form-fields { display: grid; gap: var(--space-3); border: 0; padding: 0; margin: 0; min-width: 0; }
+.mcp-card, .mcp-provider-box, .mcp-provider-box-head { min-width: 0; overflow-wrap: anywhere; }
+.mcp-provider-box-head { flex-wrap: wrap; }
+.mcp-card .ui-section-header { margin: 0; }
+.mcp-card .mcp-field :is(input, select):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+@media (max-width: 800px) {
+  .mcp-kv-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mcp-kv-row > button { justify-self: end; }
+}
+
+.mcp-form-fields .mcp-field :is(input, select):not([type="checkbox"]) { border-color: var(--border-control); }

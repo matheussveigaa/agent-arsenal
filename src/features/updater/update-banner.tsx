@@ -287,19 +287,19 @@ export function UpdateBanner({ updater }: { updater: UpdaterController }) {
   return null;
 }
 
-export function SidebarUpdateFooter({ updater }: { updater: UpdaterController }) {
+export function SidebarUpdateFooter({ updater, compact = false }: { updater: UpdaterController; compact?: boolean }) {
   const { state } = updater;
   const hasUpdate = (state.status === 'available' || state.status === 'downloading' || state.status === 'downloaded')
     && Boolean(state.availableVersion);
   const checking = state.status === 'checking';
 
   return (
-    <div className="side-bottom">
+    <div className={compact ? 'side-bottom workspace-update-compact' : 'side-bottom'}>
       <div className="side-bottom-row">
         <span className="side-bottom-env">
           <span className="status-dot" /> AMBIENTE LOCAL
         </span>
-        <span className="version" data-testid="app-version">
+        <span className="version" data-testid={compact ? undefined : "app-version"}>
           {state.currentVersion ? `v${state.currentVersion}` : ''}
         </span>
         <button
@@ -317,7 +317,7 @@ export function SidebarUpdateFooter({ updater }: { updater: UpdaterController })
         <button
           type="button"
           className="side-update-pill"
-          data-testid="sidebar-update-pill"
+          data-testid={compact ? undefined : "sidebar-update-pill"} aria-label={compact ? 'Ver atualização do aplicativo' : undefined}
           onClick={updater.reopen}
         >
           <ArrowUpCircle size={13} aria-hidden="true" />

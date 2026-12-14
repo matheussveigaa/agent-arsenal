@@ -1,4 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { ActionBar, SectionHeader, StatusBadge, SwitchField } from '../../shared/ui/patterns';
+import { ProviderBadge } from '../../shared/ui/providers';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -23,7 +25,7 @@ import type {
   McpTestResult,
   McpTransport,
 } from '../../../shared/ipc';
-import { EmptyState, ErrorAlert } from '../../shared/ui/ui';
+import { Button, ConfirmDialog, EmptyState, ErrorAlert, LoadingState, SelectField, TextInput } from '../../shared/ui/ui';
 import './mcp-manager.css';
 
 interface McpManagerProps {
@@ -137,6 +139,8 @@ export function McpManager({ project }: McpManagerProps) {
       }
     });
   }, [project]);
+
+  useEffect(() => { setDraftTest(null); }, [draft]);
 
   const parityWarnings = useMemo(() => {
     const list: string[] = [];
@@ -316,12 +320,20 @@ export function McpManager({ project }: McpManagerProps) {
     }));
   }
 
+  const formName = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (formOpen) formName.current?.focus();
+  }, [formOpen, draft.id]);
+
   const providers = state?.providers ?? [];
   const servers = state?.servers ?? [];
+  const removing = servers.find(server => server.id === confirmRemoveId);
 
   return (
     <section className="mcp-manager" aria-label="Gerenciador Visual de MCP">
-      {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
+      {error && !formOpen && !removing && <ErrorAlert onDismiss={state ? () => setError('') : undefined}
+        action={!state && <Button busy={loading} onClick={() => void refresh()}>Tentar novamente</Button>}>{error}</ErrorAlert>}
+      {loading && !state && <LoadingState>Carregando servidores e provedores MCP…</LoadingState>}
 
       <div className="mcp-toolbar">
         <div className="mcp-provider-pills" aria-label="CLIs detectados">
@@ -333,7 +345,8 @@ export function McpManager({ project }: McpManagerProps) {
               title={provider.path || 'CLI não encontrado no PATH'}
             >
               {provider.available ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
-              {provider.displayName} ({provider.cli})
+              <ProviderBadge id={provider.id} displayName={provider.displayName}/>
+              ({provider.cli}) · {provider.available ? 'Disponível' : 'CLI ausente'}
             </span>
           ))}
         </div>
@@ -347,9 +360,9 @@ export function McpManager({ project }: McpManagerProps) {
               <RefreshCw size={14} /> Sincronizar todos
             </button>
           )}
-          <button type="button" className="primary ui-compact" disabled={busy} onClick={openNewForm}>
-            <Plus size={15} /> Novo servidor MCP
-          </button>
+          {servers.length > 0 && !formOpen && <Button variant="primary" disabled={busy} onClick={openNewForm}>
+            <Plus size={15} aria-hidden="true"/> Novo servidor MCP
+          </Button>}
         </div>
       </div>
 
@@ -406,99 +419,35 @@ export function McpManager({ project }: McpManagerProps) {
 
       {formOpen && (
         <form className="mcp-card" data-mcp-form="true" onSubmit={event => void handleSave(event)}>
-          <div className="mcp-card-header">
-            <div className="mcp-card-title">
-              <h2>{draft.id ? `Editar servidor MCP · ${draft.name}` : 'Cadastrar servidor MCP'}</h2>
-              {state?.encryptionAvailable && (
-                <span className="mcp-badge synced" title="Segredos protegidos com criptografia do sistema operacional">
-                  <Lock size={11} /> Criptografia do OS
-                </span>
-              )}
-            </div>
-            <button type="button" className="context-action" onClick={() => setFormOpen(false)}>
-              Cancelar
-            </button>
-          </div>
-
-          <div className="mcp-form-grid">
-            <div className="mcp-field">
-              <label htmlFor="mcp-name">Nome</label>
-              <input
-                id="mcp-name"
-                type="text"
-                required
-                placeholder="ex: github, context7, postgres"
-                value={draft.name}
-                onChange={e => setDraft(prev => ({ ...prev, name: e.target.value }))}
-              />
-            </div>
-
-            <div className="mcp-field">
-              <label htmlFor="mcp-transport">Transporte</label>
-              <select
-                id="mcp-transport"
-                value={draft.transport}
-                onChange={e => setDraft(prev => ({ ...prev, transport: e.target.value as McpTransport }))}
-              >
+          <SectionHeader title={draft.id ? 'Editar servidor MCP · ' + draft.name : 'Cadastrar servidor MCP'}
+            actions={state?.encryptionAvailable && <StatusBadge tone="success" className="mcp-badge synced">
+              <Lock size={11} aria-hidden="true"/> Criptografia do OS
+            </StatusBadge>}/>
+          <fieldset className="mcp-form-fields" disabled={busy || testingId === '__draft__'}>
+            <div className="mcp-form-grid">
+              <TextInput ref={formName} id="mcp-name" label="Nome" fieldClassName="mcp-field" required
+                placeholder="ex: github, context7, postgres" value={draft.name}
+                onChange={e => setDraft(prev => ({ ...prev, name: e.target.value }))}/>
+              <SelectField id="mcp-transport" label="Transporte" fieldClassName="mcp-field" value={draft.transport}
+                onChange={e => setDraft(prev => ({ ...prev, transport: e.target.value as McpTransport }))}>
                 <option value="http">HTTP (Streamable HTTP)</option>
                 <option value="stdio">Stdio (Processo local)</option>
                 <option value="sse">SSE (Server-Sent Events)</option>
-              </select>
-            </div>
-
-            <div className="mcp-field">
-              <label htmlFor="mcp-scope">Escopo</label>
-              <select
-                id="mcp-scope"
-                value={draft.scope}
-                onChange={e => setDraft(prev => ({ ...prev, scope: e.target.value as McpScope }))}
-              >
+              </SelectField>
+              <SelectField id="mcp-scope" label="Escopo" fieldClassName="mcp-field" value={draft.scope}
+                hint={!project ? 'Selecione um projeto para habilitar o escopo local.' : undefined}
+                onChange={e => setDraft(prev => ({ ...prev, scope: e.target.value as McpScope }))}>
                 <option value="global">Global (todos os projetos)</option>
-                <option value="project" disabled={!project}>
-                  {project ? 'Projeto atual' : 'Projeto atual (selecione um projeto)'}
-                </option>
-              </select>
+                <option value="project" disabled={!project}>{project ? 'Projeto atual' : 'Projeto atual (selecione um projeto)'}</option>
+              </SelectField>
+              {draft.transport === 'stdio' ? <>
+                <TextInput id="mcp-command" label="Comando" fieldClassName="mcp-field" required placeholder="ex: npx, node, uvx, docker"
+                  value={draft.command} onChange={e => setDraft(prev => ({ ...prev, command: e.target.value }))}/>
+                <TextInput id="mcp-args" label="Argumentos" fieldClassName="mcp-field full" value={draft.argsText}
+                  onChange={e => setDraft(prev => ({ ...prev, argsText: e.target.value }))}/>
+              </> : <TextInput id="mcp-url" label="URL do servidor" fieldClassName="mcp-field full" type="url" required
+                placeholder="https://exemplo.com/mcp" value={draft.url} onChange={e => setDraft(prev => ({ ...prev, url: e.target.value }))}/>}
             </div>
-
-            {draft.transport === 'stdio' ? (
-              <>
-                <div className="mcp-field">
-                  <label htmlFor="mcp-command">Comando</label>
-                  <input
-                    id="mcp-command"
-                    type="text"
-                    required
-                    placeholder="ex: npx, node, uvx, docker"
-                    value={draft.command}
-                    onChange={e => setDraft(prev => ({ ...prev, command: e.target.value }))}
-                  />
-                </div>
-                <div className="mcp-field full">
-                  <label htmlFor="mcp-args">Argumentos</label>
-                  <input
-                    id="mcp-args"
-                    type="text"
-                    placeholder="ex: -y @modelcontextprotocol/server-filesystem /caminho"
-                    value={draft.argsText}
-                    onChange={e => setDraft(prev => ({ ...prev, argsText: e.target.value }))}
-                  />
-                </div>
-              </>
-            ) : (
-              <div className="mcp-field full">
-                <label htmlFor="mcp-url">URL do servidor</label>
-                <input
-                  id="mcp-url"
-                  type="url"
-                  required
-                  placeholder="https://exemplo.com/mcp"
-                  value={draft.url}
-                  onChange={e => setDraft(prev => ({ ...prev, url: e.target.value }))}
-                />
-              </div>
-            )}
-          </div>
-
           <div className="mcp-field">
             <div className="mcp-card-header">
               <label>{draft.transport === 'stdio' ? 'Variáveis de ambiente (env)' : 'Headers HTTP'}</label>
@@ -551,6 +500,7 @@ export function McpManager({ project }: McpManagerProps) {
             </div>
           </div>
 
+          </fieldset>
           {parityWarnings.length > 0 && (
             <div className="mcp-note warning">
               {parityWarnings.map((note, idx) => (
@@ -561,32 +511,29 @@ export function McpManager({ project }: McpManagerProps) {
 
           {draftTest && <TestResultPanel result={draftTest} />}
 
-          <div className="mcp-actions">
-            <button type="submit" className="primary ui-compact" disabled={busy}>
-              <Plug size={14} /> {busy ? 'Salvando…' : 'Salvar e sincronizar'}
-            </button>
-            <button
-              type="button"
-              className="context-action"
-              disabled={testingId === '__draft__' || busy}
-              onClick={() => void handleTestDraft()}
-            >
-              <Wrench size={14} /> {testingId === '__draft__' ? 'Testando…' : 'Testar conexão'}
-            </button>
-          </div>
+          {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
+          <ActionBar className="mcp-actions">
+            <Button disabled={busy || testingId === '__draft__'} onClick={() => { setFormOpen(false); setError(''); }}>Cancelar</Button>
+            <Button busy={testingId === '__draft__'} disabled={busy} onClick={() => void handleTestDraft()}>
+              <Wrench size={14} aria-hidden="true"/> {testingId === '__draft__' ? 'Testando…' : 'Testar conexão'}
+            </Button>
+            <Button type="submit" variant="primary" busy={busy} disabled={testingId === '__draft__'}>
+              <Plug size={14} aria-hidden="true"/> {busy ? 'Salvando…' : 'Salvar e sincronizar'}
+            </Button>
+          </ActionBar>
         </form>
       )}
 
-      {!loading && servers.length === 0 && !formOpen && (
+      {!loading && state && servers.length === 0 && !formOpen && (
         <EmptyState
           title="Nenhum servidor MCP configurado"
           action={
-            <button type="button" className="primary ui-compact" onClick={openNewForm}>
-              <Plus size={15} /> Cadastrar primeiro servidor
+            <button type="button" className="primary ui-compact" disabled={busy} onClick={openNewForm}>
+              <Plus size={15} aria-hidden="true"/> Novo servidor MCP
             </button>
           }
         >
-          Cadastre servidores MCP HTTP ou stdio uma única vez e sincronize automaticamente entre Claude Code, Codex e Antigravity, ou detecte servidores já instalados nos CLIs.
+          Cadastre um servidor HTTP ou stdio para os provedores disponíveis ou detecte servidores já instalados nos CLIs.
         </EmptyState>
       )}
 
@@ -594,6 +541,8 @@ export function McpManager({ project }: McpManagerProps) {
         {servers.map(server => {
           const test = testResults[server.id];
           const entries = server.transport === 'stdio' ? server.env : server.headers;
+          const failures = providers.filter(provider => provider.available && server.providerStatus?.[provider.id]?.state === 'error');
+
           return (
             <article key={server.id} className="mcp-card" data-mcp-server={server.name}>
               <div className="mcp-card-header">
@@ -607,15 +556,8 @@ export function McpManager({ project }: McpManagerProps) {
                 </div>
 
                 <div className="mcp-actions">
-                  <label className="mcp-toggle">
-                    <input
-                      type="checkbox"
-                      checked={server.enabled}
-                      disabled={busy}
-                      onChange={e => void handleToggle(server, e.target.checked)}
-                    />
-                    Habilitado
-                  </label>
+                  <SwitchField className="mcp-toggle" label="Habilitado" checked={server.enabled} disabled={busy}
+                    onChange={enabled => void handleToggle(server, enabled)}/>
                   <button
                     type="button"
                     className="context-action"
@@ -628,9 +570,9 @@ export function McpManager({ project }: McpManagerProps) {
                     type="button"
                     className="context-action"
                     disabled={busy}
-                    onClick={() => void handleSyncServer(server)}
+                    onClick={() => void handleSyncServer(server, failures.length ? failures.map(provider => provider.id) : undefined)}
                   >
-                    <RefreshCw size={13} /> Sincronizar
+                    <RefreshCw size={13} aria-hidden="true"/> {failures.length ? 'Repetir falhas' : 'Sincronizar'}
                   </button>
                   <button
                     type="button"
@@ -640,34 +582,9 @@ export function McpManager({ project }: McpManagerProps) {
                   >
                     <Pencil size={13} /> Editar
                   </button>
-                  {confirmRemoveId === server.id ? (
-                    <>
-                      <button
-                        type="button"
-                        className="context-action"
-                        disabled={busy}
-                        onClick={() => void handleRemove(server)}
-                      >
-                        Confirmar remoção
-                      </button>
-                      <button
-                        type="button"
-                        className="context-action"
-                        onClick={() => setConfirmRemoveId(null)}
-                      >
-                        Cancelar
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      className="context-action"
-                      disabled={busy}
-                      onClick={() => setConfirmRemoveId(server.id)}
-                    >
-                      <Trash2 size={13} /> Remover
-                    </button>
-                  )}
+                  <Button variant="danger" disabled={busy} onClick={() => { setError(''); setConfirmRemoveId(server.id); }}>
+                    <Trash2 size={13} aria-hidden="true"/> Remover
+                  </Button>
                 </div>
               </div>
 
@@ -695,14 +612,14 @@ export function McpManager({ project }: McpManagerProps) {
                   return (
                     <div key={provider.id} className="mcp-provider-box" data-mcp-provider={provider.id}>
                       <div className="mcp-provider-box-head">
-                        <strong>{provider.displayName}</strong>
-                        <span className={`mcp-badge ${stateKey}`}>{syncStateLabel[stateKey]}</span>
+                        <ProviderBadge id={provider.id} displayName={provider.displayName}/>
+                        <StatusBadge className={'mcp-badge ' + stateKey} status={stateKey}>{syncStateLabel[stateKey]}</StatusBadge>
                       </div>
                       {status?.error && <p className="mcp-provider-msg error">{status.error}</p>}
                       {status?.warnings?.map((warning, idx) => (
                         <p key={idx} className="mcp-provider-msg warning">{warning}</p>
                       ))}
-                      {provider.available && (
+                      {provider.available && stateKey !== 'unsupported' && stateKey !== 'synced' && (
                         <div>
                           <button
                             type="button"
@@ -724,6 +641,10 @@ export function McpManager({ project }: McpManagerProps) {
           );
         })}
       </div>
+      {removing && <ConfirmDialog title="Remover servidor MCP?" confirm="Confirmar remoção" busy={busy}
+        error={error} onCancel={() => { setConfirmRemoveId(null); setError(''); }} onConfirm={() => void handleRemove(removing)}>
+        O servidor {removing.name} será removido do gerenciador e das configurações sincronizadas.
+      </ConfirmDialog>}
     </section>
   );
 }

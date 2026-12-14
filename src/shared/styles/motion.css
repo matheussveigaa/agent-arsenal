@@ -33,8 +33,8 @@ button { transition: background-color 160ms, border-color 160ms, color 160ms, tr
 .primary { transition: background-color 160ms, border-color 160ms, color 160ms, box-shadow 160ms, transform 160ms; }
 button:focus-visible { outline: 2px solid #c5f477; outline-offset: 3px; }
 button:enabled:active { transform: translateY(1px); }
-nav button { position: relative; }
-nav button::before {
+.workspace-nav button { position: relative; }
+.workspace-nav button::before {
   position: absolute;
   inset: 27% auto 27% 0;
   width: 2px;
@@ -45,8 +45,8 @@ nav button::before {
   transition: opacity 160ms, transform 200ms ease-out;
   content: '';
 }
-nav button.selected::before { opacity: 1; transform: scaleY(1); }
-nav button:not(.selected):hover, .tabs button:hover { background-color: #273129; color: #e0eadc; }
+.workspace-nav button.selected::before { opacity: 1; transform: scaleY(1); }
+.workspace-nav button:not(.selected):hover, .tabs button:hover { background-color: #273129; color: #e0eadc; }
 .harness:hover, .project-button:hover { border-color: #889e76; }
 .primary:enabled:hover { box-shadow: 0 0 24px #c5f47738; background: #d3ff8a; }
 .launch textarea { animation: appear 200ms ease-out both; }
