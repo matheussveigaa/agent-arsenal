@@ -1,8 +1,10 @@
 import { Button, EmptyState, InlineNotice, LoadingState } from '../../shared/ui/ui';
-import { Bell, Ellipsis, Expand, Shrink, Workflow, Undo2, MessageCircle, Maximize, Minus, Network, Plus } from 'lucide-react';
+import { Bell, Ellipsis, Expand, Map as MapIcon, Shrink, Workflow, Undo2, MessageCircle, Maximize, Minus, Network, Plus } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { CanvasSidebar } from './canvas-sidebar';
+import { CanvasMinimap, type MinimapAreaItem, type MinimapCardItem, type MinimapLinkItem } from './canvas-minimap';
+import { readMinimapVisible, writeMinimapVisible, type MinimapSize } from './canvas-minimap-model';
 import { AreaColorPicker, AreaSessionPicker, CanvasActionMenu, CanvasAreaFrame } from './canvas-areas';
 import {
   canvasBounds, createCanvasArea, fitAreaMembers, fitCanvasAreas, frameCanvasArea, moveCanvasArea, previewAreaCardDrag, resizeCanvasArea, transferAreaMembers,
@@ -94,6 +96,8 @@ export function AgentCanvas(props: {
   const [marquee, setMarquee] = useState<CanvasRect>();
   const [menu, setMenu] = useState<{ trigger: HTMLElement; screen: CanvasPoint; point?: CanvasPoint; area?: CanvasArea }>();
   const [areaDialog, setAreaDialog] = useState<{ type: 'color' | 'members'; id: string }>();
+  const [minimapOpen, setMinimapOpen] = useState(readMinimapVisible);
+  const [viewportSize, setViewportSize] = useState<MinimapSize>({ width: 0, height: 0 });
   const sidebarLayout = useMemo(() => view === 'all' ? undefined : readCanvasLayout(project, context, 'all'),
     [project, context, view, revision]);
   const areas = view === 'all' ? layout.areas ?? noAreas : sidebarLayout?.areas ?? noAreas;
@@ -113,6 +117,18 @@ export function AgentCanvas(props: {
   useEffect(() => {
     if (focusId && !visible.some(session => canvasId(session) === focusId)) setFocusId(undefined);
   }, [focusId, visible]);
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    const sync = () => setViewportSize(previous =>
+      previous.width === element.clientWidth && previous.height === element.clientHeight
+        ? previous : { width: element.clientWidth, height: element.clientHeight });
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
   const focused = focusId && visible.some(session => canvasId(session) === focusId) ? focusId : undefined;
   const detail = focused ? 'full' : canvasDetail(camera.zoom);
   const waiting = attentionSessions.filter(session => canvasAttention(session, activity[session.id]));
@@ -122,6 +138,32 @@ export function AgentCanvas(props: {
     .flatMap(edge => [edge.parent, edge.child]));
   const historyEntry = history.at(-1);
   const dialogArea = areas.find(area => area.id === areaDialog?.id);
+  const minimapAreas: MinimapAreaItem[] = view === 'all' ? areas.map(area => ({
+    area, count: membersOf(area).length, active: activeArea === area.id, highlight: highlight?.id === area.id,
+  })) : [];
+  const minimapCards: MinimapCardItem[] = visible.flatMap(session => {
+    const id = canvasId(session);
+    const rect = layout.nodes[id];
+    if (!rect) return [];
+    const { tone, label } = canvasStatus(session, activity[session.id]);
+    const attention = canvasAttention(session, activity[session.id]);
+    const active = selected && canvasId(selected) === id;
+    return [{
+      id, sessionId: session.id, title: sessionTitle(session), rect,
+      tone: attention ?? tone, statusLabel: label,
+      selected: Boolean(marked ? marked.includes(id) : active),
+    }];
+  });
+  const minimapLinks: MinimapLinkItem[] = links.flatMap(({ parent, child }) => {
+    const a = layout.nodes[parent], b = layout.nodes[child];
+    return a && b ? [{ id: child, a, b, highlight: selection === parent || selection === child }] : [];
+  });
+  const hasMinimapContent = minimapCards.length > 0 || minimapAreas.length > 0;
+
+  function toggleMinimap(next = !minimapOpen) {
+    setMinimapOpen(next);
+    writeMinimapVisible(next);
+  }
 
   function toggleFocus(session?: AgentSession) {
     const id = session && canvasId(session);
@@ -477,6 +519,13 @@ export function AgentCanvas(props: {
           return;
         }
       }
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'm'
+        && !target.closest(interactiveSurface) && !focused && !drag.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleMinimap();
+        return;
+      }
       if (event.key !== 'Escape') return;
       if (drag.current) { end(true); event.preventDefault(); event.stopPropagation(); return; }
       const menu = (event.target as HTMLElement).closest<HTMLDetailsElement>('.canvas-popover[open]');
@@ -528,6 +577,8 @@ export function AgentCanvas(props: {
               remember(layout, true);
               fit(arrangeCanvas(layout, visible, sessions));
             }}><Workflow size={16}/></button>
+          <button type="button" className="context-action" aria-label="Minimapa" aria-pressed={minimapOpen}
+            title="Minimapa (M)" disabled={!hasMinimapContent} onClick={() => toggleMinimap()}><MapIcon size={15}/></button>
           {historyEntry && <button className="context-action" title="Desfazer (Ctrl+Z)"
             aria-label={historyEntry.organization ? 'Desfazer organização' : 'Desfazer alteração no Canvas'} onClick={undo}><Undo2 size={15}/></button>}
         </div>
@@ -737,6 +788,32 @@ export function AgentCanvas(props: {
             {pending.starting ? 'Iniciando…' : 'Confirmação pendente'}
           </div>}
         </div>
+        {minimapOpen && !focused && hasMinimapContent && <CanvasMinimap
+          areas={minimapAreas} cards={minimapCards} links={minimapLinks}
+          camera={camera} viewport={viewportSize}
+          onCameraChange={(next, isSmooth) => {
+            setHighlight(undefined);
+            setSmooth(isSmooth);
+            setLayout(previous => ({ ...previous, camera: next }));
+          }}
+          onSelectCard={(sessionId, rect) => {
+            const element = viewport.current;
+            const width = element?.clientWidth || viewportSize.width;
+            const height = element?.clientHeight || viewportSize.height;
+            const session = visible.find(entry => entry.id === sessionId);
+            const logicalId = session ? canvasId(session) : sessionId;
+            setMarked(undefined);
+            setActiveArea(areaOwners.get(logicalId));
+            setHighlight(undefined);
+            select(sessionId);
+            if (width > 0 && height > 0) {
+              const current = restingCamera();
+              setSmooth(true);
+              setLayout(previous => ({ ...previous, camera: centerCanvasAtZoom(rect, width, height, current) }));
+            }
+          }}
+          onFrameArea={id => frameArea(id)}
+          onClose={() => toggleMinimap(false)}/>}
       </div>
     </div>
     {menu && createPortal(<CanvasActionMenu point={menu.screen} actions={menuActions()} close={closeMenu}/>, document.body)}
