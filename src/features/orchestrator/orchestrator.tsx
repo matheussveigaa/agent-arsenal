@@ -1,5 +1,5 @@
 import { DisclosureSection, StatusBadge } from '../../shared/ui/patterns';
-import { ModelFields, ProviderIcon } from '../../shared/ui/providers';
+import { ModelFields, ProviderActivityIcon, ProviderIcon } from '../../shared/ui/providers';
 import { EmptyState, ErrorAlert, LoadingState, TextInput } from '../../shared/ui/ui';
 import { Children, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, ClipboardCheck, Clock, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
@@ -545,8 +545,9 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const questions = conversation?.questions ?? [];
   const pendingMessages = conversation?.pendingMessages ?? [];
   const executing = Boolean(waiting && !approvals.length && !questions.length);
+  const activityState = approvals.length > 0 ? 'approval' : questions.length > 0 ? 'question' : executing ? 'running' : 'idle';
   const sessionPresence = approvals.length ? 'Aguardando permissão' : questions.length ? 'Aguardando resposta' : executing ? 'Em execução' : 'Ocioso';
-  const hasStatus = Boolean(executing || approvals.length > 0 || questions.length > 0 || queued > 0);
+  const hasStatus = activityState !== 'idle' || queued > 0;
 
   async function openHistory(cursors: number[]) {
     setHistoryError('');
@@ -664,12 +665,13 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
         {!historyPage && live?.drafts.map(({ id, text }) => <article className="conversation-message assistant streaming" key={id}
           aria-label="Resposta em andamento"><span className="conversation-author">{session.name}</span>
           <p>{text}</p></article>)}
-        {!historyPage && hasStatus && <article className="conversation-message assistant conversation-status" role="status" aria-live="polite">
+        {!historyPage && hasStatus && <article className="conversation-message assistant conversation-status" role="status" aria-live="polite"
+          data-provider={session.driver} data-activity-state={activityState}>
           {!live?.drafts.length && <span className="conversation-author">{session.name}</span>}
           <div className="conversation-status-body">
-            {waiting && <div className="conversation-status-activity" data-paused={!executing || undefined}>
-              <LoaderCircle size={13} className="conversation-spinner" aria-hidden="true"/>
-              <div className="conversation-command" title={commandTitle}>{commandTitle}</div>
+            {activityState !== 'idle' && <div className="conversation-status-activity" data-paused={!executing || undefined}>
+              <ProviderActivityIcon id={session.driver} state={activityState} size="md" className="conversation-spinner"/>
+              {waiting && <div className="conversation-command" title={commandTitle}>{commandTitle}</div>}
             </div>}
             {approvals.length > 0 && <StatusBadge className="conversation-status-badge" tone="warning">Aguardando permissão ({approvals.length})</StatusBadge>}
             {questions.length > 0 && <StatusBadge className="conversation-status-badge" tone="info">Aguardando resposta ({questions.length})</StatusBadge>}
@@ -1169,10 +1171,10 @@ export function OrchestratorComposer({ session, conversation, modelOpen, closePa
       </div>
       <div className="orchestrator-composer-options">
         {selectedProvider &&
-          <label className="orchestrator-picker orchestrator-provider-picker">
+          <label className="orchestrator-picker orchestrator-provider-picker" data-running={running || undefined}>
             <span className="orchestrator-provider-label" aria-hidden="true">
-              <ChatProviderIcon provider={provider}/>
-              <span>{selectedProvider.name}</span>
+              <ProviderActivityIcon id={provider} state={running ? 'running' : 'idle'} size="sm"/>
+              <span className="orchestrator-provider-name">{selectedProvider.name}</span>
               <ChevronDown size={14}/>
             </span>
             <select aria-label="Provedor do chat" value={provider} disabled={providers.length < 2 || switching || changingModel || sending || togglingAutonomous}

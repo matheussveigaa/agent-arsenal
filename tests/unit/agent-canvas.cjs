@@ -150,6 +150,57 @@ for (const driver of Object.keys(registry)) {
     }
   });
 
+  test(driver + ': subagentes sem área empilham perto do pai e preservam posições manuais', () => {
+    const parent = { id: 'parent', canvasId: 'anchor', driver };
+    const sessions = [parent, ...['first', 'second'].map(id => ({ id, parentId: parent.id, driver }))];
+    const root = { x: 2000, y: 1200, width: 420, height: 285 };
+    const original = { camera: { x: 24, y: 24, zoom: 1 }, nodes: { anchor: root } };
+    const layout = prepareCanvasNodes(original, sessions, sessions);
+    const { first, second } = layout.nodes;
+    assert.equal(first.x, root.x + root.width + 48);
+    assert.equal(first.y, root.y);
+    assert.equal(second.x, first.x);
+    assert(second.y >= first.y + first.height + 24);
+    assert.equal(prepareCanvasNodes(layout, sessions, sessions), layout);
+
+    const manual = { ...first, x: root.x - 100, y: root.y + 50 };
+    const dragged = { ...layout, nodes: { ...layout.nodes, first: manual } };
+    const restored = prepareCanvasNodes(dragged, sessions, sessions);
+    assert.equal(restored, dragged);
+    assert.deepEqual(restored.nodes.first, manual);
+  });
+
+  test(driver + ': subagente sem área evita área alheia e outros cards na coluna', () => {
+    const sessions = [{ id: 'parent', driver }, { id: 'child', parentId: 'parent', driver }];
+    const parent = { x: 2000, y: 1200, width: 420, height: 285 };
+    const x = parent.x + parent.width + 48;
+    const blocker = { x, y: 1512, width: 420, height: 285 };
+    const original = areas.createCanvasArea({ camera: { x: 24, y: 24, zoom: 1 }, nodes: { parent, blocker } },
+      'other', [], { x, y: parent.y });
+    const layout = prepareCanvasNodes(original, sessions, sessions);
+    const { child } = layout.nodes;
+    const [area] = layout.areas;
+    assert.equal(child.x, x);
+    assert.equal(child.y, blocker.y + blocker.height + 24);
+    assert(!areas.canvasRectsOverlap(child, area.rect, 24));
+    assert(!area.members.includes('child'));
+  });
+
+  test(driver + ': cadeia sem área posiciona ancestrais antes dos descendentes', () => {
+    const sessions = [
+      { id: 'grandchild', parentId: 'child', driver },
+      { id: 'child', parentId: 'parent', driver },
+      { id: 'parent', driver },
+    ];
+    const parent = { x: 2000, y: 1200, width: 420, height: 285 };
+    const original = { camera: { x: 24, y: 24, zoom: 1 }, nodes: { parent } };
+    const { child, grandchild } = prepareCanvasNodes(original, sessions, sessions).nodes;
+    assert.equal(child.x, parent.x + parent.width + 48);
+    assert.equal(child.y, parent.y);
+    assert.equal(grandchild.x, child.x + child.width + 48);
+    assert.equal(grandchild.y, child.y);
+  });
+
   test(driver + ': prévia ajusta margens em cada borda, com retirada e transferência explícitas', () => {
     const card = { x: 0, y: 0, width: 420, height: 285 };
     let layout = areas.createCanvasArea({ camera: { x: 0, y: 0, zoom: .55 }, nodes: { card } }, 'source', ['card'], card);

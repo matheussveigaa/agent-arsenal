@@ -139,6 +139,84 @@
 .ui-provider-badge { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); min-width: 0; }
 .ui-provider-badge small { color: var(--text-muted); }
 .ui-provider-badge .provider-logo-image { width: 16px; height: 16px; object-fit: contain; }
+
+[data-provider][data-activity-state] {
+  --provider-accent: var(--provider-default);
+  --provider-activity-accent: var(--provider-accent);
+}
+[data-provider="claude"][data-activity-state] { --provider-accent: var(--provider-claude); }
+[data-provider="codex"][data-activity-state] { --provider-accent: var(--provider-codex); }
+[data-provider="antigravity"][data-activity-state] { --provider-accent: var(--provider-antigravity); }
+[data-provider][data-activity-state="approval"] { --provider-activity-accent: var(--status-attention); }
+[data-provider][data-activity-state="question"] { --provider-activity-accent: var(--status-question); }
+
+.ui-provider-activity-icon {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  isolation: isolate;
+  border-radius: 50%;
+  color: var(--provider-accent);
+}
+.ui-provider-activity-icon > .ui-provider-icon {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  font-size: 16px;
+  line-height: 1;
+}
+.ui-provider-activity-icon .provider-logo-image {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.ui-provider-activity-icon--md {
+  width: var(--control-compact);
+  height: var(--control-compact);
+  background: radial-gradient(circle, color-mix(in srgb, var(--provider-activity-accent) 16%, var(--bg-surface)), var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--provider-activity-accent) 56%, var(--bg-surface));
+}
+.ui-provider-activity-icon--sm { width: 16px; height: 16px; }
+.ui-provider-activity-icon--md::before,
+.ui-provider-activity-icon:is(.ui-provider-activity-icon--md, [data-activity-state="running"])::after {
+  content: "";
+  position: absolute;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.ui-provider-activity-icon::after {
+  z-index: -1;
+  inset: -2px;
+  box-shadow: 0 0 7px 2px color-mix(in srgb, var(--provider-activity-accent) 30%, transparent);
+  opacity: .65;
+}
+.ui-provider-activity-icon--sm::after {
+  inset: -1px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--provider-accent) 65%, transparent),
+    0 0 5px 1px color-mix(in srgb, var(--provider-accent) 28%, transparent);
+}
+.ui-provider-activity-icon--md::before {
+  inset: -1px;
+  background: conic-gradient(from 20deg, transparent 16%, color-mix(in srgb, var(--provider-activity-accent) 28%, transparent) 48%,
+    var(--provider-activity-accent) 87%, color-mix(in srgb, var(--provider-activity-accent) 45%, white) 96%, transparent);
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), black calc(100% - 1.5px));
+}
+.ui-provider-activity-icon--md[data-activity-state="idle"]::before,
+.ui-provider-activity-icon--md[data-activity-state="idle"]::after { content: none; }
+.ui-provider-activity-icon--md[data-activity-state="running"]::before { animation: ui-provider-orbit 2.4s linear infinite; }
+.ui-provider-activity-icon[data-activity-state="running"]::after { animation: ui-provider-halo 3s ease-in-out infinite; }
+.ui-provider-activity-icon--md[data-activity-state="running"] > .ui-provider-icon {
+  animation: ui-provider-breathe 3s ease-in-out infinite;
+}
+@keyframes ui-provider-orbit { to { transform: rotate(1turn); } }
+@keyframes ui-provider-halo { 50% { opacity: .32; } }
+@keyframes ui-provider-breathe { 50% { transform: scale(1.08); } }
+@media (prefers-reduced-motion: reduce) {
+  .ui-provider-activity-icon[data-activity-state="running"]::before,
+  .ui-provider-activity-icon[data-activity-state="running"]::after,
+  .ui-provider-activity-icon[data-activity-state="running"] > .ui-provider-icon { animation: none; }
+}
 .ui-section-header { align-items: flex-start; flex-wrap: wrap; gap: var(--space-2); }
 .ui-section-header > div { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
 .ui-section-header h2 { margin: 0; overflow-wrap: anywhere; }

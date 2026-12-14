@@ -123,6 +123,8 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await waitFor(() => main.run('globalThis.lastExternalUrl === "https://github.com/exemplo/chat/pull/19"'));
 
       assert.equal(await app.run('Boolean(document.querySelector(".conversation-status"))'), false, `${provider}: sem status quando ocioso`);
+      assert.equal(await app.run('document.querySelector(".orchestrator-provider-picker").hasAttribute("data-running")'),
+        false, `${provider}: picker ocioso antes do envio`);
 
       await fill('.orchestrator-composer textarea', prompt);
       await app.run('document.querySelector(".orchestrator-send").click()');
@@ -141,6 +143,9 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         const views = toolbar.querySelector('.conversation-views');
         const statusInToolbar = Boolean(toolbar.querySelector('.conversation-status'));
         const status = document.querySelector('.conversation-history .conversation-status');
+        const activityIcon = status?.querySelector('.conversation-spinner');
+        const providerPicker = document.querySelector('.orchestrator-provider-picker');
+        const pickerIcon = providerPicker?.querySelector('.ui-provider-activity-icon--sm');
         const userMessage = document.querySelector('.conversation-history .conversation-message.user');
         const toolbarRect = toolbar.getBoundingClientRect();
         const viewsRect = views.getBoundingClientRect();
@@ -152,7 +157,15 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
           inHistory: Boolean(status),
           role: status?.getAttribute('role'),
           author: status?.querySelector('.conversation-author')?.textContent.trim(),
-          hasSpinner: Boolean(status?.querySelector('.conversation-spinner')),
+          hasSpinner: Boolean(activityIcon),
+          statusProvider: status?.dataset.provider,
+          statusActivity: status?.dataset.activityState,
+          iconProvider: activityIcon?.dataset.provider,
+          iconActivity: activityIcon?.dataset.activityState,
+          orbitAnimation: activityIcon ? getComputedStyle(activityIcon, '::before').animationName : undefined,
+          pickerRunning: providerPicker?.dataset.running,
+          pickerProvider: pickerIcon?.dataset.provider,
+          pickerActivity: pickerIcon?.dataset.activityState,
           command: status?.querySelector('.conversation-command')?.textContent.trim(),
           badges,
           belowUserMessage: Boolean(statusRect && userRect && statusRect.top >= userRect.bottom - 1),
@@ -166,6 +179,14 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       assert.equal(state.role, 'status', `${provider}: role="status" preservado`);
       assert.equal(state.author, author, `${provider}: autor exibido como quem está respondendo`);
       assert.equal(state.hasSpinner, true, `${provider}: spinner exibido`);
+      assert.equal(state.statusProvider, provider, `${provider}: provedor do status`);
+      assert.equal(state.statusActivity, 'approval', `${provider}: status aguardando permissão`);
+      assert.equal(state.iconProvider, provider, `${provider}: ícone do status pertence ao provedor ativo`);
+      assert.equal(state.iconActivity, 'approval', `${provider}: ícone aguardando permissão`);
+      assert.equal(state.orbitAnimation, 'none', `${provider}: órbita estática durante a aprovação`);
+      assert.equal(state.pickerRunning, 'true', `${provider}: picker sinaliza tarefa em execução`);
+      assert.equal(state.pickerProvider, provider, `${provider}: ícone do picker pertence ao provedor ativo`);
+      assert.equal(state.pickerActivity, 'running', `${provider}: ícone do picker em execução`);
       assert.equal(state.command, expectedCommand, `${provider}: texto de execução/comando exibido`);
       assert(state.badges.includes('Aguardando permissão (1)'), `${provider}: badge de permissão agrupado no chat`);
       assert(state.badges.includes('1 na fila'), `${provider}: badge de fila agrupado no chat`);
@@ -177,6 +198,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await waitFor(() => app.run('!document.querySelector(".conversation-queue")'));
       await app.run('Array.from(document.querySelectorAll(".conversation-approval button")).find(button => button.textContent === "Permitir uma vez").click()');
       await waitFor(() => app.run('!document.querySelector(".conversation-approval") && !document.querySelector(".conversation-status")'));
+      await waitFor(() => app.run(`Boolean(document.querySelector('.orchestrator-provider-picker:not([data-running]) .ui-provider-activity-icon--sm[data-activity-state="idle"]'))`));
       await fill('.orchestrator-composer textarea', 'usage-first');
       await app.run('document.querySelector(".orchestrator-send").click()');
       await waitFor(async () => {
