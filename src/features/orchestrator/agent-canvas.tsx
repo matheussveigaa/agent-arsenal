@@ -1,5 +1,8 @@
 import { Button, EmptyState, InlineNotice, LoadingState } from '../../shared/ui/ui';
-import { Bell, Ellipsis, Expand, Map as MapIcon, Shrink, Workflow, Undo2, MessageCircle, Maximize, Minus, Network, Plus } from 'lucide-react';
+import {
+  AlertCircle, Bell, Bot, Coins, Ellipsis, Expand, GitFork, Info, Map as MapIcon, Maximize, MessageCircle, Minus, Network, PanelBottom, Plus,
+  Shrink, Sparkles, Terminal, TerminalSquare, Undo2, User, Workflow, X,
+} from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { CanvasSidebar } from './canvas-sidebar';
@@ -11,13 +14,16 @@ import {
   type AreaEdge, type AreaRequest, type CanvasArea,
 } from './canvas-area-model';
 import { ArchivedOutput, DeleteSessionButton, isSessionRunning, SessionProviderIcon, sessionTitle, type AgentSession, type SessionGroup } from './agents';
+import type { ShellSession } from '../../../shared/ipc';
 import {
   arrangeAreaSessions, arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasLinks, canvasSessions, centerCanvas,
-  canvasHasChat, canvasId, canvasStatus, centerCanvasAtZoom, placeCanvasNode, prepareCanvasNodes, readCanvasLayout,
-  reconcileCanvasAreaLinks, resizeCanvasCard, writeCanvasLayout, zoomCanvas,
-  type CanvasCardEdge, type CanvasLayout, type CanvasPoint, type CanvasRect,
+  canvasHasChat, canvasId, canvasStatus, canvasTokenSummary, centerCanvasAtZoom, formatCompactTokens, formatExactTokens, isShellCanvasId, placeCanvasNode, prepareCanvasNodes, readCanvasLayout,
+  reconcileCanvasAreaLinks, resizeCanvasCard, shellCanvasId, writeCanvasLayout, zoomCanvas,
+  type CanvasActivityKind, type CanvasCardEdge, type CanvasLayout, type CanvasPoint, type CanvasRect,
 } from './agent-canvas-model';
-import { useConversation, useConversationPreview, type SessionActivity } from './orchestrator';
+import { ConversationMarkdown, useConversationPreview, type Conversation, type SessionActivity } from './orchestrator';
+import { TokenUsageModal } from './token-usage-modal';
+import type { TokenUsage } from '../../../shared/ipc';
 import './agent-canvas.css';
 
 function closeOutside(event: React.FocusEvent<HTMLDetailsElement>) {
@@ -33,6 +39,94 @@ type Drag = {
 const noAreas: CanvasArea[] = [];
 const interactiveSurface = 'input, textarea, select, [contenteditable], .xterm, .agent-canvas-chat, dialog, [role="dialog"]';
 const canvasSessionsForAreas = (sessions: AgentSession[]) => new Map(canvasSessions(sessions, [], 'all').map(session => [canvasId(session), session]));
+
+function useCanvasConversations(sessions: AgentSession[]) {
+  const [byId, setById] = useState<Map<string, Conversation>>(() => new Map());
+  const tracked = useMemo(() => {
+    const map = new Map<string, AgentSession>();
+    for (const session of sessions) {
+      if (canvasHasChat(session) || session.driver === 'antigravity') map.set(session.id, session);
+    }
+    return map;
+  }, [sessions]);
+  const trackedRef = useRef(tracked);
+  trackedRef.current = tracked;
+  const sessionKey = useMemo(
+    () => [...tracked.values()].map(s => `${s.project}\t${s.contextId}\t${s.id}`).sort().join('\0'),
+    [tracked],
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.arsenal?.readConversation) return;
+    let active = true;
+    const timers = new Map<string, number>();
+    const revisions = new Map<string, number>();
+
+    const fetchOne = async (session: AgentSession) => {
+      const nextRev = (revisions.get(session.id) ?? 0) + 1;
+      revisions.set(session.id, nextRev);
+      try {
+        const conversation = await window.arsenal.readConversation(session.project, session.contextId, session.id);
+        if (!active || revisions.get(session.id) !== nextRev) return;
+        setById(previous => {
+          if (previous.get(session.id) === conversation) return previous;
+          const next = new Map(previous);
+          next.set(session.id, conversation);
+          return next;
+        });
+      } catch { /* Missing or unavailable conversation stays absent. */ }
+    };
+
+    const schedule = (session: AgentSession) => {
+      if (timers.has(session.id)) return;
+      timers.set(session.id, window.setTimeout(() => {
+        timers.delete(session.id);
+        const current = trackedRef.current.get(session.id);
+        if (current) void fetchOne(current);
+      }, 60));
+    };
+
+    setById(previous => {
+      let changed = false;
+      const next = new Map<string, Conversation>();
+      for (const [id, conv] of previous) {
+        if (tracked.has(id)) next.set(id, conv);
+        else changed = true;
+      }
+      return changed ? next : previous;
+    });
+
+    for (const session of tracked.values()) void fetchOne(session);
+
+    const unsubscribe = window.arsenal.onEvent?.(event => {
+      if (event.type === 'context-changed') {
+        for (const session of trackedRef.current.values()) {
+          if (session.archived) schedule(session);
+        }
+        return;
+      }
+      if (!event.id || !['conversation-changed', 'exit'].includes(event.type)) return;
+      const session = trackedRef.current.get(event.id);
+      if (session) schedule(session);
+    });
+
+    return () => {
+      active = false;
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      unsubscribe?.();
+    };
+  }, [sessionKey]);
+
+  const usageById = useMemo(() => {
+    const map = new Map<string, TokenUsage>();
+    for (const [id, conv] of byId) {
+      if (conv.usage) map.set(id, conv.usage);
+    }
+    return map;
+  }, [byId]);
+
+  return { conversationById: byId, usageById };
+}
 
 export function AgentCanvas(props: {
   reveal?: { id: string; launch?: boolean; chat?: boolean };
@@ -71,18 +165,34 @@ export function AgentCanvas(props: {
   stop(session: AgentSession): void;
   rename(session: AgentSession, host: Document): void;
   onDelete(session: AgentSession, host: Document): void;
+  pinnedShells?: ShellSession[];
+  shellCount?: number;
+  canvasShellOpen?: boolean;
+  onToggleShellDock?(): void;
+  onNewShell?(point?: CanvasPoint): void;
+  onUnpinShell?(id: string): void;
+  onKillShell?(id: string): void;
+  onFocusShell?(id: string): void;
+  shellTarget?(id: string, node: HTMLDivElement | null): void;
+  onOpenTerminalForSession?(session: AgentSession): void;
 }) {
   const { project, context, loading, sessions, visible, view, selected, conversations, activity, closing, revision,
     pending, select, openChat, closeChat, renderChat, terminalTarget, reveal, onRevealed, attentionSessions,
-    navigate, launch, hide, stop, onDelete, areaRequest, onAreaRequest, onAreaHandled } = props;
+    navigate, launch, hide, stop, onDelete, areaRequest, onAreaRequest, onAreaHandled,
+    pinnedShells = [], shellCount = 0, canvasShellOpen = false, onToggleShellDock, onNewShell, onUnpinShell, onKillShell,
+    shellTarget, onOpenTerminalForSession } = props;
+  const pinnedShellIds = useMemo(() => pinnedShells.map(shell => shellCanvasId(shell.id)), [pinnedShells]);
+  const pinnedShellMap = useMemo(() => new Map(pinnedShells.map(shell => [shellCanvasId(shell.id), shell])), [pinnedShells]);
   const viewport = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag>();
   const loadedRevision = useRef(revision);
   const revisionLayout = useRef<CanvasLayout>();
+  const hydrated = useRef(!loading);
+  if (!loading) hydrated.current = true;
   const ignoreClick = useRef(false);
   const [saveFailed, setSaveFailed] = useState(false);
-  const [layout, setLayout] = useState(() => prepareCanvasNodes(readCanvasLayout(project, context, view), visible, sessions));
+  const [layout, setLayout] = useState(() => prepareCanvasNodes(readCanvasLayout(project, context, view), visible, sessions, pinnedShellIds));
   const { camera } = layout;
   const [focusId, setFocusId] = useState<string>();
   const [dragging, setDragging] = useState<string>();
@@ -98,6 +208,8 @@ export function AgentCanvas(props: {
   const [areaDialog, setAreaDialog] = useState<{ type: 'color' | 'members'; id: string }>();
   const [minimapOpen, setMinimapOpen] = useState(readMinimapVisible);
   const [viewportSize, setViewportSize] = useState<MinimapSize>({ width: 0, height: 0 });
+  const [tokenModal, setTokenModal] = useState<AgentSession>();
+  const { conversationById, usageById } = useCanvasConversations(sessions);
   const sidebarLayout = useMemo(() => view === 'all' ? undefined : readCanvasLayout(project, context, 'all'),
     [project, context, view, revision]);
   const areas = view === 'all' ? layout.areas ?? noAreas : sidebarLayout?.areas ?? noAreas;
@@ -115,8 +227,8 @@ export function AgentCanvas(props: {
   }, [sessions]);
   const membersOf = (area: CanvasArea) => area.members.flatMap(id => listedSessions.get(id) ?? []);
   useEffect(() => {
-    if (focusId && !visible.some(session => canvasId(session) === focusId)) setFocusId(undefined);
-  }, [focusId, visible]);
+    if (focusId && !visible.some(session => canvasId(session) === focusId) && !pinnedShellMap.has(focusId)) setFocusId(undefined);
+  }, [focusId, visible, pinnedShellMap]);
   useLayoutEffect(() => {
     const element = viewport.current;
     if (!element) return;
@@ -129,7 +241,7 @@ export function AgentCanvas(props: {
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
-  const focused = focusId && visible.some(session => canvasId(session) === focusId) ? focusId : undefined;
+  const focused = focusId && (visible.some(session => canvasId(session) === focusId) || pinnedShellMap.has(focusId)) ? focusId : undefined;
   const detail = focused ? 'full' : canvasDetail(camera.zoom);
   const waiting = attentionSessions.filter(session => canvasAttention(session, activity[session.id]));
   const links = useMemo(() => canvasLinks(visible, sessions), [visible, sessions]);
@@ -139,21 +251,37 @@ export function AgentCanvas(props: {
   const historyEntry = history.at(-1);
   const dialogArea = areas.find(area => area.id === areaDialog?.id);
   const minimapAreas: MinimapAreaItem[] = view === 'all' ? areas.map(area => ({
-    area, count: membersOf(area).length, active: activeArea === area.id, highlight: highlight?.id === area.id,
+    area,
+    count: membersOf(area).length + area.members.filter(id => isShellCanvasId(id) && pinnedShellMap.has(id)).length,
+    active: activeArea === area.id,
+    highlight: highlight?.id === area.id,
   })) : [];
-  const minimapCards: MinimapCardItem[] = visible.flatMap(session => {
-    const id = canvasId(session);
-    const rect = layout.nodes[id];
-    if (!rect) return [];
-    const { tone, label } = canvasStatus(session, activity[session.id]);
-    const attention = canvasAttention(session, activity[session.id]);
-    const active = selected && canvasId(selected) === id;
-    return [{
-      id, sessionId: session.id, title: sessionTitle(session), rect,
-      tone: attention ?? tone, statusLabel: label,
-      selected: Boolean(marked ? marked.includes(id) : active),
-    }];
-  });
+  const minimapCards: MinimapCardItem[] = [
+    ...visible.flatMap(session => {
+      const id = canvasId(session);
+      const rect = layout.nodes[id];
+      if (!rect) return [];
+      const { tone, label } = canvasStatus(session, activity[session.id]);
+      const attention = canvasAttention(session, activity[session.id]);
+      const active = selected && canvasId(selected) === id;
+      return [{
+        id, sessionId: session.id, title: sessionTitle(session), rect,
+        tone: attention ?? tone, statusLabel: label,
+        selected: Boolean(marked ? marked.includes(id) : active),
+      }];
+    }),
+    ...pinnedShells.flatMap(shell => {
+      const id = shellCanvasId(shell.id);
+      const rect = layout.nodes[id];
+      if (!rect) return [];
+      return [{
+        id, sessionId: id, title: shell.title, rect,
+        tone: shell.exited ? 'history' : 'running',
+        statusLabel: shell.exited ? 'Encerrado' : 'Em execução',
+        selected: Boolean(marked?.includes(id)),
+      }];
+    }),
+  ];
   const minimapLinks: MinimapLinkItem[] = links.flatMap(({ parent, child }) => {
     const a = layout.nodes[parent], b = layout.nodes[child];
     return a && b ? [{ id: child, a, b, highlight: selection === parent || selection === child }] : [];
@@ -165,9 +293,7 @@ export function AgentCanvas(props: {
     writeMinimapVisible(next);
   }
 
-  function toggleFocus(session?: AgentSession) {
-    const id = session && canvasId(session);
-    if (session) openChat(session);
+  function toggleFocusId(id?: string) {
     const element = viewport.current;
     const node = element?.querySelector<HTMLElement>('[data-logical-id="' + CSS.escape(id ?? focused ?? '') + '"]');
     const before = node?.getBoundingClientRect();
@@ -183,6 +309,27 @@ export function AgentCanvas(props: {
         node.animate([{ transformOrigin: 'top left', transform: `${offset} scale(${before.width / after.width}, ${before.height / after.height})` },
           { transformOrigin: 'top left', transform: 'none' }], { duration: 200, easing: 'ease-out' });
       }
+    });
+  }
+
+  function toggleFocus(session?: AgentSession) {
+    const id = session && canvasId(session);
+    if (session) openChat(session);
+    toggleFocusId(id);
+  }
+
+  function focusShellNode(shellId: string) {
+    const board = viewport.current;
+    const nodeId = shellCanvasId(shellId);
+    const rect = layout.nodes[nodeId];
+    if (!board || !rect) return;
+    setFocusId(undefined);
+    setActiveArea(layout.areas?.find(area => area.members.includes(nodeId))?.id);
+    setMarked(undefined);
+    setSmooth(true);
+    setLayout(previous => ({ ...previous, camera: centerCanvasAtZoom(rect, board.clientWidth, board.clientHeight, previous.camera) }));
+    requestAnimationFrame(() => {
+      board.querySelector<HTMLElement>('[data-logical-id="' + CSS.escape(nodeId) + '"] .agent-canvas-card-select')?.focus({ preventScroll: true });
     });
   }
 
@@ -218,8 +365,8 @@ export function AgentCanvas(props: {
   }, [reveal, visible, layout.nodes, camera, links, onRevealed]);
 
   useLayoutEffect(() => {
-    if (!drag.current) setLayout(previous => prepareCanvasNodes(previous, visible, sessions));
-  }, [visible, sessions]);
+    if (!drag.current) setLayout(previous => prepareCanvasNodes(previous, visible, sessions, pinnedShellIds));
+  }, [visible, sessions, pinnedShellIds]);
 
   useLayoutEffect(() => {
     if (loadedRevision.current === revision) return;
@@ -228,7 +375,7 @@ export function AgentCanvas(props: {
     setDragging(undefined);
     setDrop(undefined);
     setMarquee(undefined);
-    const refreshed = prepareCanvasNodes(readCanvasLayout(project, context, view), visible, sessions);
+    const refreshed = prepareCanvasNodes(readCanvasLayout(project, context, view), visible, sessions, pinnedShellIds);
     revisionLayout.current = refreshed;
     setLayout(refreshed);
   }, [revision]);
@@ -236,7 +383,7 @@ export function AgentCanvas(props: {
   useLayoutEffect(() => {
     if (revisionLayout.current && revisionLayout.current !== layout) return;
     revisionLayout.current = undefined;
-    if (!loading && !drag.current) setSaveFailed(!writeCanvasLayout(project, context, view, layout));
+    if (hydrated.current && !drag.current) setSaveFailed(!writeCanvasLayout(project, context, view, layout));
   }, [project, context, view, loading, layout]);
 
   useEffect(() => {
@@ -333,7 +480,7 @@ export function AgentCanvas(props: {
   }
 
   function addMembers(id: string, members: string[], frame = false) {
-    const fresh = members.filter(member => listedSessions.has(member) && areaOwners.get(member) !== id);
+    const fresh = members.filter(member => (listedSessions.has(member) || pinnedShellMap.has(member)) && areaOwners.get(member) !== id);
     if (!fresh.length) { if (frame) frameArea(id); return; }
     remember();
     const positioned = fresh.reduce((next, member) => placeCanvasNode(next, member), layout);
@@ -355,7 +502,11 @@ export function AgentCanvas(props: {
 
   function fit(target = layout) {
     const element = viewport.current;
-    const nodes = [...visible.flatMap(session => target.nodes[canvasId(session)] ?? []), ...(target.areas ?? []).map(area => area.rect)];
+    const nodes = [
+      ...visible.flatMap(session => target.nodes[canvasId(session)] ?? []),
+      ...pinnedShells.flatMap(shell => target.nodes[shellCanvasId(shell.id)] ?? []),
+      ...(target.areas ?? []).map(area => area.rect),
+    ];
     if (!element || !nodes.length) return;
     const left = Math.min(...nodes.map(node => node.x));
     const top = Math.min(...nodes.map(node => node.y));
@@ -439,10 +590,10 @@ export function AgentCanvas(props: {
     setMarquee(undefined);
     if (!gesture.moved) return;
     ignoreClick.current = true;
-    if (cancel) { setLayout({ ...prepareCanvasNodes(gesture.before, visible, sessions) }); return; }
+    if (cancel) { setLayout({ ...prepareCanvasNodes(gesture.before, visible, sessions, pinnedShellIds) }); return; }
     if (gesture.marquee && gesture.marquee !== true) {
       const selectionBox = gesture.marquee;
-      setMarked(visible.map(canvasId).filter(id => {
+      setMarked([...visible.map(canvasId), ...pinnedShellIds].filter(id => {
         const rect = layout.nodes[id];
         return rect && rect.x < selectionBox.x + selectionBox.width && rect.x + rect.width > selectionBox.x &&
           rect.y < selectionBox.y + selectionBox.height && rect.y + rect.height > selectionBox.y;
@@ -457,8 +608,8 @@ export function AgentCanvas(props: {
     if (id && !gesture.cardEdge && view === 'all') {
       setActiveArea(next.areas?.find(area => area.members.includes(id))?.id);
     }
-    const added = visible.some(session => !next.nodes[canvasId(session)]);
-    setLayout({ ...(added || id && !gesture.cardEdge ? prepareCanvasNodes(next, visible, sessions) : next) });
+    const added = visible.some(session => !next.nodes[canvasId(session)]) || pinnedShellIds.some(shellId => !next.nodes[shellId]);
+    setLayout({ ...(added || id && !gesture.cardEdge ? prepareCanvasNodes(next, visible, sessions, pinnedShellIds) : next) });
   }
 
   function openInline(session: AgentSession, card: HTMLElement | null) {
@@ -493,6 +644,7 @@ export function AgentCanvas(props: {
     ];
     return [
       { label: pending ? 'Consultar lançamento' : 'Nova sessão', run: () => launch(menu.point) },
+      ...(onNewShell ? [{ label: 'Novo terminal shell', run: () => onNewShell(menu.point) }] : []),
       { label: 'Criar área', run: () => createArea(view === 'all' ? menu.point : undefined) },
     ];
   }
@@ -528,18 +680,19 @@ export function AgentCanvas(props: {
       }
       if (event.key !== 'Escape') return;
       if (drag.current) { end(true); event.preventDefault(); event.stopPropagation(); return; }
+      if (target.closest('.xterm')) return;
       const menu = (event.target as HTMLElement).closest<HTMLDetailsElement>('.canvas-popover[open]');
       if (menu) {
         menu.open = false;
         menu.querySelector('summary')?.focus();
-      } else if (focused) toggleFocus();
+      } else if (focused) toggleFocusId();
       else return;
       event.preventDefault();
       event.stopPropagation();
     }}>
-    <CanvasSidebar {...props} areaSidebar={{ areas, sessions: listedSessions, active: activeArea, drop, disabled: loading,
+    <CanvasSidebar {...props} onFocusShell={focusShellNode} areaSidebar={{ areas, sessions: listedSessions, shells: pinnedShellMap, active: activeArea, drop, disabled: loading,
       create: () => createArea(), frame: id => view === 'all' ? frameArea(id) : onAreaRequest({ id }),
-      navigate: session => navigate(session, 'all'), showHidden: props.openHidden,
+      navigate: session => navigate(session, 'all'), navigateShell: focusShellNode, showHidden: props.openHidden,
       transfer: (id, member) => view === 'all' ? addMembers(id, [member]) : onAreaRequest({ id, member }),
     }}/>
     <div className="agent-canvas-main">
@@ -547,20 +700,34 @@ export function AgentCanvas(props: {
         <h1><Network size={17} aria-hidden="true"/> Canvas
           <span className="canvas-count">{visible.length} {visible.length === 1 ? 'sessão' : 'sessões'}</span>
         </h1>
-        <details className="canvas-popover canvas-inbox" onBlur={closeOutside}>
-          <summary aria-live="polite" data-waiting={waiting.length > 0 || undefined}>
-            <Bell size={15}/> Pendências ({waiting.length})
-          </summary>
-          <div>
-            {!waiting.length && <p>Nenhuma pendência neste contexto.</p>}
-            {waiting.map(item => <button className="context-action" key={item.id} onClick={event => {
-              event.currentTarget.closest('details')!.open = false;
-              navigate(item, visible.some(entry => entry.id === item.id) ? view : 'all', true);
-            }}>
-              <SessionProviderIcon session={item}/><span>{sessionTitle(item)}<small>{canvasStatus(item, activity[item.id]).label}</small></span>
-            </button>)}
-          </div>
-        </details>
+        <div className="agent-canvas-toolbar-actions">
+          {onToggleShellDock && (
+            <button
+              type="button"
+              className="agent-canvas-terminal-toggle"
+              aria-pressed={canvasShellOpen}
+              title="Terminal (Ctrl+`)"
+              onClick={onToggleShellDock}
+            >
+              <TerminalSquare size={15} aria-hidden="true" />
+              <span>Terminal{shellCount > 0 ? ` (${shellCount})` : ''}</span>
+            </button>
+          )}
+          <details className="canvas-popover canvas-inbox" onBlur={closeOutside}>
+            <summary aria-live="polite" data-waiting={waiting.length > 0 || undefined}>
+              <Bell size={15}/> Pendências ({waiting.length})
+            </summary>
+            <div>
+              {!waiting.length && <p>Nenhuma pendência neste contexto.</p>}
+              {waiting.map(item => <button className="context-action" key={item.id} onClick={event => {
+                event.currentTarget.closest('details')!.open = false;
+                navigate(item, visible.some(entry => entry.id === item.id) ? view : 'all', true);
+              }}>
+                <SessionProviderIcon session={item}/><span>{sessionTitle(item)}<small>{canvasStatus(item, activity[item.id]).label}</small></span>
+              </button>)}
+            </div>
+          </details>
+        </div>
       </header>
       <div className="agent-canvas-toolbar canvas-dock" hidden={!!focused}>
         <div className="agent-canvas-tools">
@@ -573,9 +740,9 @@ export function AgentCanvas(props: {
           <button className="context-action" aria-label="Aumentar zoom" onClick={() => zoomCenter(camera.zoom * 1.2)}><Plus size={15}/></button>
           <button className="context-action" aria-label="Enquadrar todos" title="Enquadrar todos (0)" onClick={() => fit()}><Maximize size={15}/></button>
           <button className="context-action" title="Organizar por equipe" aria-label="Organizar por equipe"
-            disabled={!visible.length && !layout.areas?.length} onClick={() => {
+            disabled={!visible.length && !pinnedShells.length && !layout.areas?.length} onClick={() => {
               remember(layout, true);
-              fit(arrangeCanvas(layout, visible, sessions));
+              fit(arrangeCanvas(layout, visible, sessions, pinnedShellIds));
             }}><Workflow size={16}/></button>
           <button type="button" className="context-action" aria-label="Minimapa" aria-pressed={minimapOpen}
             title="Minimapa (M)" disabled={!hasMinimapContent} onClick={() => toggleMinimap()}><MapIcon size={15}/></button>
@@ -636,7 +803,7 @@ export function AgentCanvas(props: {
             setLayout(previous => ({ ...previous, camera: { ...current, x: current.x + dx, y: current.y + dy } }));
           }
         }}>
-        {!visible.length && !pending && (view !== 'all' || !layout.areas?.length) && (loading
+        {!visible.length && !pinnedShells.length && !pending && (view !== 'all' || !layout.areas?.length) && (loading
           ? <LoadingState className="agent-canvas-empty">Carregando sessões…</LoadingState>
           : <EmptyState density="plain" className="agent-canvas-empty" title="Nenhuma sessão nesta vista" icon={<Network size={32}/>}
             action={<div className="ui-actions">
@@ -650,8 +817,11 @@ export function AgentCanvas(props: {
         <div ref={world} className="agent-canvas-world" data-detail={detail} data-smooth={smooth && !focused || undefined}
           onTransitionEnd={event => { if (event.target === event.currentTarget) setSmooth(false); }}
           style={{ transform: focused ? 'none' : `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})` }}>
-          {!focused && view === 'all' && areas.map(area => <CanvasAreaFrame key={area.id} area={area} members={membersOf(area)}
-            activity={activity} active={activeArea === area.id} highlight={highlight?.id === area.id}
+          {!focused && view === 'all' && areas.map(area => {
+            const areaMembers = membersOf(area);
+            const areaShellCount = area.members.filter(id => isShellCanvasId(id) && pinnedShellMap.has(id)).length;
+            return <CanvasAreaFrame key={area.id} area={area} members={areaMembers} memberCount={areaMembers.length + areaShellCount}
+            activity={activity} usageById={usageById} active={activeArea === area.id} highlight={highlight?.id === area.id}
             drop={drop === area.id} editing={editing === area.id} far={detail === 'mini'} zoom={camera.zoom}
             select={() => { setActiveArea(area.id); setMarked([]); }}
             edit={() => setEditing(area.id)} finishEdit={name => {
@@ -665,7 +835,8 @@ export function AgentCanvas(props: {
               setMenu({ trigger, area, screen: { x: bounds.left, y: bounds.bottom } });
             }}
             begin={(event, edge) => begin(event, { area, edge })}
-            resize={(edge, delta) => changeArea(area.id, entry => resizeCanvasArea(entry, layout.nodes, edge, delta))}/>)}
+            resize={(edge, delta) => changeArea(area.id, entry => resizeCanvasArea(entry, layout.nodes, edge, delta))}/>;
+          })}
           {!focused && <svg className="canvas-edges" aria-hidden="true">
             {links.map(({ parent, child, session }) => {
               const a = layout.nodes[parent], b = layout.nodes[child];
@@ -718,7 +889,11 @@ export function AgentCanvas(props: {
                   ? <MessageCircle size={13}/> : <i aria-hidden="true"/>}{label}</span>
               </button>
               {compact && detail === 'summary' && <CanvasSummary session={session} title={title}
-                label={label} queued={activity[session.id]?.queued}/>}
+                label={label} queued={activity[session.id]?.queued}
+                conversation={canChat ? conversationById.get(session.id) : undefined} usage={usageById.get(session.id)}
+                onOpenTokens={() => setTokenModal(session)}/>}
+              {compact && detail === 'mini' && <CanvasMiniTokens usage={usageById.get(session.id)}
+                onOpen={() => setTokenModal(session)}/>}
               <div className="agent-canvas-card-actions">
                 <button className="context-action canvas-expand" type="button"
                   aria-label={maximized ? 'Sair do modo foco' : 'Modo foco'} title={maximized ? 'Sair do modo foco (Esc)' : 'Modo foco'}
@@ -738,6 +913,13 @@ export function AgentCanvas(props: {
                 <details className="canvas-popover canvas-more" onBlur={closeOutside}>
                   <summary aria-label="Mais ações" title="Mais ações"><Ellipsis size={17}/></summary>
                   <div>
+                    {onOpenTerminalForSession && (
+                      <button type="button" className="context-action" onClick={() => {
+                        const details = document.activeElement?.closest<HTMLDetailsElement>('.canvas-popover');
+                        if (details) details.open = false;
+                        onOpenTerminalForSession(session);
+                      }}>Abrir terminal aqui</button>
+                    )}
                     <button type="button" className="context-action" disabled={closing.includes(session.id)} onClick={() => hide(session)}>Ocultar nó</button>
                     {isSessionRunning(session) && !session.archived && <button type="button" className="context-action"
                       disabled={closing.includes(session.id)} onClick={() => stop(session)}>Encerrar sessão</button>}
@@ -781,6 +963,118 @@ export function AgentCanvas(props: {
                 }}/>)}
             </article>;
           })}
+          {pinnedShells.map(shell => {
+            const id = shellCanvasId(shell.id);
+            const rect = layout.nodes[id];
+            if (!rect) return null;
+            const tone = shell.exited ? 'history' : 'running';
+            const statusLabel = shell.exited ? 'Encerrado' : 'Em execução';
+            const maximized = focused === id;
+            const compact = detail !== 'full';
+            return (
+              <article
+                key={id}
+                hidden={!!focused && !maximized}
+                data-kind="shell"
+                data-maximized={maximized || undefined}
+                data-tone={tone}
+                data-dragging={dragging === id || undefined}
+                data-compact={compact || undefined}
+                className="agent-canvas-card"
+                style={{ left: rect.x, top: rect.y, width: rect.width, height: rect.height }}
+                data-shell-id={shell.id}
+                data-logical-id={id}
+                data-selected={(marked ? marked.includes(id) : false) || undefined}
+                aria-label={shell.title}
+              >
+                <button
+                  type="button"
+                  className="agent-canvas-card-select"
+                  title={`${shell.title}\n${shell.cwd}`}
+                  onDragStart={event => event.preventDefault()}
+                  onDoubleClick={() => { if (!maximized) toggleFocusId(id); }}
+                  onClick={event => {
+                    if (event.detail && ignoreClick.current) { ignoreClick.current = false; return; }
+                    if (view === 'all' && (event.ctrlKey || event.metaKey || event.shiftKey)) {
+                      const initial = marked ?? [];
+                      setMarked(initial.includes(id) ? initial.filter(member => member !== id) : [...initial, id]);
+                      setActiveArea(undefined);
+                      return;
+                    }
+                    setMarked(undefined);
+                    setActiveArea(areaOwners.get(id));
+                    if (compact && !event.detail) toggleFocusId(id);
+                  }}
+                  onPointerDown={event => begin(event, { id })}
+                >
+                  <TerminalSquare size={18} aria-hidden="true" />
+                  <strong title={shell.title}>{shell.title}</strong>
+                  <span className={`agent-status tone-${tone}`}><i aria-hidden="true" />{statusLabel}</span>
+                </button>
+                <div className="agent-canvas-card-actions">
+                  <button
+                    className="context-action canvas-expand"
+                    type="button"
+                    aria-label={maximized ? 'Sair do modo foco' : 'Modo foco'}
+                    title={maximized ? 'Sair do modo foco (Ctrl+Shift+Esc ou clique aqui)' : 'Modo foco'}
+                    onClick={() => toggleFocusId(maximized ? undefined : id)}
+                  >
+                    {maximized ? <Shrink size={15} /> : <Expand size={15} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="context-action"
+                    title="F6 volta ao cabeçalho"
+                    onClick={event => {
+                      const terminal = event.currentTarget.closest('article')?.querySelector<HTMLElement>('.xterm-helper-textarea');
+                      terminal?.focus({ preventScroll: true });
+                    }}
+                  >
+                    Focar terminal
+                  </button>
+                  {onUnpinShell && (
+                    <button type="button" className="context-action" title="Voltar ao dock" onClick={() => onUnpinShell(shell.id)}>
+                      <PanelBottom size={14} aria-hidden="true" /> Voltar ao dock
+                    </button>
+                  )}
+                  {onKillShell && (
+                    <button type="button" className="context-action" title="Encerrar terminal" onClick={() => onKillShell(shell.id)}>
+                      <X size={14} aria-hidden="true" /> Encerrar
+                    </button>
+                  )}
+                </div>
+                <div className="agent-canvas-output">
+                  {shellTarget && <CanvasTerminalSlot id={shell.id} mount={shellTarget} />}
+                </div>
+                {!maximized && (['se', 'n', 's', 'e', 'w'] as const).map(cardEdge => (
+                  <button
+                    key={cardEdge}
+                    type="button"
+                    className="agent-canvas-resize"
+                    data-card-edge={cardEdge}
+                    tabIndex={cardEdge === 'se' ? undefined : -1}
+                    aria-label={cardEdge === 'se' ? `Redimensionar ${shell.title}` : undefined}
+                    aria-hidden={cardEdge !== 'se' || undefined}
+                    onPointerDown={event => {
+                      if (cardEdge !== 'se') event.preventDefault();
+                      begin(event, { id, cardEdge });
+                    }}
+                    onKeyDown={event => {
+                      if (cardEdge !== 'se' || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+                      event.preventDefault();
+                      remember();
+                      const dx = event.key === 'ArrowLeft' ? -24 : event.key === 'ArrowRight' ? 24 : 0;
+                      const dy = event.key === 'ArrowUp' ? -24 : event.key === 'ArrowDown' ? 24 : 0;
+                      const edge = event.shiftKey ? dx ? 'w' : 'n' : 'se';
+                      setLayout(previous => fitCanvasAreas({ ...previous, nodes: {
+                        ...previous.nodes, [id]: resizeCanvasCard(previous.nodes[id], edge, dx, dy),
+                      } }, [id]));
+                    }}
+                  />
+                ))}
+              </article>
+            );
+          })}
           {marquee && <div className="canvas-area-marquee" style={{
             left: marquee.x, top: marquee.y, width: marquee.width, height: marquee.height,
           }}/>}
@@ -805,7 +1099,7 @@ export function AgentCanvas(props: {
             setMarked(undefined);
             setActiveArea(areaOwners.get(logicalId));
             setHighlight(undefined);
-            select(sessionId);
+            if (!isShellCanvasId(sessionId)) select(sessionId);
             if (width > 0 && height > 0) {
               const current = restingCamera();
               setSmooth(true);
@@ -824,25 +1118,118 @@ export function AgentCanvas(props: {
         changeArea(dialogArea.id, area => ({ ...area, color }));
         setAreaDialog(undefined);
       }}/>}
+    {tokenModal && <TokenUsageModal session={tokenModal} usage={usageById.get(tokenModal.id)}
+      running={Boolean(conversationById.get(tokenModal.id)?.running ?? activity[tokenModal.id]?.running)}
+      onClose={() => setTokenModal(undefined)}
+      onOpenSubagent={subagentId => {
+        setTokenModal(undefined);
+        const target = sessions.find(entry => entry.id === subagentId);
+        if (target) navigate(target, visible.some(entry => entry.id === target.id) ? view : 'all', true);
+      }}/>}
   </section>;
 }
 
-function CanvasSummary({ session, title, label, queued }: {
+const activityIcons: Record<CanvasActivityKind, typeof Bot> = {
+  tool: Terminal,
+  draft: Sparkles,
+  assistant: Bot,
+  user: User,
+  handoff: GitFork,
+  notice: Info,
+  error: AlertCircle,
+};
+
+function useTokenFlash(total?: number) {
+  const [flash, setFlash] = useState(false);
+  const previous = useRef<number | undefined>(total);
+  useEffect(() => {
+    const prev = previous.current;
+    previous.current = total;
+    if (prev !== undefined && total !== undefined && total > prev) {
+      setFlash(true);
+      const timer = window.setTimeout(() => setFlash(false), 450);
+      return () => window.clearTimeout(timer);
+    }
+  }, [total]);
+  return flash;
+}
+
+function tokenTooltipText(tokens: ReturnType<typeof canvasTokenSummary>) {
+  const parts = [`Total: ${formatExactTokens(tokens.total)} tokens`];
+  if (tokens.input !== undefined && tokens.output !== undefined) {
+    parts.push(`Entrada: ${formatExactTokens(tokens.input)} · Saída: ${formatExactTokens(tokens.output)}`);
+  }
+  if (tokens.subagentsCount > 0) {
+    parts.push(`${tokens.subagentsCount} ${tokens.subagentsCount === 1 ? 'subagente' : 'subagentes'}`);
+  }
+  return parts.join(' · ');
+}
+
+function CanvasMiniTokens({ usage, onOpen }: { usage?: TokenUsage; onOpen(): void }) {
+  const tokens = canvasTokenSummary(usage);
+  const flash = useTokenFlash(tokens.total);
+  if (!tokens.hasUsage) return null;
+  const label = tokenTooltipText(tokens);
+  return <button type="button" className="canvas-mini-tokens" data-flash={flash || undefined}
+    aria-haspopup="dialog" title={label} aria-label={label}
+    onPointerDown={event => event.stopPropagation()}
+    onClick={event => { event.stopPropagation(); onOpen(); }}>
+    <Coins size={12} aria-hidden="true"/>
+    <span>{formatCompactTokens(tokens.total)} tok</span>
+    {tokens.subagentsCount > 0 && <span className="canvas-subagent-badge">+{tokens.subagentsCount} sub</span>}
+  </button>;
+}
+
+function CanvasSummary({ session, title, label, queued, conversation, usage, onOpenTokens }: {
   session: AgentSession; title: string; label: string; queued?: number;
+  conversation?: Conversation; usage?: TokenUsage; onOpenTokens(): void;
 }) {
-  const canChat = canvasHasChat(session);
-  const { conversation } = useConversation(canChat ? session : undefined) ?? {};
   const preview = useConversationPreview(session.id, conversation?.preview);
   const activity = canvasChatActivity(conversation, preview);
   const task = session.task?.startsWith(title + '. ') ? session.task.slice(title.length + 2) : session.task;
+  const taskText = task?.trim();
+  const showTask = Boolean(taskText && taskText !== label);
+  const tokens = canvasTokenSummary(usage);
+  const flash = useTokenFlash(tokens.total);
+  const ActivityIcon = activity ? activityIcons[activity.kind] : undefined;
+  const isStreaming = activity?.kind === 'tool' || activity?.kind === 'draft';
+  const tokenLabel = tokens.hasUsage ? tokenTooltipText(tokens) : undefined;
+  const hasIoBar = tokens.inputShare + tokens.outputShare > 0;
+  const hasSubBar = !hasIoBar && tokens.subagentsTotal > 0 && (tokens.total ?? 0) > 0;
+  const orchShare = hasSubBar ? Math.max(0, Math.min(100, Math.round(((tokens.orchestratorTotal ?? 0) / (tokens.total ?? 1)) * 100))) : 0;
+
   return <div className="canvas-summary">
-    <p className="canvas-summary-task">{task || label}</p>
-    {activity && <div className="canvas-chat-activity" aria-label="Atividade do chat">
-      <strong>{activity.label}</strong>
-      <p>{activity.text}</p>
+    {showTask && <p className="canvas-summary-task">{taskText}</p>}
+    {activity && ActivityIcon && <div className="canvas-chat-activity" data-kind={activity.kind} aria-label="Atividade do chat">
+      <div className="canvas-activity-head">
+        <ActivityIcon size={13} aria-hidden="true"/>
+        <strong>{activity.label}</strong>
+        {isStreaming && <span className="canvas-live-bars" aria-hidden="true"><i/><i/><i/></span>}
+      </div>
+      <div key={activity.key} className="canvas-activity-body">
+        <ConversationMarkdown text={activity.text} project={session.project} compact/>
+      </div>
     </div>}
-    <div className="canvas-summary-meta">{session.skillName || session.effective?.model || session.model || session.name}
-      {!!queued && ' · ' + queued + ' na fila'}</div>
+    {(hasIoBar || hasSubBar) && <div className="canvas-token-bar" aria-hidden="true">
+      <span className="canvas-token-bar-primary" style={{ width: `${hasIoBar ? tokens.inputShare : orchShare}%` }}/>
+      <span className="canvas-token-bar-secondary" style={{ width: `${hasIoBar ? tokens.outputShare : 100 - orchShare}%` }}/>
+    </div>}
+    <div className="canvas-summary-footer">
+      <span className="canvas-summary-model">
+        {session.skillName || session.effective?.model || session.model || session.name}
+        {!!queued && ` · ${queued} na fila`}
+      </span>
+      {tokens.hasUsage && <button type="button" className="canvas-token-pill" data-flash={flash || undefined}
+        aria-haspopup="dialog" title={tokenLabel} aria-label={tokenLabel}
+        onPointerDown={event => event.stopPropagation()}
+        onClick={event => { event.stopPropagation(); onOpenTokens(); }}>
+        <span>∑ {formatCompactTokens(tokens.total)}</span>
+        {tokens.input !== undefined && tokens.output !== undefined && (
+          <span> · ↓ {formatCompactTokens(tokens.input)} · ↑ {formatCompactTokens(tokens.output)}</span>
+        )}
+        {tokens.subagentsCount > 0 && <span className="canvas-subagent-badge">+{tokens.subagentsCount} sub</span>}
+      </button>}
+    </div>
   </div>;
 }
 

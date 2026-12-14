@@ -1,4 +1,5 @@
 import { sessionStatus, sessionStatusTone, type AgentSession, type SessionGroup } from './agents';
+import type { TokenUsage } from '../../../shared/ipc';
 import type { Conversation, ConversationPreview, SessionActivity } from './orchestrator';
 import { areaContainsCard, canvasBounds, canvasRectsOverlap, fitAreaMembers, fitCanvasAreas, moveCanvasArea, normalizeCanvasAreas, type AreaEdge, type CanvasArea } from './canvas-area-model';
 
@@ -10,17 +11,24 @@ export type CanvasCardEdge = AreaEdge | 'se';
 export type CanvasLaunchKind = 'terminal' | 'orchestrator' | 'subagent';
 export type CanvasOrigin = { project: string; context: string; view: string; kind: CanvasLaunchKind; point?: CanvasPoint; parent?: string; areaId?: string };
 export const canvasId = (session: AgentSession) => session.canvasId ?? session.id;
+export const shellCanvasId = (id: string) => 'shell:' + id;
+export const isShellCanvasId = (nodeId: string) => nodeId.startsWith('shell:');
 
 export function canvasHasChat(session: Pick<AgentSession, 'integrated' | 'mode'>) {
   return Boolean(session.integrated || session.mode === 'background-subagent');
 }
 
-export function canvasChatActivity(conversation?: Conversation, live?: ConversationPreview) {
+export type CanvasActivityKind = 'tool' | 'draft' | 'assistant' | 'user' | 'handoff' | 'notice' | 'error';
+export type CanvasChatActivity = { kind: CanvasActivityKind; key: string; label: string; text: string };
+
+export function canvasChatActivity(conversation?: Conversation, live?: ConversationPreview): CanvasChatActivity | undefined {
   const preview = live ?? conversation?.preview;
-  const tool = preview?.tools.at(-1)?.title.trim();
-  if (tool) return { label: 'Em andamento', text: tool };
-  const draft = preview?.drafts.at(-1)?.text.trim();
-  if (draft) return { label: 'Respondendo', text: draft };
+  const lastTool = preview?.tools.at(-1);
+  const tool = lastTool?.title.trim();
+  if (lastTool && tool) return { kind: 'tool', key: `tool:${lastTool.id}`, label: 'Em andamento', text: tool };
+  const lastDraft = preview?.drafts.at(-1);
+  const draft = lastDraft?.text.trim();
+  if (lastDraft && draft) return { kind: 'draft', key: `draft:${lastDraft.id}`, label: 'Respondendo', text: draft };
   const entries = conversation?.entries ?? [];
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
@@ -29,8 +37,101 @@ export function canvasChatActivity(conversation?: Conversation, live?: Conversat
       notice: 'Aviso', error: 'Erro', log: undefined,
     }[entry.kind];
     const text = (entry.summary || entry.text).trim();
-    if (label && text) return { label, text };
+    if (label && text && entry.kind !== 'log') {
+      return { kind: entry.kind, key: `entry:${entry.seq ?? index}`, label, text };
+    }
   }
+}
+
+export type CanvasTokenSummary = {
+  total?: number;
+  input?: number;
+  output?: number;
+  orchestratorTotal?: number;
+  subagentsTotal: number;
+  subagentsCount: number;
+  subagentsRunning: number;
+  inputShare: number;
+  outputShare: number;
+  hasUsage: boolean;
+};
+
+const exactTokenFormatter = new Intl.NumberFormat('pt-BR');
+const compactDecimalFormatter = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
+
+export function formatExactTokens(value?: number): string {
+  if (value === undefined || !Number.isFinite(value)) return '—';
+  return exactTokenFormatter.format(Math.round(value));
+}
+
+export function formatCompactTokens(value?: number): string {
+  if (value === undefined || !Number.isFinite(value)) return '—';
+  const rounded = Math.max(0, Math.round(value));
+  if (rounded < 1000) return String(rounded);
+  if (rounded < 100_000) return `${compactDecimalFormatter.format(rounded / 1000)}k`;
+  if (rounded < 999_500) return `${Math.round(rounded / 1000)}k`;
+  return `${compactDecimalFormatter.format(rounded / 1_000_000)}M`;
+}
+
+export function canvasTokenSummary(usage?: TokenUsage): CanvasTokenSummary {
+  const total = usage?.composition?.combined?.total ?? usage?.total ?? usage?.current ?? usage?.nativeTotal;
+  const input = usage?.composition?.combined?.totals?.input ?? usage?.totals?.input ?? usage?.breakdown?.input;
+  const output = usage?.composition?.combined?.totals?.output ?? usage?.totals?.output ?? usage?.breakdown?.output;
+  const orchestratorTotal = usage?.composition?.orchestrator?.total ?? usage?.total;
+  const subagentsTotal = usage?.composition?.subagents?.total ?? 0;
+  const subagentsCount = usage?.composition?.subagents?.count ?? 0;
+  const subagentsRunning = usage?.composition?.subagents?.runningCount ?? 0;
+  const ioSum = (input ?? 0) + (output ?? 0);
+  const inputShare = input !== undefined && output !== undefined && ioSum > 0 ? Math.round((input / ioSum) * 100) : 0;
+  const outputShare = input !== undefined && output !== undefined && ioSum > 0 ? 100 - inputShare : 0;
+  const hasUsage = (total ?? 0) > 0 || (input ?? 0) > 0 || (output ?? 0) > 0 || subagentsCount > 0;
+  return {
+    total, input, output, orchestratorTotal, subagentsTotal, subagentsCount, subagentsRunning,
+    inputShare, outputShare, hasUsage,
+  };
+}
+
+export type CanvasAreaTokenSummary = {
+  total: number;
+  input: number;
+  output: number;
+  hasIo: boolean;
+  hasUsage: boolean;
+};
+
+export function canvasAreaTokenSummary(
+  members: AgentSession[],
+  usageById: ReadonlyMap<string, TokenUsage>,
+): CanvasAreaTokenSummary {
+  const coveredSubagentIds = new Set<string>();
+  const parentsWithCombined = new Set<string>();
+  for (const member of members) {
+    const usage = usageById.get(member.id) ?? usageById.get(canvasId(member));
+    if (!usage?.composition) continue;
+    for (const item of usage.composition.subagents?.items ?? []) coveredSubagentIds.add(item.id);
+    if ((usage.composition.subagents?.count ?? 0) > 0 || (usage.composition.subagents?.total ?? 0) > 0) {
+      parentsWithCombined.add(member.id);
+      parentsWithCombined.add(canvasId(member));
+    }
+  }
+  let total = 0;
+  let input = 0;
+  let output = 0;
+  let hasIo = false;
+  let hasUsage = false;
+  for (const member of members) {
+    if (coveredSubagentIds.has(member.id) || (member.parentId && parentsWithCombined.has(member.parentId))) continue;
+    const summary = canvasTokenSummary(usageById.get(member.id) ?? usageById.get(canvasId(member)));
+    if (!summary.hasUsage) continue;
+    hasUsage = true;
+    total += summary.total ?? 0;
+    if (summary.input !== undefined && summary.output !== undefined) {
+      input += summary.input;
+      output += summary.output;
+      hasIo = true;
+    }
+  }
+  return { total, input, output, hasIo, hasUsage };
 }
 
 export function canvasSessionInView(id: string | undefined, sessions: AgentSession[], nodes: AgentSession[]) {
@@ -189,21 +290,22 @@ export function canvasLinks(visible: AgentSession[], sessions: AgentSession[]) {
   });
 }
 
-export function prepareCanvasNodes(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[]): CanvasLayout {
-  const placed = visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)), layout);
+export function prepareCanvasNodes(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[], extraIds: string[] = []): CanvasLayout {
+  let placed = visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)), layout);
+  placed = extraIds.reduce((next, id) => placeCanvasNode(next, id), placed);
   return reconcileCanvasAreaLinks(placed, sessions, layout.nodes);
 }
 
 export function reconcileCanvasAreaLinks(layout: CanvasLayout, sessions: AgentSession[], saved = layout.nodes): CanvasLayout {
-  if (!layout.areas?.length) return layout;
   const links = canvasLinks(canvasSessions(sessions, [], 'all'), sessions);
-  const owned = new Map(layout.areas.flatMap(area => area.members.map(id => [id, area.id] as const)));
-  const areas = new Map(layout.areas.map(area => [area.id, area]));
+  const existingAreas = layout.areas ?? [];
+  const owned = new Map(existingAreas.flatMap(area => area.members.map(id => [id, area.id] as const)));
+  const areas = new Map(existingAreas.map(area => [area.id, area]));
   const detached = new Set(layout.detached);
   const nodes = { ...layout.nodes };
   const changed = new Set<string>();
   const inherited = new Set<string>();
-  const ordered: typeof links = [];
+  const ordered: ((typeof links)[number] & { areaId?: string })[] = [];
   const byChild = new Map(links.map(link => [link.child, link]));
   const visited = new Set<string>();
 
@@ -215,29 +317,35 @@ export function reconcileCanvasAreaLinks(layout: CanvasLayout, sessions: AgentSe
     if (ancestor) assign(ancestor);
     const area = areas.get(owned.get(parent) ?? '');
     const owner = owned.get(child);
-    if (!area || (owner ? owner !== area.id : detached.has(child))) return;
+    if (!area) {
+      if (!owner && !saved[child] && nodes[parent] && nodes[child]) ordered.push(link);
+      return;
+    }
+    if (owner ? owner !== area.id : detached.has(child)) return;
     if (!owner) {
       areas.set(area.id, { ...area, members: [...area.members, child] });
       owned.set(child, area.id);
       changed.add(child);
       inherited.add(child);
     }
-    ordered.push(link);
+    ordered.push({ ...link, areaId: area.id });
   }
 
   for (const link of links) assign(link);
   const unplaced = new Set(ordered.filter(({ child, parent }) => nodes[parent] && !saved[child]).map(({ child }) => child));
 
-  for (const { child, parent } of ordered) {
-    const area = areas.get(owned.get(parent)!)!;
+  for (const { child, parent, areaId } of ordered) {
+    const area = areaId === undefined ? undefined : areas.get(areaId);
     const anchor = nodes[parent], card = nodes[child];
     if (!anchor || !card) continue;
     unplaced.delete(child);
     const occupied = Object.entries(nodes).filter(([id]) => id !== child && !unplaced.has(id));
-    if (saved[child] && (!inherited.has(child) || areaContainsCard(area, card)) && !occupied.some(([id, rect]) =>
+    if (area && saved[child] && (!inherited.has(child) || areaContainsCard(area, card)) && !occupied.some(([id, rect]) =>
       owned.get(id) === area.id && canvasRectsOverlap(card, rect))) continue;
     const next = { ...card, x: anchor.x + anchor.width + 48, y: anchor.y };
-    const column = occupied.map(([, rect]) => rect)
+    const obstacles = occupied.map(([, rect]) => rect);
+    if (!area) obstacles.push(...existingAreas.map(entry => entry.rect));
+    const column = obstacles
       .filter(rect => next.x < rect.x + rect.width + 24 && next.x + next.width + 24 > rect.x)
       .sort((a, b) => a.y - b.y);
     for (const rect of column) {
@@ -247,7 +355,9 @@ export function reconcileCanvasAreaLinks(layout: CanvasLayout, sessions: AgentSe
     changed.add(child);
   }
 
-  return changed.size ? fitCanvasAreas({ ...layout, nodes, areas: [...areas.values()] }, [...changed]) : layout;
+  if (!changed.size) return layout;
+  return existingAreas.length ? fitCanvasAreas({ ...layout, nodes, areas: [...areas.values()] }, [...changed])
+    : { ...layout, nodes };
 }
 
 export function canvasCurve(a: CanvasRect, b: CanvasRect) {
@@ -266,14 +376,16 @@ export function canvasCurve(a: CanvasRect, b: CanvasRect) {
 }
 
 // Keep each delegation tree together, preserving custom card sizes and hidden nodes.
-export function arrangeCanvas(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[]) {
+export function arrangeCanvas(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[], extraIds: string[] = []) {
   if (layout.areas?.length) {
     const grouped = new Set(layout.areas.flatMap(area => area.members));
     let next: CanvasLayout = arrangeCanvas({ ...layout, areas: undefined },
-      visible.filter(session => !grouped.has(canvasId(session))), sessions);
+      visible.filter(session => !grouped.has(canvasId(session))), sessions, extraIds.filter(id => !grouped.has(id)));
     next.areas = layout.areas;
-    const loose = canvasBounds(visible.filter(session => !grouped.has(canvasId(session)))
-      .flatMap(session => next.nodes[canvasId(session)] ?? []));
+    const loose = canvasBounds([
+      ...visible.filter(session => !grouped.has(canvasId(session))).flatMap(session => next.nodes[canvasId(session)] ?? []),
+      ...extraIds.filter(id => !grouped.has(id)).flatMap(id => next.nodes[id] ?? []),
+    ]);
     let y = loose ? loose.y + loose.height + 64 : 0;
     const columns = Math.ceil(Math.sqrt(layout.areas.length));
     for (let index = 0; index < layout.areas.length; index += columns) {
@@ -302,7 +414,7 @@ export function arrangeCanvas(layout: CanvasLayout, visible: AgentSession[], ses
     y = Math.max(y, top + node.height + 48);
     nodes[id] = { ...node, x, y: top + (y - top - 48 - node.height) / 2 };
   }
-  const ids = visible.map(canvasId);
+  const ids = [...visible.map(canvasId), ...extraIds];
   const parents = new Set(links.map(link => link.parent));
   for (const id of ids.filter(id => !children.has(id) && parents.has(id))) place(id, 0);
   for (const id of children) place(id, 0);

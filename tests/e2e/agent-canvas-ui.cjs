@@ -349,8 +349,19 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await app.run(`[...document.querySelectorAll('.canvas-inbox button')].find(button =>
         button.textContent.includes(${JSON.stringify(title)})).click()`);
       await waitFor(() => app.run(`Boolean(${card(title)}?.querySelector('.conversation-approval'))`));
+      const anchor = { x: 2000, y: 1200, width: 420, height: 285 };
+      const parentMember = await app.run(`${card(title)}.dataset.logicalId`);
+      const folderLayout = { camera: { x: 24 - anchor.x, y: 24 - anchor.y, zoom: 1 }, nodes: { [parentMember]: anchor } };
+      const folderKey = 'arsenal-canvas-v1:' + JSON.stringify([project, 'geral', parentId]);
+      await app.run(`localStorage.setItem(${JSON.stringify(folderKey)}, ${JSON.stringify(JSON.stringify(folderLayout))})`);
       await click('.agent-canvas-folders button', title);
+      const cardPosition = name => app.run(`(() => {
+        const style = ${card(name)}.style;
+        return [parseFloat(style.left), parseFloat(style.top)];
+      })()`);
+      assert.deepEqual(await cardPosition(title), [anchor.x, anchor.y]);
       await launch('Subagente', driver, task);
+      assert.deepEqual(await cardPosition(task), [anchor.x + anchor.width + 48, anchor.y]);
       assert(await app.run(`Boolean(${card(title)}.querySelector('.agent-canvas-chat'))`));
       await action(title, 'Fechar conversa');
       const childId = await sessionId(task);
@@ -472,8 +483,8 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await waitFor(() => state(title).then(value => value === 'Aguardando aprovação'));
       await click('.agent-canvas-chat .conversation-approval button', driver === 'codex' ? 'Negar' : 'Permitir uma vez');
       await waitFor(() => state(title).then(value => value === 'Disponível'));
-      await send('force-urgent-turn canvas-' + driver);
-      const response = `Resposta urgente (canvas-${driver}) por`;
+      await send('force-urgent-turn **pronto** `canvas-' + driver + '`');
+      const response = `Resposta urgente (pronto canvas-${driver}) por`;
       await waitFor(() => history(response));
       await waitFor(() => state(title).then(value => value === 'Disponível'));
       for (let i = 0; i < 10 && await app.run('document.querySelector(".agent-canvas-world").dataset.detail === "full"'); i++) {
@@ -482,9 +493,34 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       assert.equal(await app.run('document.querySelector(".agent-canvas-world").dataset.detail'), 'summary');
       await waitFor(() => app.run(`(() => {
         const preview = ${card(title)}.querySelector('.canvas-chat-activity');
-        return preview?.querySelector('p').textContent.includes(${JSON.stringify(response)})
-          && preview.getBoundingClientRect().height > 20;
+        const body = preview?.querySelector('.canvas-activity-body .conversation-markdown.compact');
+        const footer = ${card(title)}.querySelector('.canvas-summary-footer');
+        return preview?.querySelector('.canvas-activity-head svg')
+          && body?.querySelector('strong')?.textContent === 'pronto'
+          && body?.querySelector('code')?.textContent === ${JSON.stringify('canvas-' + driver)}
+          && body?.querySelector('p')?.textContent.includes(${JSON.stringify(response)})
+          && preview.getBoundingClientRect().height > 20
+          && footer && footer.getBoundingClientRect().top >= preview.getBoundingClientRect().bottom - 1;
       })()`));
+      assert.notEqual(
+        await app.run(`${card(title)}.querySelector('.canvas-summary-task')?.textContent?.trim()`),
+        await state(title),
+      );
+      for (let i = 0; i < 10 && await app.run('document.querySelector(".agent-canvas-world").dataset.detail !== "full"'); i++) {
+        await tool('Aumentar zoom');
+      }
+      await send('usage-first');
+      await waitFor(() => state(title).then(value => value === 'Disponível'));
+      await zoomTo('summary', 'Diminuir zoom');
+      await waitFor(() => app.run(`(() => {
+        const pill = ${card(title)}.querySelector('.canvas-token-pill');
+        const bar = ${card(title)}.querySelector('.canvas-token-bar');
+        return pill && pill.textContent.includes('∑') && pill.textContent.includes('↓') && pill.textContent.includes('↑') && Boolean(bar);
+      })()`));
+      await app.run(`${card(title)}.querySelector('.canvas-token-pill').click()`);
+      await waitFor(() => app.run('Boolean(document.querySelector("dialog[open].token-usage-modal"))'));
+      await key('Escape', 'Escape', 27);
+      await waitFor(() => app.run('!document.querySelector("dialog[open].token-usage-modal")'));
       for (let i = 0; i < 10 && await app.run('document.querySelector(".agent-canvas-world").dataset.detail !== "full"'); i++) {
         await tool('Aumentar zoom');
       }
@@ -743,6 +779,14 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         assert(await app.run(`!${card(title)}.hidden && ${card(title)}.getBoundingClientRect().width > 0
           && ${card(title)}.querySelector('.agent-status').getBoundingClientRect().height > 0`));
       }
+      await waitFor(() => app.run(`Boolean(${card(customTitle)}.querySelector('.canvas-mini-tokens'))
+        && Boolean(${areaNode}.querySelector('.canvas-area-tokens'))`));
+      assert(await app.run(`${card(customTitle)}.querySelector('.canvas-mini-tokens').textContent.includes('tok')`));
+      assert(await app.run(`${areaNode}.querySelector('.canvas-area-tokens').textContent.includes('∑')`));
+      await app.run(`${card(customTitle)}.querySelector('.canvas-mini-tokens').click()`);
+      await waitFor(() => app.run('Boolean(document.querySelector("dialog[open].token-usage-modal"))'));
+      await key('Escape', 'Escape', 27);
+      await waitFor(() => app.run('!document.querySelector("dialog[open].token-usage-modal")'));
       if (!await app.run(`${listToggle}.getAttribute('aria-expanded') === 'true'`)) await app.run(`${listToggle}.click()`);
       await focusMember(linked[0].title);
       assert.equal((await readLayout()).camera.zoom, control.camera.zoom);
@@ -921,7 +965,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     }
     for (const { driver, title, parentId } of launched) {
       await action(title, 'Conversa');
-      await waitFor(() => history(`Resposta urgente (canvas-${driver}) por`));
+      await waitFor(() => history(`Resposta urgente (pronto canvas-${driver}) por`));
       assert.equal(await app.run('Boolean(document.querySelector(".agent-canvas-chat .orchestrator-composer"))'), false);
       await app.run(`document.querySelector('.agent-canvas-chat [aria-label="Saída do CLI"]').click()`);
       await waitFor(() => app.run(`Boolean(${card(title)}.querySelector('.agent-canvas-chat .archived-output'))`));

@@ -24,6 +24,8 @@ export function DockedTerminal({ session, active, host, target, canvas }: {
       autoFocus={!canvas}/>, container)}</>;
 }
 
+export const XTERM_THEME = { background: '#111419', foreground: '#d6dbe1', cursor: '#c4f06b', selectionBackground: '#56673a' };
+
 export function Terminal({ session, active, host, autoFocus = true }: {
   session: Session; active: boolean; host: Document; autoFocus?: boolean;
 }) {
@@ -98,7 +100,7 @@ export function Terminal({ session, active, host, autoFocus = true }: {
       fontSize: 13,
       lineHeight: 1.35,
       scrollback: 5000,
-      theme: { background: '#111419', foreground: '#d6dbe1', cursor: '#c4f06b', selectionBackground: '#56673a' },
+      theme: XTERM_THEME,
     });
     const addon = new FitAddon();
     const serialize = new SerializeAddon();

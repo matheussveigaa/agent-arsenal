@@ -41,8 +41,8 @@ const minimap = load('canvas-minimap.tsx', {
 });
 const canvasImports = { ...shared, './agents': agents, './canvas-area-model': areas };
 const canvasModel = load('agent-canvas-model.ts', canvasImports);
-const { arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasHasChat, canvasLinks, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
-  canvasStatus, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas, arrangeAreaSessions,
+const { arrangeCanvas, canvasAreaTokenSummary, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasHasChat, canvasLinks, canvasTokenSummary, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
+  canvasStatus, formatCompactTokens, formatExactTokens, placeCanvasNode, readCanvasLayout, writeCanvasLayout, zoomCanvas, arrangeAreaSessions,
   centerCanvasAtZoom, prepareCanvasNodes, resizeCanvasCard } =
   canvasModel;
 const { isWorkspaceSidebarShortcut, readWorkspaceSidebarHidden, writeWorkspaceSidebarHidden } =
@@ -154,6 +154,57 @@ for (const driver of Object.keys(registry)) {
       }
       assert.equal(moved.nodes.loose, before.nodes.loose);
     }
+  });
+
+  test(driver + ': subagentes sem área empilham perto do pai e preservam posições manuais', () => {
+    const parent = { id: 'parent', canvasId: 'anchor', driver };
+    const sessions = [parent, ...['first', 'second'].map(id => ({ id, parentId: parent.id, driver }))];
+    const root = { x: 2000, y: 1200, width: 420, height: 285 };
+    const original = { camera: { x: 24, y: 24, zoom: 1 }, nodes: { anchor: root } };
+    const layout = prepareCanvasNodes(original, sessions, sessions);
+    const { first, second } = layout.nodes;
+    assert.equal(first.x, root.x + root.width + 48);
+    assert.equal(first.y, root.y);
+    assert.equal(second.x, first.x);
+    assert(second.y >= first.y + first.height + 24);
+    assert.equal(prepareCanvasNodes(layout, sessions, sessions), layout);
+
+    const manual = { ...first, x: root.x - 100, y: root.y + 50 };
+    const dragged = { ...layout, nodes: { ...layout.nodes, first: manual } };
+    const restored = prepareCanvasNodes(dragged, sessions, sessions);
+    assert.equal(restored, dragged);
+    assert.deepEqual(restored.nodes.first, manual);
+  });
+
+  test(driver + ': subagente sem área evita área alheia e outros cards na coluna', () => {
+    const sessions = [{ id: 'parent', driver }, { id: 'child', parentId: 'parent', driver }];
+    const parent = { x: 2000, y: 1200, width: 420, height: 285 };
+    const x = parent.x + parent.width + 48;
+    const blocker = { x, y: 1512, width: 420, height: 285 };
+    const original = areas.createCanvasArea({ camera: { x: 24, y: 24, zoom: 1 }, nodes: { parent, blocker } },
+      'other', [], { x, y: parent.y });
+    const layout = prepareCanvasNodes(original, sessions, sessions);
+    const { child } = layout.nodes;
+    const [area] = layout.areas;
+    assert.equal(child.x, x);
+    assert.equal(child.y, blocker.y + blocker.height + 24);
+    assert(!areas.canvasRectsOverlap(child, area.rect, 24));
+    assert(!area.members.includes('child'));
+  });
+
+  test(driver + ': cadeia sem área posiciona ancestrais antes dos descendentes', () => {
+    const sessions = [
+      { id: 'grandchild', parentId: 'child', driver },
+      { id: 'child', parentId: 'parent', driver },
+      { id: 'parent', driver },
+    ];
+    const parent = { x: 2000, y: 1200, width: 420, height: 285 };
+    const original = { camera: { x: 24, y: 24, zoom: 1 }, nodes: { parent } };
+    const { child, grandchild } = prepareCanvasNodes(original, sessions, sessions).nodes;
+    assert.equal(child.x, parent.x + parent.width + 48);
+    assert.equal(child.y, parent.y);
+    assert.equal(grandchild.x, child.x + child.width + 48);
+    assert.equal(grandchild.y, child.y);
   });
 
   test(driver + ': prévia ajusta margens em cada borda, com retirada e transferência explícitas', () => {
@@ -296,13 +347,15 @@ for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
     const tool = { id: 'a', title: 'Ler alterações' };
     const draft = { id: 'b', text: 'Conferindo testes' };
     assert.deepEqual(canvasChatActivity(conversation, { tools: [tool], drafts: [draft] }),
-      { label: 'Em andamento', text: tool.title });
+      { kind: 'tool', key: 'tool:a', label: 'Em andamento', text: tool.title });
     assert.deepEqual(canvasChatActivity(conversation, { tools: [], drafts: [draft] }),
-      { label: 'Respondendo', text: draft.text });
+      { kind: 'draft', key: 'draft:b', label: 'Respondendo', text: draft.text });
     assert.deepEqual(canvasChatActivity(conversation, { tools: [], drafts: [] }),
-      { label: 'Resposta', text: 'Alterações revisadas por ' + driver });
-    assert.deepEqual(canvasChatActivity({ entries: [{ kind: 'tool', text: 'Detalhes', summary: 'Ler arquivos' }] }),
-      { label: 'Atividade', text: 'Ler arquivos' });
+      { kind: 'assistant', key: 'entry:1', label: 'Resposta', text: 'Alterações revisadas por ' + driver });
+    assert.deepEqual(canvasChatActivity({ entries: [{ seq: 7, kind: 'tool', text: 'Detalhes', summary: 'Ler arquivos' }] }),
+      { kind: 'tool', key: 'entry:7', label: 'Atividade', text: 'Ler arquivos' });
+    assert.deepEqual(canvasChatActivity({ entries: [{ seq: 9, kind: 'error', text: 'Falha' }] }),
+      { kind: 'error', key: 'entry:9', label: 'Erro', text: 'Falha' });
     assert.equal(canvasChatActivity({ entries: [] }), undefined);
   });
 
@@ -707,5 +760,64 @@ for (const driver of Object.keys(registry)) {
       assert.doesNotMatch(hiddenHtml, /class="canvas-minimap"/);
       assert.match(hiddenHtml, /aria-label="Minimapa"[^>]*aria-pressed="false"/);
     } finally { delete global.localStorage; }
+  });
+}
+
+test('Formatação compacta e exata de tokens em pt-BR', () => {
+  assert.equal(formatCompactTokens(undefined), '—');
+  assert.equal(formatCompactTokens(850), '850');
+  assert.equal(formatCompactTokens(12400), '12,4k');
+  assert.equal(formatCompactTokens(142000), '142k');
+  assert.equal(formatCompactTokens(1200000), '1,2M');
+  assert.equal(formatExactTokens(142350), '142.350');
+});
+
+for (const driver of ['claude', 'codex', 'antigravity']) {
+  test(`${driver} · canvasTokenSummary e canvasAreaTokenSummary agregam sem duplicar subagentes`, () => {
+    const orch = { id: `orch-${driver}`, driver, mode: 'interactive', integrated: true };
+    const subIncluded = { id: `sub-inc-${driver}`, parentId: orch.id, driver, mode: 'background-subagent' };
+    const subOrphan = { id: `sub-orp-${driver}`, parentId: 'other-orch', driver, mode: 'background-subagent' };
+    const solo = { id: `solo-${driver}`, driver, mode: 'interactive', integrated: true };
+
+    const orchUsage = {
+      total: 80000,
+      totals: { input: 65000, output: 15000 },
+      composition: {
+        orchestrator: { total: 80000, totals: { input: 65000, output: 15000 } },
+        subagents: {
+          count: 1,
+          runningCount: 1,
+          total: 20000,
+          items: [{ id: subIncluded.id, title: 'Sub', status: 'running', usage: { total: 20000 } }],
+        },
+        combined: { total: 100000, totals: { input: 80000, output: 20000 } },
+      },
+    };
+    const subIncUsage = { total: 20000, breakdown: { input: 15000, output: 5000 } };
+    const subOrpUsage = { total: 15000, totals: { input: 10000, output: 5000 } };
+    const soloUsage = { current: 5000 };
+
+    const summary = canvasTokenSummary(orchUsage);
+    assert.equal(summary.total, 100000);
+    assert.equal(summary.input, 80000);
+    assert.equal(summary.output, 20000);
+    assert.equal(summary.subagentsCount, 1);
+    assert.equal(summary.subagentsRunning, 1);
+    assert.equal(summary.inputShare, 80);
+    assert.equal(summary.outputShare, 20);
+    assert.equal(summary.hasUsage, true);
+    assert.equal(canvasTokenSummary(undefined).hasUsage, false);
+
+    const usageById = new Map([
+      [orch.id, orchUsage],
+      [subIncluded.id, subIncUsage],
+      [subOrphan.id, subOrpUsage],
+      [solo.id, soloUsage],
+    ]);
+    const areaTokens = canvasAreaTokenSummary([orch, subIncluded, subOrphan, solo], usageById);
+    assert.equal(areaTokens.total, 120000);
+    assert.equal(areaTokens.input, 90000);
+    assert.equal(areaTokens.output, 25000);
+    assert.equal(areaTokens.hasUsage, true);
   });
 }
