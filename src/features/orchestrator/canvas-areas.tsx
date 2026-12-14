@@ -3,11 +3,11 @@ import { ChevronRight, Ellipsis, Plus } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { Modal } from '../../shared/ui/ui';
 import { sessionTitle, type AgentSession } from './agents';
+import type { ShellSession, TokenUsage } from '../../../shared/ipc';
 import {
-  canvasAreaTokenSummary, canvasAttention, canvasId, canvasStatus, formatCompactTokens, formatExactTokens, type CanvasPoint,
+  canvasAreaTokenSummary, canvasAttention, canvasId, canvasStatus, formatCompactTokens, formatExactTokens, isShellCanvasId, shellCanvasId, type CanvasPoint,
 } from './agent-canvas-model';
 import { areaColors, type AreaEdge, type CanvasArea } from './canvas-area-model';
-import type { TokenUsage } from '../../../shared/ipc';
 import type { SessionActivity } from './orchestrator';
 
 const emptyUsageMap: ReadonlyMap<string, TokenUsage> = new Map();
@@ -34,9 +34,9 @@ function AreaStatus({ members, activity }: { members: AgentSession[]; activity: 
   return tone && <span className="canvas-area-status" data-tone={tone} role="img" aria-label={label} title={label}/>;
 }
 
-export function CanvasAreaFrame({ area, members, activity, usageById, active, highlight, drop, editing, far, zoom,
+export function CanvasAreaFrame({ area, members, memberCount, activity, usageById, active, highlight, drop, editing, far, zoom,
   select, edit, finishEdit, frame, menu, begin, resize }: {
-  area: CanvasArea; members: AgentSession[]; activity: Record<string, SessionActivity>;
+  area: CanvasArea; members: AgentSession[]; memberCount?: number; activity: Record<string, SessionActivity>;
   usageById?: ReadonlyMap<string, TokenUsage>;
   active: boolean; highlight: boolean; drop: boolean; editing: boolean; far: boolean; zoom: number;
   select(): void; edit(): void; finishEdit(name?: string): void; frame(): void;
@@ -46,7 +46,7 @@ export function CanvasAreaFrame({ area, members, activity, usageById, active, hi
   const input = useRef<HTMLInputElement>(null);
   const nameButton = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => { if (editing) { input.current?.focus(); input.current?.select(); } }, [editing]);
-  const count = members.length;
+  const count = memberCount ?? members.length;
   const areaTokens = canvasAreaTokenSummary(members, usageById ?? emptyUsageMap);
   const areaTokenLabel = areaTokens.hasIo
     ? `Total na área: ${formatExactTokens(areaTokens.total)} tokens (entrada: ${formatExactTokens(areaTokens.input)}, saída: ${formatExactTokens(areaTokens.output)})`
@@ -87,11 +87,13 @@ export function CanvasAreaFrame({ area, members, activity, usageById, active, hi
   </div>;
 }
 
-export function CanvasAreaSidebar({ areas, sessions, activity, hidden, query, active, drop, create, frame, navigate,
-  transfer, showHidden, disabled }: {
-  areas: CanvasArea[]; sessions: ReadonlyMap<string, AgentSession>; activity: Record<string, SessionActivity>;
+export function CanvasAreaSidebar({ areas, sessions, shells, activity, hidden, query, active, drop, create, frame, navigate,
+  navigateShell, transfer, showHidden, disabled }: {
+  areas: CanvasArea[]; sessions: ReadonlyMap<string, AgentSession>; shells?: ReadonlyMap<string, ShellSession>;
+  activity: Record<string, SessionActivity>;
   hidden: Set<string>; query: string; active?: string; drop?: string; disabled?: boolean;
-  create(): void; frame(id: string): void; navigate(session: AgentSession): void; transfer(id: string, member: string): void;
+  create(): void; frame(id: string): void; navigate(session: AgentSession): void; navigateShell?(id: string): void;
+  transfer(id: string, member: string): void;
   showHidden(): void;
 }) {
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
@@ -102,15 +104,18 @@ export function CanvasAreaSidebar({ areas, sessions, activity, hidden, query, ac
       disabled={disabled} aria-label="Criar área" title="Criar área" onClick={create}><Plus size={15}/></button></div>
     {areas.map(area => {
       const members = area.members.flatMap(id => sessions.get(id) ?? []);
+      const shellMembers = area.members.flatMap(id => isShellCanvasId(id) ? shells?.get(id) ?? [] : []);
       const visible = !search || area.name.toLocaleLowerCase().includes(search) ? members
         : members.filter(session => sessionTitle(session).toLocaleLowerCase().includes(search));
-      if (search && !visible.length && !area.name.toLocaleLowerCase().includes(search)) return null;
+      const visibleShells = !search || area.name.toLocaleLowerCase().includes(search) ? shellMembers
+        : shellMembers.filter(shell => shell.title.toLocaleLowerCase().includes(search));
+      if (search && !visible.length && !visibleShells.length && !area.name.toLocaleLowerCase().includes(search)) return null;
       const open = !!search || expanded.has(area.id);
-      const count = members.length;
+      const count = members.length + shellMembers.length;
       return <div key={area.id} data-color={area.color}>
         <div className="canvas-entry" data-current={active === area.id || undefined}
           data-drop={drop === area.id || dragOver === area.id || undefined}>
-          <button className="canvas-toggle" disabled={!members.length || !!search} aria-expanded={open && !!members.length}
+          <button className="canvas-toggle" disabled={(!members.length && !shellMembers.length) || !!search} aria-expanded={open && (!!members.length || !!shellMembers.length)}
             aria-label={(open ? 'Recolher ' : 'Expandir ') + area.name} onClick={() => setExpanded(previous => {
               const next = new Set(previous);
               if (open) next.delete(area.id);
@@ -144,6 +149,14 @@ export function CanvasAreaSidebar({ areas, sessions, activity, hidden, query, ac
             onDragStart={event => { event.dataTransfer.setData(canvasSessionDrag, canvasId(session)); event.dataTransfer.effectAllowed = 'move'; }}
             onClick={() => concealed ? showHidden() : navigate(session)}>
             <span>{sessionTitle(session)}{concealed && ' · Oculta'}</span>
+          </button>;
+        })}
+        {open && visibleShells.map(shell => {
+          const nodeId = shellCanvasId(shell.id);
+          return <button key={nodeId} className="agent-canvas-folder canvas-area-member" draggable
+            onDragStart={event => { event.dataTransfer.setData(canvasSessionDrag, nodeId); event.dataTransfer.effectAllowed = 'move'; }}
+            onClick={() => navigateShell?.(shell.id)}>
+            <span>{shell.title}</span>
           </button>;
         })}
       </div>;

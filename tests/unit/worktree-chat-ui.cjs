@@ -37,4 +37,13 @@ test('barra de worktree do chat renderiza a branch e apenas as ações locais', 
   assert.deepEqual(Array.from(markup.matchAll(/<\/svg> ([^<]+)<\/button>/g), match => match[1]),
     ['Pasta', 'Terminal', 'Remover']);
   assert.equal(Array.from(markup.matchAll(/<button\b/g)).length, 3);
+
+  const withEmbedded = renderToStaticMarkup(createElement(loadWorktreeBar(), {
+    project: '/repo',
+    worktree: { path: '/repo/worktrees/teste', branch: 'arsenal/teste', baseBranch: 'main' },
+    onOpenEmbeddedTerminal: () => {},
+  }));
+  assert.deepEqual(Array.from(withEmbedded.matchAll(/<\/svg> ([^<]+)<\/button>/g), match => match[1]),
+    ['Pasta', 'Shell aqui', 'Terminal', 'Remover']);
+  assert.equal(Array.from(withEmbedded.matchAll(/<button\b/g)).length, 4);
 });

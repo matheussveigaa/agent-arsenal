@@ -1,4 +1,4 @@
-﻿.canvas-mode > .workspace-scroll, .canvas-mode > .terminal-mount { display: none; }
+﻿.canvas-mode > .workspace-scroll, .canvas-mode > .terminal-mount[hidden] { display: none; }
 .canvas-workspace { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding: 8px; gap: 8px; }
 .agent-canvas { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; overflow: hidden; container-type: inline-size; }
 .agent-canvas main, .agent-canvas-main { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
@@ -363,6 +363,24 @@
   .agent-canvas-tools .context-action { padding: 5px; }
   .agent-canvas-card-actions { max-height: 35%; overflow: auto; }
 }
+.agent-canvas-card[data-kind="shell"] .agent-canvas-card-select > svg { flex: none; color: var(--text-accent); }
+.agent-canvas-toolbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.agent-canvas-terminal-toggle {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  background: var(--surface-action); color: var(--text-secondary); font-size: var(--font-control);
+}
+.agent-canvas-terminal-toggle:hover { background: var(--surface-hover); color: var(--text-primary); }
+.agent-canvas-terminal-toggle[aria-pressed="true"] { background: var(--surface-active); border-color: var(--accent-soft); color: var(--text-accent); }
+.agent-canvas-terminal-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.canvas-shell-item { display: flex; align-items: center; gap: 4px; }
+.canvas-shell-item .agent-canvas-folder { flex: 1 1 auto; min-width: 0; }
+.canvas-shell-item-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.canvas-shell-item-actions button {
+  display: grid; place-items: center; width: 22px; height: 22px; padding: 0;
+  border: 0; border-radius: 4px; background: transparent; color: var(--text-muted);
+}
+.canvas-shell-item-actions button:hover { background: var(--surface-active); color: var(--text-primary); }
 @media (prefers-reduced-motion: no-preference) {
   .agent-canvas-world[data-smooth] { transition: transform 320ms ease-out; }
   .agent-canvas-card { animation: canvas-arrive 180ms ease-out; transition: box-shadow 160ms ease, border-color 160ms ease; }

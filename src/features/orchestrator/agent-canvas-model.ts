@@ -11,6 +11,8 @@ export type CanvasCardEdge = AreaEdge | 'se';
 export type CanvasLaunchKind = 'terminal' | 'orchestrator' | 'subagent';
 export type CanvasOrigin = { project: string; context: string; view: string; kind: CanvasLaunchKind; point?: CanvasPoint; parent?: string; areaId?: string };
 export const canvasId = (session: AgentSession) => session.canvasId ?? session.id;
+export const shellCanvasId = (id: string) => 'shell:' + id;
+export const isShellCanvasId = (nodeId: string) => nodeId.startsWith('shell:');
 
 export function canvasHasChat(session: Pick<AgentSession, 'integrated' | 'mode'>) {
   return Boolean(session.integrated || session.mode === 'background-subagent');
@@ -288,8 +290,9 @@ export function canvasLinks(visible: AgentSession[], sessions: AgentSession[]) {
   });
 }
 
-export function prepareCanvasNodes(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[]): CanvasLayout {
-  const placed = visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)), layout);
+export function prepareCanvasNodes(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[], extraIds: string[] = []): CanvasLayout {
+  let placed = visible.reduce((next, session) => placeCanvasNode(next, canvasId(session)), layout);
+  placed = extraIds.reduce((next, id) => placeCanvasNode(next, id), placed);
   return reconcileCanvasAreaLinks(placed, sessions, layout.nodes);
 }
 
@@ -365,14 +368,16 @@ export function canvasCurve(a: CanvasRect, b: CanvasRect) {
 }
 
 // Keep each delegation tree together, preserving custom card sizes and hidden nodes.
-export function arrangeCanvas(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[]) {
+export function arrangeCanvas(layout: CanvasLayout, visible: AgentSession[], sessions: AgentSession[], extraIds: string[] = []) {
   if (layout.areas?.length) {
     const grouped = new Set(layout.areas.flatMap(area => area.members));
     let next: CanvasLayout = arrangeCanvas({ ...layout, areas: undefined },
-      visible.filter(session => !grouped.has(canvasId(session))), sessions);
+      visible.filter(session => !grouped.has(canvasId(session))), sessions, extraIds.filter(id => !grouped.has(id)));
     next.areas = layout.areas;
-    const loose = canvasBounds(visible.filter(session => !grouped.has(canvasId(session)))
-      .flatMap(session => next.nodes[canvasId(session)] ?? []));
+    const loose = canvasBounds([
+      ...visible.filter(session => !grouped.has(canvasId(session))).flatMap(session => next.nodes[canvasId(session)] ?? []),
+      ...extraIds.filter(id => !grouped.has(id)).flatMap(id => next.nodes[id] ?? []),
+    ]);
     let y = loose ? loose.y + loose.height + 64 : 0;
     const columns = Math.ceil(Math.sqrt(layout.areas.length));
     for (let index = 0; index < layout.areas.length; index += columns) {
@@ -401,7 +406,7 @@ export function arrangeCanvas(layout: CanvasLayout, visible: AgentSession[], ses
     y = Math.max(y, top + node.height + 48);
     nodes[id] = { ...node, x, y: top + (y - top - 48 - node.height) / 2 };
   }
-  const ids = visible.map(canvasId);
+  const ids = [...visible.map(canvasId), ...extraIds];
   const parents = new Set(links.map(link => link.parent));
   for (const id of ids.filter(id => !children.has(id) && parents.has(id))) place(id, 0);
   for (const id of children) place(id, 0);

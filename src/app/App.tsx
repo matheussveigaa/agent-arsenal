@@ -8,12 +8,15 @@ import { BookOpen, CheckCircle2, ChevronRight, Code2, Cpu, GitBranch, PanelLeftC
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, RenameSessionDialog, sessionTitle, type AgentSession as Session } from '../features/orchestrator/agents';
 import { AgentCanvas } from '../features/orchestrator/agent-canvas';
 import { nextAreaPoint, transferAreaMembers, type AreaRequest } from '../features/orchestrator/canvas-area-model';
-import { canDelegateFromCanvas, canvasFolders, canvasHasChat, canvasId, canvasSessionInView, canvasSessions, placeCanvasNode, readCanvasLayout, reconcileCanvasAreaLinks, writeCanvasLayout,
+import { canDelegateFromCanvas, canvasFolders, canvasHasChat, canvasId, canvasSessionInView, canvasSessions, placeCanvasNode, readCanvasLayout, reconcileCanvasAreaLinks, shellCanvasId, writeCanvasLayout,
   type CanvasLaunchKind, type CanvasOrigin, type CanvasPoint } from '../features/orchestrator/agent-canvas-model';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
 import { Projects, projectName, type ProjectItem } from '../features/projects/projects';
 import { Specifications, type SpecProject } from '../features/specifications/specifications';
-import { TerminalLayout } from '../features/terminal/terminal-layout';
+import { readShellDockMode, TerminalLayout, writeShellDockMode, type ShellDockMode } from '../features/terminal/terminal-layout';
+import { ShellPanel } from '../features/terminal/shell-panel';
+import { DockedShellTerminal } from '../features/terminal/shell-view';
+import { isShellToggleShortcut } from '../features/terminal/shell-shortcuts';
 import { TerminalSessions } from '../features/terminal/terminal-sessions';
 import { TerminalUsage } from '../features/orchestrator/conversation-usage';
 import { emptyComposerDraft, OrchestratorComposer, OrchestratorView, useConversation, type ChatPanel, type ChatSkillRef,
@@ -32,7 +35,7 @@ import { PlanReviewModal } from '../features/plan-review/plan-review';
 import { SidebarUpdateFooter, UpdateBanner, useUpdater } from '../features/updater/update-banner';
 import { Button, ConfirmDialog, EmptyState, ErrorAlert, Modal, ProjectRequired, SearchField } from '../shared/ui/ui';
 import { SubagentScopeFields } from '../shared/ui/subagent-scope';
-import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, LaunchOptions, PlanReview, Skill, Snapshot, SubagentScope, WorktreeInspection } from '../../shared/ipc';
+import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, LaunchOptions, PlanReview, ShellProfile, ShellSession, Skill, Snapshot, SubagentScope, WorktreeInspection } from '../../shared/ipc';
 import { isWorkspaceSidebarShortcut, readWorkspaceSidebarHidden, writeWorkspaceSidebarHidden } from './workspace-navigation';
 
 declare global {
@@ -107,6 +110,31 @@ export function App() {
   const [delegateModal, setDelegateModal] = useState(false);
   const [hiddenModal, setHiddenModal] = useState(false);
   const [terminalCollapsed, setTerminalCollapsed] = useState(false);
+  const [shells, setShells] = useState<ShellSession[]>([]);
+  const [shellProfiles, setShellProfiles] = useState<ShellProfile[]>([]);
+  const [activeShellId, setActiveShellId] = useState<string>();
+  const [dockMode, setDockMode] = useState<ShellDockMode>(readShellDockMode);
+  const [canvasShellOpen, setCanvasShellOpen] = useState(false);
+  const [pinnedShellIds, setPinnedShellIds] = useState<string[]>([]);
+  const [shellCanvasTargets, setShellCanvasTargets] = useState<Record<string, HTMLDivElement>>({});
+  const [shellDockBody, setShellDockBody] = useState<HTMLDivElement | null>(null);
+  const mountShellCanvasTarget = useCallback((id: string, element: HTMLDivElement | null) => {
+    setShellCanvasTargets(previous => {
+      if (previous[id] === element || (!element && !previous[id])) return previous;
+      const next = { ...previous };
+      if (element) next[id] = element;
+      else delete next[id];
+      return next;
+    });
+  }, []);
+  useEffect(() => writeShellDockMode(dockMode), [dockMode]);
+  useEffect(() => {
+    void window.arsenal.listShellProfiles().then(setShellProfiles).catch(() => {});
+    void window.arsenal.listShells().then(items => {
+      setShells(items);
+      if (items[0]) setActiveShellId(previous => previous ?? items[0].id);
+    }).catch(() => {});
+  }, []);
   const [canvasView, setCanvasView] = useState('all');
   const [canvasSelection, setCanvasSelection] = useState('');
   const [canvasChats, setCanvasChats] = useState(new Map<string, { id: string; raw?: boolean }>());
@@ -251,6 +279,29 @@ export function App() {
       if (event.type === 'exit') setSessions(previous => previous.map(session => session.id === event.id ? { ...session, exitCode: event.exitCode } : session));
       if (event.type === 'notice' && event.id) setNotices(previous => ({ ...previous, [event.id!]: true }));
       if (event.type === 'session-error') setError(event.text || 'Falha de comunicação com o terminal.');
+      if (event.type === 'shell-created' && event.shell) {
+        const created = event.shell;
+        setShells(previous => previous.some(item => item.id === created.id) ? previous : [...previous, created]);
+        setActiveShellId(created.id);
+      }
+      if (event.type === 'shell-updated' && event.shell) {
+        const updated = event.shell;
+        setShells(previous => previous.map(item => item.id === updated.id ? updated : item));
+      }
+      if (event.type === 'shell-exit' && event.id) {
+        setShells(previous => previous.map(item => item.id === event.id ? { ...item, exited: true, exitCode: event.exitCode } : item));
+      }
+      if (event.type === 'shell-closed' && event.id) {
+        const closedId = event.id;
+        setShells(previous => previous.filter(item => item.id !== closedId));
+        setPinnedShellIds(previous => previous.filter(item => item !== closedId));
+        setShellCanvasTargets(previous => {
+          if (!previous[closedId]) return previous;
+          const next = { ...previous };
+          delete next[closedId];
+          return next;
+        });
+      }
     });
   }, []);
   useEffect(() => {
@@ -565,6 +616,89 @@ export function App() {
   const dockSession = visibleSessions.find(session => session.id === active)
     ?? visibleSessions.filter(session => !session.archived).at(-1) ?? visibleSessions[0];
   const showCanvas = pageLayout === 'canvas';
+  const pinnedShellSet = useMemo(() => new Set(pinnedShellIds), [pinnedShellIds]);
+  const pinnedShells = useMemo(() => shells.filter(shell => pinnedShellSet.has(shell.id)), [shells, pinnedShellSet]);
+  const dockShells = useMemo(() => shells.filter(shell => !pinnedShellSet.has(shell.id)), [shells, pinnedShellSet]);
+  const activeShellCount = useMemo(() => shells.filter(shell => !shell.exited).length, [shells]);
+  const effectiveActiveShellId = dockShells.some(shell => shell.id === activeShellId) ? activeShellId : dockShells[0]?.id;
+
+  async function openShell(options?: { profileId?: string; cwd?: string; pinToCanvas?: boolean; point?: CanvasPoint }) {
+    try {
+      const created = await window.arsenal.createShell({
+        project: snapshot.project ?? undefined,
+        cwd: options?.cwd ?? snapshot.project ?? undefined,
+        profileId: options?.profileId,
+      });
+      setShells(previous => previous.some(item => item.id === created.id) ? previous : [...previous, created]);
+      setActiveShellId(created.id);
+      if (options?.pinToCanvas && showCanvas) {
+        if (options.point && snapshot.project && contexts.selected) {
+          const layout = readCanvasLayout(snapshot.project, contexts.selected, canvasView);
+          writeCanvasLayout(snapshot.project, contexts.selected, canvasView, placeCanvasNode(layout, shellCanvasId(created.id), options.point));
+          setCanvasRevision(revision => revision + 1);
+        }
+        setPinnedShellIds(previous => previous.includes(created.id) ? previous : [...previous, created.id]);
+      } else if (showCanvas) {
+        setCanvasShellOpen(true);
+      } else {
+        setTerminalCollapsed(false);
+        if (dockMode === 'sessions') setDockMode('shell');
+      }
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    }
+  }
+
+  function pinShellToCanvas(id: string) {
+    setPinnedShellIds(previous => previous.includes(id) ? previous : [...previous, id]);
+    const remaining = dockShells.filter(shell => shell.id !== id);
+    if (activeShellId === id) setActiveShellId(remaining[0]?.id);
+  }
+
+  function unpinShellFromCanvas(id: string) {
+    setPinnedShellIds(previous => previous.filter(item => item !== id));
+    setActiveShellId(id);
+    setCanvasShellOpen(true);
+  }
+
+  async function killShell(id: string) {
+    try {
+      await window.arsenal.killShell(id);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    }
+  }
+
+  function toggleShellPanel() {
+    if (showCanvas) {
+      if (canvasShellOpen) {
+        setCanvasShellOpen(false);
+        document.querySelector<HTMLElement>('.agent-canvas-viewport')?.focus({ preventScroll: true });
+      } else {
+        setCanvasShellOpen(true);
+        if (!dockShells.length) void openShell();
+      }
+      return;
+    }
+    if (!terminalCollapsed && dockMode !== 'sessions' && document.activeElement?.closest('.shell-terminal-host')) {
+      setTerminalCollapsed(true);
+      return;
+    }
+    setTerminalCollapsed(false);
+    if (dockMode === 'sessions') setDockMode('shell');
+    if (!dockShells.length) void openShell();
+    else requestAnimationFrame(() => document.querySelector<HTMLElement>('.shell-panel .shell-terminal-host .xterm-helper-textarea')?.focus({ preventScroll: true }));
+  }
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (!isShellToggleShortcut(event)) return;
+      event.preventDefault();
+      toggleShellPanel();
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  });
   const showCode = pageLayout === 'editor';
   const hiddenCanvasIds = useMemo(() => new Set(hiddenSessions.map(canvasId)), [hiddenSessions]);
   const confirmedCanvasSessions = useMemo(() => contextSessions.filter(session => session.id !== canvasPending?.id),
@@ -1033,7 +1167,8 @@ export function App() {
             {copiedHandoff === nextHandoff.id ? 'Repasse copiado' : 'Copiar repasse'}
           </button>
         </div>}
-        {current?.worktree && <SessionWorktreeBar project={current.project} worktree={current.worktree} host={host.body.ownerDocument}/>}
+        {current?.worktree && <SessionWorktreeBar project={current.project} worktree={current.worktree} host={host.body.ownerDocument}
+          onOpenEmbeddedTerminal={cwd => openShell({ cwd })}/>}
         {current && !current.archived && notices[current.id] && <div className="notice"><ShieldCheck size={15}/>Confira a possível solicitação de permissão no terminal.<button aria-label="Dispensar aviso" onClick={() => setNotices(previous => ({ ...previous, [current.id]: false }))}><X size={14}/></button></div>}
         {hasTerminalUsage && <TerminalUsage total={chat?.conversation?.usage?.total}/>}
         <div className={'terminal-body' + (hasConversation ? ' has-conversation' : '')}>
@@ -1203,6 +1338,9 @@ export function App() {
     </button>
     <div className="breadcrumb">WORKSPACE <span>/</span> {activePage.label.toLocaleUpperCase('pt-BR')}</div>
   </div><div className="workspace-topbar-actions" data-sidebar-hidden={sidebarHidden || undefined}>
+    <Button variant="secondary" size="compact" title="Terminal (Ctrl+`)" onClick={() => toggleShellPanel()}>
+      <TerminalSquare size={14} aria-hidden="true"/> Terminal{activeShellCount > 0 ? ` (${activeShellCount})` : ''}
+    </Button>
     <SidebarUpdateFooter updater={updater} compact/>
     <Projects items={snapshot.projects} selected={snapshot.project} busy={busy}
     select={directory => void updateProjects(() => window.arsenal.selectProject(directory))}
@@ -1306,7 +1444,22 @@ export function App() {
       renderChat={session => renderSessionPanel(session, document, true)}
       launch={(point, areaId) => openCanvasLaunch(point, undefined, '', areaId)}
       openHidden={() => setHiddenModal(true)} hide={session => void hideCanvasNode(session)} stop={setPendingClose}
-      rename={(session, host) => setRenameTarget({ session, host })} onDelete={requestDelete}/>
+      rename={(session, host) => setRenameTarget({ session, host })} onDelete={requestDelete}
+      pinnedShells={pinnedShells} shellCount={activeShellCount} canvasShellOpen={canvasShellOpen}
+      onToggleShellDock={() => {
+        if (canvasShellOpen) {
+          setCanvasShellOpen(false);
+          document.querySelector<HTMLElement>('.agent-canvas-viewport')?.focus({ preventScroll: true });
+        } else {
+          setCanvasShellOpen(true);
+          if (!dockShells.length) void openShell();
+        }
+      }}
+      onNewShell={point => void openShell({ cwd: snapshot.project ?? undefined, pinToCanvas: true, point })}
+      onUnpinShell={unpinShellFromCanvas}
+      onKillShell={id => void killShell(id)}
+      shellTarget={mountShellCanvasTarget}
+      onOpenTerminalForSession={session => void openShell({ cwd: session.worktree?.path || session.project })}/>
       : <ProjectRequired/>}
   </div>}
   {snapshot.project && <WorktreesManagerModal project={snapshot.project} open={worktreesModal} onClose={() => setWorktreesModal(false)}/>}
@@ -1336,8 +1489,40 @@ export function App() {
       O histórico e os repasses dessas sessões no Agent Arsenal serão apagados de forma irreversível.
     </ConfirmDialog>;
   })()}
+  <div hidden aria-hidden="true">
+    {shells.map(shell => {
+      const pinned = pinnedShellSet.has(shell.id);
+      const target = pinned ? shellCanvasTargets[shell.id] : (shellDockBody ?? undefined);
+      const activeShell = pinned
+        ? Boolean(shellCanvasTargets[shell.id])
+        : (shell.id === effectiveActiveShellId && (showCanvas ? canvasShellOpen : !terminalCollapsed && dockMode !== 'sessions'));
+      return <DockedShellTerminal key={shell.id} shell={shell} active={activeShell} host={document} target={target} canvas={pinned} />;
+    })}
+  </div>
   <TerminalLayout collapsed={terminalCollapsed} onCollapsedChange={setTerminalCollapsed} onError={setError}
-    compactWhenEmpty={!dockSession} embedded={showCanvas}>{host => renderSessionPanel(showCanvas ? undefined : dockSession, host, false, <>
+    dockMode={dockMode} onDockModeChange={setDockMode}
+    compactWhenEmpty={!dockSession} canvas={showCanvas} canvasOpen={canvasShellOpen}
+    onCanvasClose={() => {
+      setCanvasShellOpen(false);
+      document.querySelector<HTMLElement>('.agent-canvas-viewport')?.focus({ preventScroll: true });
+    }}
+    shellPane={() => (
+      <ShellPanel
+        shells={shells}
+        profiles={shellProfiles}
+        activeShellId={effectiveActiveShellId}
+        pinnedShellIds={pinnedShellSet}
+        project={snapshot.project}
+        sessionWorktreePath={showCanvas ? canvasSelected?.worktree?.path : current?.worktree?.path}
+        canvas={showCanvas}
+        onSelect={setActiveShellId}
+        onCreate={options => void openShell(options)}
+        onRename={async (id, title) => { await window.arsenal.renameShell(id, title); }}
+        onKill={id => void killShell(id)}
+        onPinToCanvas={pinShellToCanvas}
+        onBodyMount={setShellDockBody}
+      />
+    )}>{host => renderSessionPanel(showCanvas ? undefined : dockSession, host, false, <>
     {renameTarget?.session.project === snapshot.project && renameTarget &&
       <RenameSessionDialog key={renameTarget.session.id} session={renameTarget.session} host={renameTarget.host}
         close={() => setRenameTarget(undefined)}/>}
