@@ -820,6 +820,9 @@ async function verifyChatHistory(app, task) {
       await app.run('Array.from(document.querySelectorAll(".agent-root .agent-open")).at(-1).click()');
       const review = 'Review result from ' + child;
       await waitFor(() => app.run('document.querySelector(".conversation-handoff")?.textContent.includes(' + JSON.stringify(review) + ')'));
+      await waitFor(() => app.run(`[...document.querySelectorAll(".conversation-message.assistant")]
+        .some(entry => entry.textContent.includes(${JSON.stringify('Review delivered by ' + parent)}))`));
+      await waitFor(() => app.run('!document.querySelector(".orchestrator-stop")'));
       await fill('.orchestrator-composer textarea', '');
       await pasteImage();
       assert(await app.run('!document.querySelector(".orchestrator-send").disabled'));
@@ -1003,7 +1006,7 @@ async function verifyChatHistory(app, task) {
       assert.equal(events.filter(event => event.name === parent && event.value === 'approval-answered').length, 1);
       const finished = events.findIndex(event => event.name === parent && event.value === 'initial-done');
       assert.ok(finished >= 0);
-      assert.equal(events.filter(event => event.name === parent && event.value === 'handoff').length, 0);
+      assert.equal(events.filter(event => event.name === parent && event.value === 'handoff').length, 1);
       const sent = events.find(event => event.name === parent && event.value.images)?.value;
       assert.ok(sent?.prompt.includes('Mensagem manual'));
       assert.equal(sent.images.length, 1);
@@ -1198,6 +1201,7 @@ async function verifyChatHistory(app, task) {
       await respondToDelegation('Conferir a documentação pelo chat', 'Permitir uma vez',
         [`Modelo: ${model} (escolhido)`, 'Esforço: high (escolhido)', 'Provedor:']);
       await waitFor(() => chatContains('Documentação conferida por ' + target));
+      await waitFor(() => chatContains('Repasse de documentação recebido por ' + target));
       const statusReplies = () => app.run(`[...document.querySelectorAll('.conversation-message.assistant')]
         .filter(entry => entry.textContent.includes('Subagente concluído confirmado pelo MCP')).length`);
       const previousStatusReplies = await statusReplies();
@@ -1274,6 +1278,43 @@ async function verifyChatHistory(app, task) {
       }
       if (queueError) throw queueError;
       assert.equal(overlapping.parentId, parent.id);
+
+      const autoTitle = 'Verificar padrões da nova sessão auto-handoff ' + driver;
+      await app.run('document.querySelector(".switch button").click()');
+      await chooseHarness(driver);
+      await fill('#session-task', autoTitle);
+      await waitFor(() => app.run('document.querySelector(".launch .primary")?.disabled === false'));
+      await app.run('document.querySelector(".launch .primary").click()');
+      const autoParent = await waitFor(async () => (await readAgentMemory()).agents.find(agent => agent.task === autoTitle));
+      await waitFor(() => app.run(`[...document.querySelectorAll('.conversation-message.user')].some(entry => entry.textContent.includes(${JSON.stringify(autoTitle)}))
+        && !document.querySelector(".orchestrator-stop") && document.querySelectorAll(".conversation-message.assistant").length >= 1`));
+      const successTask = 'Subagente sucesso ' + driver;
+      await launch({ mode: 'background-subagent', parentId: autoParent.id, prompt: successTask });
+      await waitFor(() => app.run(`[...document.querySelectorAll('.conversation-handoff')]
+        .some(entry => entry.textContent.includes(${JSON.stringify(successTask)}))`), { attempts: 150 });
+      await waitFor(() => app.run(`[...document.querySelectorAll('.conversation-message.assistant')]
+        .some(entry => entry.textContent.includes(${JSON.stringify('Continuação automática concluída por ' + driver)}))`), { attempts: 150 });
+
+      const failTask = 'subagent-fail-test ' + driver;
+      await launch({ mode: 'background-subagent', parentId: autoParent.id, prompt: failTask });
+      await waitFor(() => app.run(`[...document.querySelectorAll('.conversation-handoff')]
+        .some(entry => entry.textContent.includes(${JSON.stringify(failTask)}) && entry.textContent.includes('saída 2'))`), { attempts: 150 });
+      await waitFor(() => app.run(`[...document.querySelectorAll('.conversation-message.assistant')]
+        .some(entry => entry.textContent.includes(${JSON.stringify('Falha do subagente informada ao usuário por ' + driver)}))`), { attempts: 150 });
+      await waitFor(() => app.run('!document.querySelector(".orchestrator-stop")'));
+
+      const postHandoffFile = `handoff-test-auto-${driver}.txt`;
+      const postHandoffPath = path.join(autoParent.worktree?.path ?? alpha, postHandoffFile);
+      await assert.rejects(fs.access(postHandoffPath), { code: 'ENOENT' });
+      const postHandoffCmd = 'write ' + postHandoffFile;
+      await fill(composer, 'approval-test ' + JSON.stringify({ command: postHandoffCmd }));
+      await sendChat();
+      await waitFor(() => app.run(`document.querySelector('.conversation-approval')?.textContent.includes(${JSON.stringify(postHandoffCmd)})`));
+      await app.run(`[...document.querySelectorAll('.conversation-approval button')]
+        .find(button => button.textContent === 'Permitir uma vez').click()`);
+      await waitFor(() => app.run(`[...document.querySelectorAll('.conversation-message.assistant')]
+        .some(entry => entry.textContent.includes('Permission granted'))`));
+      assert.equal(await fs.readFile(postHandoffPath, 'utf8'), 'approved');
     }
     for (const [source, target] of [['claude', 'codex'], ['codex', 'claude']]) {
       const task = 'provider-switch-work: ' + source;

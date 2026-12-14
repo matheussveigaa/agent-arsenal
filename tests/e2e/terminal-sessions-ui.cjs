@@ -124,11 +124,9 @@ const { pause, waitFor, client } = require('./helpers.cjs');
     const persistedReport = browser => browser.run(`window.arsenal.readConversation(${parent})
       .then(chat => chat.entries.some(entry => entry.kind === 'handoff' && entry.text.includes('Persistent worker result')))`);
     await waitFor(() => persistedReport(app));
-    assert.equal(await app.run(`window.arsenal.readAgentArchive(${parent})
-      .then(archive => archive.output.includes('CLAUDE_ARGS'))`), false);
-    await app.run(`window.arsenal.sendPrompt(${JSON.stringify(worker.parentId)}, 'Retomar no terminal')`);
-    await waitFor(() => app.run(`window.arsenal.readAgentArchive(${JSON.stringify(alpha)}, 'geral', ${JSON.stringify(worker.parentId)})
+    await waitFor(() => app.run(`window.arsenal.readAgentArchive(${parent})
       .then(archive => archive.output.includes('CLAUDE_ARGS'))`));
+    await app.run(`window.arsenal.sendPrompt(${JSON.stringify(worker.parentId)}, 'Retomar no terminal')`);
     await shutdown(first);
     await fs.unlink(path.join(context.location, 'sessions', worker.id + '.chat.json'));
 

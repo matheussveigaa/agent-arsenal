@@ -352,7 +352,7 @@ function createSessionController(deps) {
       const buildTurn = (currentContext, currentInstructions) => memory.buildContextPromptWithMeta(currentContext, id, request, {
         instructions: currentInstructions, limit: 16000, chatTools: true,
         cavemanMode: session.pty.state().cavemanMode ?? cavemanMode, syncState: session.promptSync,
-        handoffs: session.conversation.history(),
+        handoffs: session.conversation.history().filter(entry => entry.kind === 'handoff' && !entry.delivered && !entry.automatic),
       });
       const preparePrompt = async () => buildTurn(
         await memory.getContext(session.contextStorage, session.contextId, { sessionId: id }),

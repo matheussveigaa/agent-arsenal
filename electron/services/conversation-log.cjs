@@ -7,6 +7,7 @@ function conversationLog(previous = []) {
     && typeof item.kind === 'string' && typeof item.text === 'string');
   const sizes = new WeakMap();
   let seq = history.at(-1)?.seq ?? 0;
+  let revision = seq;
 
   function measure(entry) {
     let size = sizes.get(entry);
@@ -45,12 +46,21 @@ function conversationLog(previous = []) {
   return {
     add({ kind, text, source = undefined, images = undefined, summary = undefined, file = undefined }) {
       if (typeof text !== 'string' || (!text.trim() && !images?.length)) return;
-      history.push({ seq: ++seq, kind, text, source, ...(summary ? { summary } : {}),
-        ...(file ? { file } : {}), ...(images?.length ? { images } : {}) });
+      const entry = { seq: ++seq, kind, text, source, ...(summary ? { summary } : {}),
+        ...(file ? { file } : {}), ...(images?.length ? { images } : {}) };
+      history.push(entry);
+      revision++;
+      return entry;
+    },
+    markDelivered(entry) {
+      if (!entry || entry.delivered) return false;
+      entry.delivered = true;
+      revision++;
+      return true;
     },
     page,
     history: () => history,
-    revision: () => seq,
+    revision: () => revision,
   };
 }
 
