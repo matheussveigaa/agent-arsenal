@@ -1142,6 +1142,7 @@ async function verifyChatHistory(app, task) {
       await waitFor(() => app.run(`!${picker}.matches(':open') && document.activeElement === ${picker}`));
       assert.equal(await providerValue(), provider);
     }
+    const delegationTargets = { claude: 'codex', codex: 'antigravity', antigravity: 'claude' };
     async function verifyChatMcp(target, original) {
       await verifyComposerLayout(target);
       await verifyViewPosition(app, target);
@@ -1157,7 +1158,12 @@ async function verifyChatHistory(app, task) {
       await sendChat();
       await app.run(`Array.from(document.querySelectorAll('.chat-integrations label'))
         .find(label => label.textContent.includes('Skill multi teste A')).querySelector('input').click()`);
-      await fill(composer, 'chat-mcp-test');
+      const destination = delegationTargets[target];
+      const delegatedTask = 'Conferir a documentação pelo chat';
+      const linked = async () => (await readAgentMemory()).agents.filter(agent =>
+        agent.parentId === original.id && agent.task === delegatedTask && agent.driver === destination);
+      const previousChildren = new Set((await linked()).map(agent => agent.id));
+      await fill(composer, 'chat-mcp-test ' + destination);
       await sendChat();
       await waitFor(() => app.run('Boolean(document.querySelector(".orchestrator-stop") && document.querySelector(".orchestrator-force-send"))'));
       assert.deepEqual(await app.run(`(() => {
@@ -1197,15 +1203,16 @@ async function verifyChatHistory(app, task) {
           .find(button => button.textContent === ${JSON.stringify(decision)}).click()`);
       };
       await respondToDelegation('Tarefa recusada pelo chat', 'Negar');
-      const model = { claude: 'claude-sonnet-test', codex: 'gpt-6.2-sol', antigravity: 'gemini-pro' }[target];
-      await respondToDelegation('Conferir a documentação pelo chat', 'Permitir uma vez',
-        [`Modelo: ${model} (escolhido)`, 'Esforço: high (escolhido)', 'Provedor:']);
-      await waitFor(() => chatContains('Documentação conferida por ' + target));
+      const model = { claude: 'claude-sonnet-test', codex: 'gpt-6.2-sol', antigravity: 'gemini-pro' }[destination];
+      const providerName = { claude: 'Claude Code', codex: 'OpenAI Codex', antigravity: 'Antigravity' }[destination];
+      await respondToDelegation(delegatedTask, 'Permitir uma vez',
+        [`Modelo: ${model} (escolhido)`, 'Esforço: high (escolhido)', `Provedor: ${providerName}`, 'README.md', 'mcp-child.txt']);
+      await waitFor(() => chatContains('Documentação conferida por ' + destination));
       await waitFor(() => chatContains('Repasse de documentação recebido por ' + target));
       const statusReplies = () => app.run(`[...document.querySelectorAll('.conversation-message.assistant')]
         .filter(entry => entry.textContent.includes('Subagente concluído confirmado pelo MCP')).length`);
       const previousStatusReplies = await statusReplies();
-      await fill(composer, 'chat-mcp-status-test');
+      await fill(composer, 'chat-mcp-status-test ' + destination);
       await sendChat();
       await waitFor(async () => (await statusReplies()) === previousStatusReplies + 1
         && await app.run('!document.querySelector(".orchestrator-stop")'));
@@ -1228,9 +1235,13 @@ async function verifyChatHistory(app, task) {
       assert(await chatContains('Integração MCP verificada por ' + target));
       assert(await chatContains('Skills aplicadas · Skill multi teste A'));
       assert.equal(await app.run('document.querySelector(".chat-integrations input:checked")'), null);
-      const delegated = (await readAgentMemory()).agents.filter(agent => agent.parentId === original.id && agent.driver === target);
+      const delegated = (await linked()).filter(agent => !previousChildren.has(agent.id));
       assert.deepEqual(delegated.map(({ task, driver, model, effort }) => ({ task, driver, model, effort })),
-        [{ task: 'Conferir a documentação pelo chat', driver: target, model, effort: 'high' }]);
+        [{ task: delegatedTask, driver: destination, model, effort: 'high' }]);
+      // readContext returns a summary. The persisted session holds the full scope.
+      const sessionFile = path.join((await readAgentMemory()).location, 'sessions', delegated[0].id + '.json');
+      assert.deepEqual(JSON.parse(await fs.readFile(sessionFile, 'utf8')).subagentScope,
+        { read: ['README.md'], write: ['mcp-child.txt'] });
       const bridge = (await fixtureEvents()).findLast(event => event.name === target && event.value.mcpUrl).value.mcpUrl;
       await assert.rejects(fetch(bridge));
       await app.run(`document.querySelector('${integrations}').click()`);
@@ -1689,7 +1700,7 @@ async function verifyChatHistory(app, task) {
       const identity = `${JSON.stringify(alpha)}, 'geral', '${id}'`;
       const chat = await connection.run(`window.arsenal.readConversation(${identity})`);
       assert(chat.entries.some(entry => entry.text === 'Trabalho retomado por ' + driver));
-      for (const source of [driver, 'antigravity']) {
+      for (const source of [delegationTargets[driver], delegationTargets.antigravity]) {
         assert(chat.entries.some(entry => entry.kind === 'handoff' && entry.text.includes('Documentação conferida por ' + source)));
       }
       const resumed = await connection.run(`window.arsenal.resumeAgent({ project: ${JSON.stringify(alpha)}, contextId: 'geral', id: '${id}', fresh: false })`);

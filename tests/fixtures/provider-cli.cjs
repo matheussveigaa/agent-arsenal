@@ -127,14 +127,14 @@ function run(prompt, resumed, images = []) {
     issue(tag ? `Resposta urgente (${tag}) por ${name}` : `Resposta urgente por ${name}`);
     return;
   }
-  if (/^chat-mcp-test$/m.test(prompt)) {
+  if (/^chat-mcp-test(?: [^\n]+)?$/m.test(prompt)) {
     void checkChatMcp(prompt).then(() => issue('Integração MCP verificada por ' + name), error => {
       console.error(error);
       process.exit(8);
     });
     return;
   }
-  if (/^chat-mcp-(status|queued)-test$/m.test(prompt)) {
+  if (/^chat-mcp-(?:status|queued)-test(?: [a-z-]+){0,2}$/m.test(prompt)) {
     const { runMcpStatusTest } = require('./chat-mcp-client.cjs');
     const urlConfig = args.find(arg => /^mcp_servers\.agent_arsenal_\w+\.url=/.test(arg));
     const url = codex ? JSON.parse(urlConfig.slice(urlConfig.indexOf('=') + 1))
@@ -171,7 +171,7 @@ function run(prompt, resumed, images = []) {
   }
   const requestSection = prompt.split('\n\nPedido atual:\n').at(-1) ?? prompt;
   if (!/^Papel: subagente/m.test(prompt.split('\n\nAtividade recente:\n')[0]) && requestSection.includes('relato externo')) {
-    if (prompt.includes('Documentação conferida por ' + name)) {
+    if (/Documentação conferida por (claude|codex|antigravity)/.test(requestSection)) {
       if (!resumed || (!rpc && !args.includes(threadId))) process.exit(2);
       issue('Repasse de documentação recebido por ' + name);
       return;

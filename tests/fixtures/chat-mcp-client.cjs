@@ -14,6 +14,9 @@ function mcpClient(url) {
 }
 
 async function tryChatMcp(url, prompt, { discover = false, provider } = {}) {
+  const [, destination, unavailableProvider] = /^chat-mcp-test(?: ([a-z-]+)(?: unavailable=([a-z-]+))?)?$/m.exec(prompt);
+  const target = destination ?? provider;
+  const targetArgs = destination ? { provider: destination } : {};
   check.match(prompt, /Skills selecionadas/);
   check.match(prompt, /Instrução A/);
   const { rpc, call } = mcpClient(url);
@@ -27,7 +30,7 @@ async function tryChatMcp(url, prompt, { discover = false, provider } = {}) {
   await rpc('notifications/initialized', undefined, true);
   const { tools } = await rpc('tools/list');
   const names = tools.map(tool => tool.name);
-  const base = ['list_skills', 'read_skill', 'list_subagent_models', 'list_subagents', 'launch_subagent'];
+  const base = ['list_skills', 'read_skill', 'list_subagent_providers', 'list_subagent_models', 'list_subagents', 'launch_subagent'];
   const withCrons = [...base, 'schedule_cron', 'list_crons', 'pause_cron', 'cancel_cron'];
   check.ok(
     JSON.stringify(names) === JSON.stringify(base) || JSON.stringify(names) === JSON.stringify(withCrons),
@@ -44,48 +47,92 @@ async function tryChatMcp(url, prompt, { discover = false, provider } = {}) {
   const unknown = await call('unknown_tool', {});
   check.equal(unknown.isError, true);
   check.match(unknown.content[0].text, /^Ferramenta indisponível neste chat/);
-  const model = mcpModels[provider];
-  const models = (await call('list_subagent_models')).structuredContent;
-  check.equal(models.provider, provider);
+  const model = mcpModels[target];
+  const current = (await call('list_subagent_models')).structuredContent;
+  check.equal(current.provider, provider);
+  check.ok(current.models.some(item => item.id === mcpModels[provider]));
+  const models = destination ? (await call('list_subagent_models', targetArgs)).structuredContent : current;
+  check.equal(models.provider, target);
   const selected = models.models.find(item => item.id === model);
   check.ok(selected?.efforts.includes('high'));
-  const unavailable = await call('launch_subagent', { task: 'Modelo inválido', model: 'unlisted-test-model' });
+  if (destination) {
+    for (const name of ['list_subagent_models', 'launch_subagent']) {
+      const { inputSchema } = tools.find(tool => tool.name === name);
+      check.equal(inputSchema.properties.provider.type, 'string');
+      check.ok(!inputSchema.required.includes('provider'));
+      for (const [id, message] of [[null, /Argumentos inválidos/], ['constructor', /Provedor.*não reconhecido/],
+        ...(unavailableProvider ? [[unavailableProvider, /Nenhuma instalação acessível/]] : [])]) {
+        const invalidProvider = await call(name, { ...(name === 'launch_subagent' ? { task: 'Provedor inválido' } : {}), provider: id });
+        check.equal(invalidProvider.isError, true);
+        check.match(invalidProvider.content[0].text, message);
+      }
+    }
+    const { structuredContent: available } = await call('list_subagent_providers');
+    check.equal(available.currentProvider, provider);
+    check.ok(available.providers.some(item => item.id === destination && item.name));
+    check.ok(!available.providers.some(item => item.id === unavailableProvider));
+    if (unavailableProvider) check.ok(available.providers.some(item => item.id === 'extra-provider'));
+    if (provider !== destination) {
+      const wrongModel = await call('launch_subagent', { ...targetArgs, task: 'Modelo de origem', model: mcpModels[provider] });
+      check.equal(wrongModel.isError, true);
+      check.match(wrongModel.content[0].text, /list_subagent_models/);
+    }
+  }
+  const unavailable = await call('launch_subagent', { ...targetArgs, task: 'Modelo inválido', model: 'unlisted-test-model' });
   check.equal(unavailable.isError, true);
   check.match(unavailable.content[0].text, /list_subagent_models/);
   const unsupportedEffort = ['xhigh', 'max', 'medium'].find(level => !selected.efforts.includes(level));
   check.ok(unsupportedEffort);
-  const invalidEffort = await call('launch_subagent', { task: 'Esforço inválido', model, effort: unsupportedEffort });
+  const invalidEffort = await call('launch_subagent', { ...targetArgs, task: 'Esforço inválido', model, effort: unsupportedEffort });
   check.equal(invalidEffort.isError, true);
   check.match(invalidEffort.content[0].text, /Esforços disponíveis/);
-  const denied = await call('launch_subagent', { task: 'Tarefa recusada pelo chat' });
+  const denied = await call('launch_subagent', { ...targetArgs, task: 'Tarefa recusada pelo chat' });
   check.equal(denied.isError, true);
-  const launch = { task: 'Conferir a documentação pelo chat', model, effort: 'high' };
+  const launch = { ...targetArgs, task: 'Conferir a documentação pelo chat', model, effort: 'high',
+    ...(destination ? { scope: { read: ['README.md'], write: ['mcp-child.txt'] } } : {}) };
   const child = await call('launch_subagent', launch);
   check.match(child.content[0].text, /Subagente iniciado/);
   const info = child.structuredContent;
-  check.equal(info.provider, provider);
+  check.equal(info.provider, target);
   check.equal(info.model, model);
   check.equal(info.effort, 'high');
   check.equal(info.modelSource, 'escolhido');
   check.equal(info.effortSource, 'escolhido');
   const observed = (await call('list_subagents', { id: info.id })).structuredContent.subagents[0];
   check.equal(observed.id, info.id);
+  check.equal(observed.provider, target);
   check.ok(['running', 'completed'].includes(observed.status), observed.status);
   check.deepEqual(await call('launch_subagent', launch), child);
+  if (destination === provider) {
+    const { provider: _provider, ...implicit } = launch;
+    check.deepEqual(await call('launch_subagent', implicit), child);
+  }
 }
 
 async function runMcpStatusTest(url, prompt) {
   const { call } = mcpClient(url);
-  if (/^chat-mcp-queued-test$/m.test(prompt)) {
-    const child = await call('launch_subagent', { task: 'Tarefa que aguarda vaga' });
+  const queued = /^chat-mcp-queued-test(?: ([a-z-]+)(?: ([a-z-]+))?)?$/m.exec(prompt);
+  if (queued) {
+    const [, provider, otherProvider] = queued;
+    const args = { task: 'Tarefa que aguarda vaga', ...(provider ? { provider } : {}) };
+    const child = await call('launch_subagent', args);
     const { id, status } = child.structuredContent;
     check.equal(status, 'queued');
     const listed = await call('list_subagents', { id });
     check.equal(listed.structuredContent.subagents[0].status, 'queued');
+    if (provider) check.equal(listed.structuredContent.subagents[0].provider, provider);
+    check.deepEqual(await call('launch_subagent', args), child);
+    if (otherProvider) {
+      const declined = await call('launch_subagent', { ...args, provider: otherProvider });
+      check.equal(declined.isError, true);
+      check.match(declined.content[0].text, /Lançamento não autorizado/);
+    }
     return 'Subagente na fila confirmado';
   }
   const listed = await call('list_subagents');
-  const child = listed.structuredContent.subagents.find(item => item.task === 'Conferir a documentação pelo chat');
+  const target = /^chat-mcp-status-test(?: ([a-z-]+))?$/m.exec(prompt)?.[1];
+  const child = listed.structuredContent.subagents.find(item => item.task === 'Conferir a documentação pelo chat'
+    && (!target || item.provider === target));
   check.equal(child.status, 'completed');
   check.equal(child.effort, 'high');
   check.equal((await call('list_subagents', { id: 'outra-sessao' })).isError, true);
