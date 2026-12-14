@@ -42,8 +42,11 @@ if (args.includes('-p')) {
     assert.equal(args[args.indexOf('--model') + 1], mcpModels.antigravity);
     assert.equal(args[args.indexOf('--effort') + 1], 'high');
   }
+  const isSubagentFail = prompt.includes('Papel: subagente') && prompt.includes('subagent-fail-test');
+  const isSubagentEmpty = prompt.includes('Papel: subagente') && prompt.includes('subagent-empty-test');
   const isMcpHandoff = prompt.includes('relato externo') && prompt.includes('Documentação conferida por antigravity');
   const report = delegated ? 'Documentação conferida por antigravity'
+    : isSubagentEmpty ? ''
     : isMcpHandoff ? 'Repasse de documentação recebido por antigravity' : prompt;
   if (prompt.includes('Instruções obrigatórias do 2º review:')) {
     const complete = response => send({ event: 'result', result: { status: 'SUCCESS', response } });
@@ -66,6 +69,10 @@ if (args.includes('-p')) {
   }
   const conversationId = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : sessionId;
   send({ event: 'init', conversation_id: conversationId, init: { model } });
+  if (isSubagentFail) {
+    send({ event: 'result', result: { conversation_id: conversationId, status: 'ERROR', error: 'Falha simulada do subagente' } });
+    process.exit(2);
+  }
   const scopeHold = prompt.match(/^scope-hold ([a-z-]+)$/m)?.[1];
   if (scopeHold) {
     const timer = setInterval(() => {
@@ -255,6 +262,31 @@ if (args.includes('-p')) {
             },
           },
         });
+      } else if (text.includes('Repasse automático de subagente(s)') || text.includes('Repasse automático da cron')) {
+        const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
+        if (text.includes('Documentação conferida por antigravity')) {
+          record('handoff');
+          complete(rpcId, 'Repasse de documentação recebido por antigravity');
+        } else if (text.includes('Repasse automático da cron')) {
+          record('cron-handoff');
+          const failed = /"saida":(?!0\b)\d+/.test(text);
+          complete(rpcId, failed
+            ? 'Falha da cron informada ao usuário por antigravity'
+            : 'Continuação automática da cron concluída por antigravity');
+        } else {
+          const failed = /"saida":(?!0\b)\d+/.test(text);
+          const empty = text.includes('Subagente finalizou sem deixar relatório.');
+          if (failed) {
+            record('handoff-failed');
+            complete(rpcId, 'Falha do subagente informada ao usuário por antigravity');
+          } else if (empty) {
+            record('handoff-empty');
+            complete(rpcId, 'Subagente sem relatório informado ao usuário por antigravity');
+          } else {
+            record('handoff');
+            complete(rpcId, 'Continuação automática concluída por antigravity');
+          }
+        }
       } else if (approvalTest) {
         const { command: testCmd, count = 1 } = JSON.parse(approvalTest[1]);
         request = rpcId;

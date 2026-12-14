@@ -160,9 +160,50 @@ function run(prompt, resumed, images = []) {
     issue('Documentação conferida por ' + name);
     return;
   }
-  if (prompt.includes('relato externo') && prompt.includes('Documentação conferida por ' + name)) {
-    if (!resumed || !args.includes(threadId)) process.exit(2);
-    issue('Repasse de documentação recebido por ' + name);
+  const requestSection = prompt.split('\n\nPedido atual:\n').at(-1) ?? prompt;
+  if (!/^Papel: subagente/m.test(prompt.split('\n\nAtividade recente:\n')[0]) && requestSection.includes('relato externo')) {
+    if (prompt.includes('Documentação conferida por ' + name)) {
+      if (!resumed || (!rpc && !args.includes(threadId))) process.exit(2);
+      issue('Repasse de documentação recebido por ' + name);
+      return;
+    }
+    if (prompt.includes('Última entrada do teste de histórico')) {
+      issue('Repasse do teste recebido');
+      return;
+    }
+    if (prompt.includes('Repasse automático da cron')) {
+      if (resumed && !rpc && !args.includes(threadId)) process.exit(2);
+      append('cron-handoff');
+      const failed = /"saida":(?!0\b)\d+/.test(prompt);
+      issue(failed
+        ? 'Falha da cron informada ao usuário por ' + name
+        : 'Continuação automática da cron concluída por ' + name);
+      return;
+    }
+    if (prompt.includes('Repasse automático de subagente(s)')) {
+      if (resumed && !rpc && !args.includes(threadId)) process.exit(2);
+      const failed = /"saida":(?!0\b)\d+/.test(prompt);
+      const empty = prompt.includes('Subagente finalizou sem deixar relatório.');
+      if (failed) {
+        append('handoff-failed');
+        issue('Falha do subagente informada ao usuário por ' + name);
+        return;
+      }
+      if (empty) {
+        append('handoff-empty');
+        issue('Subagente sem relatório informado ao usuário por ' + name);
+        return;
+      }
+      append('handoff');
+      if (prompt.includes('Review result from ') && !prompt.includes('Localize a definição usada no teste') && !prompt.includes('Leia ') && !prompt.includes('Subagente sucesso ')) {
+        issue('Review delivered by ' + name);
+      } else {
+        issue('Continuação automática concluída por ' + name);
+      }
+      return;
+    }
+    append('handoff');
+    issue('Continuação automática concluída por ' + name);
     return;
   }
   const workflowAction = prompt.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
@@ -254,10 +295,6 @@ function run(prompt, resumed, images = []) {
     issue('Última entrada do teste de histórico');
     return;
   }
-  if (prompt.includes('relato externo') && prompt.includes('Última entrada do teste de histórico')) {
-    issue('Repasse do teste recebido');
-    return;
-  }
   if (/^question-test$/m.test(prompt)) {
     const question = {
       id: 'q0',
@@ -342,7 +379,7 @@ function run(prompt, resumed, images = []) {
     };
     return;
   }
-  if (prompt.includes('Verificar padrões da nova sessão') && !/^approval-test /m.test(prompt)) {
+  if (!/^Papel: subagente/m.test(prompt) && prompt.includes('Verificar padrões da nova sessão') && !/^approval-test /m.test(prompt)) {
     issue(`Launch defaults: ${name} ${model} ${effort}`);
     return;
   }
@@ -425,7 +462,13 @@ function run(prompt, resumed, images = []) {
   if (prompt.includes('Skill multi teste A') && prompt.includes('Skill multi teste B')) append(prompt.includes('Papel: subagente') ? 'multi-skills-worker' : 'multi-skills-orchestrator');
   if (prompt.includes('Papel: subagente')) {
     append('worker');
-    if (prompt.includes('Pedido atual:\nTarefa do usuário:\nRevisar a tarefa\n')) {
+    if (prompt.includes('subagent-fail-test')) {
+      if (codex) send({ type: 'turn.failed', error: { message: 'Falha simulada do subagente' } });
+      else send({ type: 'result', is_error: true, result: 'Falha simulada do subagente' });
+      process.exit(2);
+    } else if (prompt.includes('subagent-empty-test')) {
+      issue('');
+    } else if (prompt.includes('Pedido atual:\nTarefa do usuário:\nRevisar a tarefa\n')) {
       if (codex) send({ type: 'item.completed', item: { type: 'command_execution', command: 'echo worker-ready', exit_code: 0 } });
       else send({ type: 'assistant', message: { content: [
         { type: 'tool_use', name: 'Bash', input: { command: 'echo worker-ready' } },
@@ -437,10 +480,6 @@ function run(prompt, resumed, images = []) {
         issue('Review result from ' + name + '\n\n**Revisão concluída**');
       }, 25);
     } else issue('Review result from ' + name);
-  } else if (prompt.includes('relato externo')) {
-    if (!resumed || !args.includes(threadId) || !prompt.includes('Review result from ' + (codex ? 'claude' : 'codex'))) process.exit(2);
-    append('handoff');
-    issue('Review delivered by ' + name);
   } else if (prompt.includes('conversation-link-check')) {
     const file = pathToFileURL(path.resolve('AGENTS.md'));
     const localLink = codex ? file.pathname + ':12:3' : file.href + '#L12-L15';

@@ -107,11 +107,32 @@ function selectedMemory(expected) {
   return projectMemory;
 }
 
+function handoffHistoryForPrompt(session, activeEntry) {
+  return (session.conversation?.history?.() ?? [])
+    .filter(entry => entry.kind === 'handoff' && !entry.delivered && !entry.automatic && entry !== activeEntry);
+}
+
+async function buildHandoffTurnPrompt(session, id, buildRequest, activeEntry) {
+  const currentContext = await memory.getContext(session.contextStorage, session.contextId, { sessionId: id });
+  const currentInstructions = await readProjectInstructions(session.workingDirectory || session.directory);
+  const cavemanMode = session.pty?.state?.().cavemanMode ?? session.cavemanMode ?? DEFAULT_CAVEMAN_MODE;
+  const request = buildRequest();
+  return memory.buildContextPromptWithMeta(currentContext, id, request, {
+    instructions: currentInstructions,
+    limit: 16000,
+    chatTools: true,
+    cavemanMode,
+    syncState: session.promptSync,
+    handoffs: handoffHistoryForPrompt(session, activeEntry),
+  });
+}
+
 function cronHandoffText({ job, exitCode, report, error }) {
   const intro = exitCode === 0
     ? `Cron "${job.name}" concluída (${job.scheduleLabel}).`
     : `Cron "${job.name}" falhou (saída ${exitCode}).`;
-  return [intro, job.task, error, memory.contextExcerpt(report || '')].filter(Boolean).join('\n\n');
+  const body = memory.contextExcerpt(report || '') || (!error ? 'Cron finalizou sem deixar relatório.' : '');
+  return [intro, job.task, error, body].filter(Boolean).join('\n\n');
 }
 
 function summarizeParentConversation(session) {
@@ -168,22 +189,60 @@ const cronScheduler = createCronScheduler({
   deliverReport: async ({ job, run, exitCode, report, error }) => {
     const parent = sessions.get(job.parentId);
     if (!parent?.handoffQueue || parent.exited || parent.stopping || shuttingDown) return;
-    parent.pty.push({
+    if (run.sessionId && parent.handoffQueue.has(run.sessionId)) return;
+    const source = `Cron · ${job.name}`;
+    let emittedText = '';
+    const currentEntry = () => parent.conversation?.history?.().findLast(entry =>
+      entry.kind === 'handoff' && entry.text === emittedText && entry.source === source && !entry.delivered);
+    const accepted = parent.pty.push({
       handoff: true,
       label: `[Repasse da cron · ${job.name}]`,
       message: exitCode === 0
         ? `Cron "${job.name}" concluída.`
         : `Cron "${job.name}" falhou (saída ${exitCode}).`,
-      source: `Cron · ${job.name}`,
-      reportText: () => cronHandoffText({ job, exitCode, report, error }),
+      source,
+      reportText: () => {
+        emittedText = cronHandoffText({ job, exitCode, report, error });
+        return emittedText;
+      },
+      preparePrompt: () => buildHandoffTurnPrompt(
+        parent,
+        job.parentId,
+        () => memory.cronContinuationPrompt({ job, run, exitCode, report, error }),
+        currentEntry(),
+      ),
+      start: async () => {
+        if (sessions.get(job.parentId) !== parent || parent.exited || parent.stopping || shuttingDown) {
+          if (run.sessionId) parent.handoffQueue.delete(run.sessionId);
+          return false;
+        }
+        if (run.sessionId) {
+          await withMemory(parent.contextStorage, () =>
+            memory.saveDelivery(parent.contextStorage, parent.contextId, run.sessionId, 'sending')
+          ).catch(() => {});
+          contextChanged();
+        }
+        return true;
+      },
       finish: async state => {
-        if (!run.sessionId) return;
-        await withMemory(parent.contextStorage, () =>
-          memory.saveDelivery(parent.contextStorage, parent.contextId, run.sessionId, state)
-        ).catch(() => {});
-        contextChanged();
+        try {
+          if (state === 'answered') {
+            const entry = currentEntry();
+            if (entry && parent.conversation?.markDelivered?.(entry)) {
+              await parent.saveOutput?.().catch(() => {});
+            }
+          }
+          if (!run.sessionId) return;
+          await withMemory(parent.contextStorage, () =>
+            memory.saveDelivery(parent.contextStorage, parent.contextId, run.sessionId, state)
+          ).catch(() => {});
+          contextChanged();
+        } finally {
+          if (run.sessionId) parent.handoffQueue.delete(run.sessionId);
+        }
       },
     });
+    if (accepted && run.sessionId) parent.handoffQueue.add(run.sessionId);
   },
   onChange: parentId => emit({ type: 'crons-changed', parentId }),
   onEvent: event => emit({ type: 'cron-event', parentId: event.job.parentId, cronEvent: event }),
@@ -212,16 +271,31 @@ function queueHandoffs(id, session) {
       const started = [];
       const count = group.length;
       const source = count === 1 ? group[0].agent : `${count} subagentes`;
+      let emittedText = '';
+      const currentEntry = () => session.conversation?.history?.().findLast(entry =>
+        entry.kind === 'handoff' && entry.text === emittedText && entry.source === source && !entry.delivered);
       const accepted = session.pty.push({
         handoff: true,
         label: '[Repasse · ' + source + ']',
         message: group.map(report => report.task || 'Tarefa delegada concluída.').join('\n'),
         source,
-        reportText: () => started.map(report => [
-          `${report.agent} (saída ${report.exitCode}) · ${report.task || 'Tarefa delegada'}`,
-          memory.contextExcerpt(report.result || ''),
-          report.reportPath,
-        ].filter(Boolean).join('\n\n')).join('\n\n---\n\n'),
+        reportText: () => {
+          emittedText = started.map(report => {
+            const body = memory.contextExcerpt(report.result || '') || 'Subagente finalizou sem deixar relatório.';
+            return [
+              `${report.agent} (saída ${report.exitCode}) · ${report.task || 'Tarefa delegada'}`,
+              body,
+              report.reportPath,
+            ].filter(Boolean).join('\n\n');
+          }).join('\n\n---\n\n');
+          return emittedText;
+        },
+        preparePrompt: () => buildHandoffTurnPrompt(
+          session,
+          id,
+          () => memory.handoffContinuationPrompt(started),
+          currentEntry(),
+        ),
         start: () => withMemory(session.contextStorage, async () => {
           for (const report of group) {
             if (!deletingSessions.has(report.id)
@@ -233,6 +307,12 @@ function queueHandoffs(id, session) {
         }),
         finish: async state => {
           try {
+            if (state === 'answered') {
+              const entry = currentEntry();
+              if (entry && session.conversation?.markDelivered?.(entry)) {
+                await session.saveOutput?.().catch(() => {});
+              }
+            }
             await withMemory(session.contextStorage, async () => {
               for (const report of started) await memory.saveDelivery(session.contextStorage, session.contextId, report.id, state);
             });
@@ -801,6 +881,8 @@ async function startSession(options, directory, contextStorage, restore, workflo
     id, canvasId, canvasRole, agent: driver.displayName, driver: driver.id, mode, task: task || previousTask || '',
     ...configuration, usage, title, customTitle,
     integrated, workflowChild: workflowChild ? true : undefined,
+    workflowManaged: options.workflowManaged ? true : undefined,
+    cronManaged: options.cronManaged ? true : undefined,
     subagentScope: options.subagentScope,
     worktree: sessionWorktree,
     nativeId: nativeResume ? savedIdentity : integrated ? undefined : newIdentity, parentId: parentRecord?.id,
@@ -812,7 +894,8 @@ async function startSession(options, directory, contextStorage, restore, workflo
   activeMemoryRuns.set(id, { storage: contextStorage, contextId: context.id, directory, rename: run.rename });
   const complete = async (code, report) => {
     try {
-      await run.finish(code, report, Boolean(record?.interrupted) && (!background || code !== 0));
+      const wasInterrupted = Boolean(record?.interrupted) && (!background || code !== 0);
+      await run.finish(code, report, wasInterrupted);
       if (record && report?.length > 1200) record.reportPath = run.reportPath;
       if (background) await run.taskUsage({ id: options.taskId ?? workflowChild?.taskId ?? restore?.previous.taskId ?? id,
         kind: 'turn', role: workflowChild?.role ?? taskRole ?? 'subagent', step: workflowChild?.step, iteration: workflowChild?.iteration,
@@ -820,7 +903,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
         total: record?.usage?.current ?? record?.usage?.total, tokens: record?.usage?.breakdown,
         exitCode: code, interrupted: Boolean(record?.interrupted), at: new Date().toISOString() })
         .catch(error => console.warn('Task usage:', error.message));
-      if (background && !workflowChild && !options.workflowManaged && !options.cronManaged && code === 0 && report?.trim() && parent?.handoffQueue) {
+      if (background && !workflowChild && !options.workflowManaged && !options.cronManaged && !wasInterrupted && parent?.handoffQueue) {
         scheduleHandoffs(parentRecord.id, parent);
       }
     } catch (error) {
@@ -1165,6 +1248,7 @@ ipcMain.on('session:resize', (_, id, cols, rows) => {
 });
 function stopSession(session) {
   if (!session || session.exited) return;
+  if (session.mode === 'background-subagent') session.interrupted = true;
   if (!session.stopping) {
     session.subagentQueue?.abort(new Error('O orquestrador está sendo encerrado.'));
     session.stopping = new Promise((resolve, reject) => {

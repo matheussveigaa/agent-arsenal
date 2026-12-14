@@ -235,6 +235,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       events.emit('state');
       let result = { exitCode: 125, report: '' };
       let dispatched = false;
+      let failed = false;
       const batch = activeWorkflow?.pending && workflowBatch(activeWorkflow);
       const mainStep = batch && batch.find(step => step.execution !== 'subagent');
       let childResults = [];
@@ -293,15 +294,14 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         if (handoff) {
           if (interrupted || closing) {
             await finish?.('pending');
-          } else {
-            const report = turn.reportText();
-            events.emit('activity', { kind: 'handoff', text: report, source });
-            priorTurns.push({ kind: 'handoff', text: report, source });
-            if (priorTurns.length > 12) priorTurns.shift();
-            await persistHandoff();
-            await finish?.('answered');
+            if (closing) break;
+            continue;
           }
-          continue;
+          const report = turn.reportText();
+          events.emit('activity', { kind: 'handoff', text: report, source });
+          priorTurns.push({ kind: 'handoff', text: report, source });
+          if (priorTurns.length > 12) priorTurns.shift();
+          await persistHandoff();
         }
         if (onPlanReviewReady && activeWorkflow && activeWorkflow.openspecBaseline === undefined
           && activeWorkflow.steps.some(step => step.kind === 'plan-review' && (step.planSource ?? 'openspec') === 'openspec')) {
@@ -451,7 +451,11 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
                 },
               } : {}),
             });
-            if (closing || interrupted) continue;
+            if (closing || interrupted) {
+              if (finish) await finish('pending');
+              if (closing) break;
+              continue;
+            }
           }
           const antigravity = turnDriver.id === 'antigravity';
           const adapter = approvalAdapter(turnDriver.id, { args: configured, cwd, configuration: settings,
@@ -485,13 +489,13 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             }
           });
           worker.onLimits((windows, replace) => { if (!target) events.emit('limits', windows, replace); });
-          events.emit('data', '\r\n' + (change ? '[Transferindo contexto para a nova sessão]' : label) + '\r\n');
+          events.emit('data', '\r\n' + (change ? '[Transferindo contexto para a nova sessão]' : (label || '[Repasse]')) + '\r\n');
           if (activeWorkflow && !batch) {
             if (turn.initial && (message || images?.length)) {
               events.emit('activity', { kind: 'user', text: message, images });
             }
             workflowNotice(activeWorkflow, turn.continuation ? `Início após ${activeWorkflow.event}` : 'Etapa iniciada');
-          } else if (!activeWorkflow && !change) {
+          } else if (!activeWorkflow && !change && !handoff) {
             events.emit('activity', { kind: 'user', text: message, images });
             if (skills?.length) activity('notice', 'Skills aplicadas · ' + skills.map(skill => skill.name).join(', '));
           }
@@ -523,11 +527,11 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           } finally {
             clearTimeout(timeout);
           }
-          if (saveTaskUsage) await recordTask({ id: activeWorkflow?.id ?? turn.id, kind: 'turn', role: change ? 'transfer' : 'orchestrator',
+          if (saveTaskUsage) await recordTask({ id: activeWorkflow?.id ?? turn.id, kind: 'turn', role: handoff ? 'handoff' : change ? 'transfer' : 'orchestrator',
             provider: turnDriver.id, step: mainStep?.id ?? activeWorkflow?.stepId, iteration: activeWorkflow?.iteration, model: effective.model ?? settings.model,
             effort: effective.effort ?? settings.effort, total: measured?.current, tokens: measured?.breakdown,
             exitCode: result.exitCode, interrupted: mainInterrupted });
-          if (prepared && nativeId && result.exitCode === 0 && !mainInterrupted) prepared.commit();
+          if (prepared && nativeId && result.exitCode === 0 && !mainInterrupted) prepared.commit?.();
           if (mainStep && result.exitCode === 0 && !mainInterrupted) activity('notice', `${activeWorkflow.name} · ${mainStep.name} · Turno concluído`);
           if (change) {
             if (interrupted || closing) throw new Error('Transferência de contexto interrompida.');
@@ -562,6 +566,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           }
         }
       } catch (error) {
+        failed = true;
         change?.reject(error);
         events.emit('data', '\r\n[Falha ao iniciar o turno: ' + error.message + ']\r\n');
         activity('error', 'Falha ao iniciar o turno. ' + error.message);
@@ -678,11 +683,16 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           activity('error', 'Falha ao salvar o resultado do workflow. ' + error.message);
         }
       }
-      if (finish) await finish(!interrupted && result.exitCode === 0 && result.report ? 'answered' : 'failed')
-        .catch(error => {
-          events.emit('data', '\r\n[Falha ao registrar o repasse: ' + error.message + ']\r\n');
-          activity('error', 'Falha ao registrar o repasse. ' + error.message);
-        });
+      if (finish) {
+        const deliveryState = (closing || interrupted || mainInterrupted)
+          ? 'pending'
+          : (!failed && result.exitCode === 0 ? 'answered' : 'failed');
+        await Promise.resolve().then(() => finish(deliveryState))
+          .catch(error => {
+            events.emit('data', '\r\n[Falha ao registrar o repasse: ' + error.message + ']\r\n');
+            activity('error', 'Falha ao registrar o repasse. ' + error.message);
+          });
+      }
     }
     running = false;
     turnAbort = undefined;
