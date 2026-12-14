@@ -17,6 +17,27 @@ const instance = randomUUID();
 const root = project => path.join(project, 'contexts');
 const base = (project, id) => path.join(root(project), id);
 const projectNotes = project => path.join(project, 'project-context.md');
+const sessionCheckpointsDir = (project, id, agentId) => {
+  if (!contextId.test(id)) throw new Error('Contexto inválido.');
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  return path.join(base(project, id), 'sessions', agentId + '.checkpoints');
+};
+
+function normalizePendingRestoreNotice(notice) {
+  if (!notice || typeof notice !== 'object') return undefined;
+  if (typeof notice.targetCheckpointId !== 'string' || !notice.targetCheckpointId) return undefined;
+  return {
+    restoredAt: typeof notice.restoredAt === 'string' ? notice.restoredAt : new Date().toISOString(),
+    targetCheckpointId: notice.targetCheckpointId,
+    ...(typeof notice.preRestoreCheckpointId === 'string' && notice.preRestoreCheckpointId
+      ? { preRestoreCheckpointId: notice.preRestoreCheckpointId } : {}),
+    ...(typeof notice.targetLabel === 'string' && notice.targetLabel ? { targetLabel: notice.targetLabel.slice(0, 180) } : {}),
+    ...(notice.targetPhase === 'before' || notice.targetPhase === 'after' || notice.targetPhase === 'pre-restore'
+      ? { targetPhase: notice.targetPhase } : {}),
+    appliedCount: Number.isInteger(notice.appliedCount) ? notice.appliedCount : 0,
+    ...(Array.isArray(notice.appliedPaths) ? { appliedPaths: notice.appliedPaths.filter(p => typeof p === 'string').slice(0, 50) } : {}),
+  };
+}
 const opened = new Map();
 const fileOperations = new Map();
 const windowsRenameRetries = [20, 40, 80, 160, 250, 350, 500, 750];
@@ -287,6 +308,7 @@ async function getContext(project, id, scope) {
             repoRoot: typeof entry.worktree.repoRoot === 'string' ? entry.worktree.repoRoot : undefined,
           }
           : undefined,
+        pendingRestoreNotice: normalizePendingRestoreNotice(entry.pendingRestoreNotice),
       });
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
@@ -547,6 +569,12 @@ async function startRun(project, id, run) {
       await write(file, JSON.stringify(next, null, 2));
       entry.effective = effective;
     }),
+    pendingRestoreNotice: notice => serialize(async () => {
+      const clean = normalizePendingRestoreNotice(notice);
+      if (clean) entry.pendingRestoreNotice = clean;
+      else delete entry.pendingRestoreNotice;
+      await write(file, JSON.stringify(entry, null, 2));
+    }),
     finish: (exitCode, result = '', interrupted = false) => serialize(async () => {
       if (result.length > 1200) {
         await write(reportFile, archiveOutput(result));
@@ -570,6 +598,29 @@ async function readConversation(project, id, agentId) {
   if (!raw) return [];
   const entries = JSON.parse(raw);
   return Array.isArray(entries) ? entries : [];
+}
+
+async function saveConversation(project, id, agentId, entries) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(directory)) await ensureDirectory(directory);
+  const file = path.join(directory, agentId + '.chat.json');
+  await write(file, JSON.stringify(Array.isArray(entries) ? entries : []));
+}
+
+async function savePendingRestoreNotice(project, id, agentId, notice) {
+  const record = await readAgentRecord(project, id, agentId);
+  const file = path.join(base(project, id), 'sessions', agentId + '.json');
+  const clean = normalizePendingRestoreNotice(notice);
+  const next = { ...record };
+  if (clean) next.pendingRestoreNotice = clean;
+  else delete next.pendingRestoreNotice;
+  await write(file, JSON.stringify(next, null, 2));
+}
+
+async function consumePendingRestoreNotice(project, id, agentId) {
+  await savePendingRestoreNotice(project, id, agentId, null);
 }
 
 async function readWorkflow(project, id, agentId) {
@@ -630,6 +681,8 @@ async function deleteAgent(project, id, agentId) {
     await withFileAccess(file, () => fs.rm(file, { force: true }));
   }
   if (!hasSessions) return;
+  const checkpoints = path.join(sessions, agentId + '.checkpoints');
+  await fs.rm(checkpoints, { recursive: true, force: true });
   // Remove the record last so a partial failure leaves the session available for retry.
   for (const extension of ['.log', '.report.txt', '.usage.jsonl', '.chat.json', '.workflow.json', '.plan-review.json', '.json']) {
     const file = path.join(sessions, agentId + extension);
@@ -755,6 +808,20 @@ function resetPromptSyncState(state) {
   state.cavemanMode = '';
 }
 
+function formatPendingRestoreNotice(notice) {
+  if (!notice) return '';
+  const target = notice.targetPhase === 'before'
+    ? 'antes da mensagem'
+    : notice.targetPhase === 'after'
+      ? 'após a resposta'
+      : 'para o ponto selecionado';
+  const label = notice.targetLabel ? ` ("${notice.targetLabel}")` : '';
+  const paths = Array.isArray(notice.appliedPaths) && notice.appliedPaths.length
+    ? ` Arquivos alterados na restauração: ${notice.appliedPaths.slice(0, 12).join(', ')}${notice.appliedPaths.length > 12 ? ` (+${notice.appliedPaths.length - 12})` : ''}.`
+    : '';
+  return `Aviso de restauração de arquivos (${notice.restoredAt} · alvo ${notice.targetCheckpointId}): os arquivos da pasta de trabalho foram restaurados para o estado ${target}${label}.${paths} Confira o estado atual dos arquivos no disco antes de prosseguir ou assumir alterações anteriores.`;
+}
+
 function buildContextPromptWithMeta(context, id, task, {
   includeSummary = true,
   includeParentTask = true,
@@ -780,7 +847,9 @@ function buildContextPromptWithMeta(context, id, task, {
     .slice(-3).map(({ source, text }) => ({
       origem: source, resultado: contextExcerpt(text, 1100),
     }));
+  const restoreNoticeText = formatPendingRestoreNotice(own?.pendingRestoreNotice);
   const sections = includeSummary ? [
+    ['restoreNotice', restoreNoticeText],
     ['own', own?.handoff && 'Memória desta sessão:\n' + own.handoff.slice(0, 1500)],
     ['notes', context.projectNotes && 'Resumo do projeto:\n' + context.projectNotes.slice(0, parent ? 500 : 1000)],
     ['parentTask', includeParentTask && (orchestrator?.task || parent?.task) && 'Tarefa do orquestrador:\n' + (orchestrator?.task || parent.task).slice(0, 300)],
@@ -858,4 +927,4 @@ function buildContextPrompt(context, id, task, options = {}) {
   return prompt;
 }
 
-module.exports = { openProjectStorage, listContexts, getContext, listChildSessionUsage, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, renameAgent, readAgent, readAgentRecord, readConversation, readWorkflow, readPlanReview, savePlanReview, archiveOutput, contextExcerpt, handoffPrompt, handoffContinuationPrompt, cronContinuationPrompt, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };
+module.exports = { openProjectStorage, listContexts, getContext, listChildSessionUsage, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, renameAgent, readAgent, readAgentRecord, readConversation, saveConversation, sessionCheckpointsDir, savePendingRestoreNotice, consumePendingRestoreNotice, readWorkflow, readPlanReview, savePlanReview, archiveOutput, contextExcerpt, handoffPrompt, handoffContinuationPrompt, cronContinuationPrompt, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };

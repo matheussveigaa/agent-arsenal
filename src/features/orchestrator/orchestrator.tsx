@@ -2,7 +2,7 @@ import { DisclosureSection, StatusBadge } from '../../shared/ui/patterns';
 import { ModelFields, ProviderActivityIcon, ProviderIcon } from '../../shared/ui/providers';
 import { EmptyState, ErrorAlert, LoadingState, TextInput } from '../../shared/ui/ui';
 import { Children, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, ClipboardCheck, Clock, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, Terminal, X, Zap } from 'lucide-react';
+import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, ClipboardCheck, Clock, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, RotateCcw, Terminal, X, Zap } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
@@ -15,8 +15,9 @@ import { levelLabels, type HarnessModel, type SessionModel } from './session-mod
 import type { WorkspaceEntry } from '../code-viewer/code-viewer';
 import imageLimits from '../../../shared/limits.json';
 import providerMetadata from '../../../shared/providers.json';
-import type { CavemanMode, CodeFileTarget, PlanReview } from '../../../shared/ipc';
+import type { CavemanMode, CodeFileTarget, PlanReview, TurnCheckpointSummary } from '../../../shared/ipc';
 import './orchestrator.css';
+import { RestoreCheckpointModal, type RestoreCheckpointTarget } from './restore-checkpoint-modal';
 import { WorkflowStatus, type Workflow, type WorkflowRun } from '../workflows/workflows';
 import { looksLikePlanMarkdown, PlanReviewBanner } from '../plan-review/plan-review';
 
@@ -35,6 +36,7 @@ type ConversationPage = { entries: Entry[]; before?: number };
 export type Conversation = ConversationPage & { running: boolean; queued: number; configuration?: SessionModel;
   workflow?: WorkflowRun;
   planReview?: PlanReview | null;
+  checkpoints?: TurnCheckpointSummary[];
   usage?: TokenUsage; limits?: ProviderLimit[];
   effective?: SessionModel; changingModel?: boolean; changingProvider?: boolean; autonomous?: boolean; cavemanMode?: CavemanMode; approvals?: Approval[]; questions?: Question[]; preview?: ConversationPreview;
   pendingMessages?: { id: string; message: string; imageCount?: number }[] };
@@ -264,11 +266,26 @@ const UserMessageText = memo(function UserMessageText({
   );
 });
 
-const Message = memo(function Message({ entry, agent, project, prepareHandoff, onOpenCodeFile, onReviewMessage }: {
+const Message = memo(function Message({ entry, agent, project, prepareHandoff, onOpenCodeFile, onReviewMessage, canRestore, restoreDisabled, onRestoreCheckpoint }: {
   entry: Entry; agent: string; project: string; prepareHandoff(text: string): void;
   onOpenCodeFile?: (target: CodeFileTarget) => void; onReviewMessage?: (text: string) => void;
+  canRestore?: boolean; restoreDisabled?: boolean; onRestoreCheckpoint?: (entry: Entry) => void;
 }) {
   if (entry.kind === 'error' || entry.kind === 'notice') {
+    if (entry.kind === 'notice' && canRestore && entry.checkpointId && onRestoreCheckpoint) {
+      return <div className="conversation-notice-row">
+        <p className={'conversation-note ' + entry.kind}>{entry.text}</p>
+        <button
+          className="context-action conversation-restore-btn"
+          type="button"
+          disabled={restoreDisabled}
+          title={restoreDisabled ? 'Aguarde o turno atual terminar para restaurar' : 'Desfazer restauração e voltar ao estado anterior'}
+          onClick={() => onRestoreCheckpoint(entry)}
+        >
+          <RotateCcw size={13} aria-hidden="true"/> Desfazer restauração
+        </button>
+      </div>;
+    }
     return <p className={'conversation-note ' + entry.kind}>{entry.text}</p>;
   }
   if (entry.kind === 'handoff') {
@@ -286,11 +303,31 @@ const Message = memo(function Message({ entry, agent, project, prepareHandoff, o
         {entry.images.map((url, index) => imageLimits.types.some(type => url.startsWith(`data:${type};base64,`))
           && <img key={index} src={url} alt={`Imagem anexada ${index + 1}`}/>)}
       </div> : null}
+      {canRestore && entry.checkpointId && onRestoreCheckpoint && <div className="ui-actions conversation-message-actions">
+        <button
+          className="context-action conversation-restore-btn"
+          type="button"
+          disabled={restoreDisabled}
+          title={restoreDisabled ? 'Aguarde o turno atual terminar para restaurar' : 'Restaurar arquivos para antes desta mensagem'}
+          onClick={() => onRestoreCheckpoint(entry)}
+        >
+          <RotateCcw size={13} aria-hidden="true"/> Restaurar antes
+        </button>
+      </div>}
     </> : <ConversationMarkdown text={entry.text} project={project} onOpenCodeFile={onOpenCodeFile}/>}
-    {entry.kind === 'assistant' && <div className="ui-actions" style={{ marginTop: 6 }}>
+    {entry.kind === 'assistant' && <div className="ui-actions conversation-message-actions">
       <button className="context-action" type="button" onClick={() => prepareHandoff(entry.text)}>
         Usar como repasse
       </button>
+      {canRestore && entry.checkpointId && entry.checkpointPhase === 'after' && onRestoreCheckpoint && <button
+        className="context-action conversation-restore-btn"
+        type="button"
+        disabled={restoreDisabled}
+        title={restoreDisabled ? 'Aguarde o turno atual terminar para restaurar' : 'Restaurar arquivos para o estado após esta resposta'}
+        onClick={() => onRestoreCheckpoint(entry)}
+      >
+        <RotateCcw size={13} aria-hidden="true"/> Restaurar após
+      </button>}
       {onReviewMessage && <button
         className={`conversation-entry-plan-btn${isPlanLike ? ' is-highlighted' : ''}`}
         type="button"
@@ -530,9 +567,14 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const [historyPage, setHistoryPage] = useState<ConversationPage & { cursors: number[] }>();
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState('');
+  const [restoreTarget, setRestoreTarget] = useState<RestoreCheckpointTarget | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const autoScrolling = useRef(false);
   const live = useConversationPreview(session.id, conversation?.preview);
+  const availableCheckpoints = useMemo(
+    () => new Set((conversation?.checkpoints ?? []).map(checkpoint => checkpoint.id)),
+    [conversation?.checkpoints],
+  );
 
   useLayoutEffect(() => {
     if (historyPage && scroll.current) scroll.current.scrollTop = 0;
@@ -672,7 +714,17 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
         {activity.map(group => group.tools
           ? <ActivityGroup key={group.key} entries={group.items} project={session.project} onOpenCodeFile={onOpenCodeFile}/>
           : <Message key={group.key} entry={group.items[0]} agent={session.name} project={session.project}
-            prepareHandoff={prepareHandoff} onOpenCodeFile={onOpenCodeFile} onReviewMessage={!background && !session.archived ? onReviewMessage : undefined}/>)}
+            prepareHandoff={prepareHandoff} onOpenCodeFile={onOpenCodeFile} onReviewMessage={!background && !session.archived ? onReviewMessage : undefined}
+            canRestore={Boolean(!background && group.items[0].checkpointId && (!conversation?.checkpoints || availableCheckpoints.has(group.items[0].checkpointId)))}
+            restoreDisabled={Boolean(conversation?.running)}
+            onRestoreCheckpoint={entry => {
+              if (!entry.checkpointId) return;
+              setRestoreTarget({
+                checkpointId: entry.checkpointId,
+                phase: entry.checkpointPhase ?? (entry.kind === 'assistant' ? 'after' : entry.kind === 'notice' ? 'pre-restore' : 'before'),
+                label: entry.text.trim().slice(0, 80) || undefined,
+              });
+            }}/>)}
         {!historyPage && live?.drafts.map(({ id, text }) => <article className="conversation-message assistant streaming" key={id}
           aria-label="Resposta em andamento"><span className="conversation-author">{session.name}</span>
           <p>{text}</p></article>)}
@@ -719,6 +771,16 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       </div>
       {!hasComposer && <ConversationModel key={session.driver} session={session} conversation={conversation} openPanel={panel === 'model'} closePanel={closePanel}/>}
     </div>
+    {restoreTarget && (
+      <RestoreCheckpointModal
+        project={session.project}
+        contextId={session.contextId}
+        sessionId={session.id}
+        target={restoreTarget}
+        host={host}
+        onClose={() => setRestoreTarget(null)}
+      />
+    )}
   </section>;
 }
 

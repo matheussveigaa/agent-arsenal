@@ -1,0 +1,200 @@
+.restore-checkpoint-modal .ui-modal-body {
+  gap: var(--space-3);
+}
+
+.restore-checkpoint-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  font-size: var(--font-control);
+  color: var(--text-secondary);
+}
+
+.restore-checkpoint-badge {
+  padding: 2px 8px;
+  border: 1px solid var(--border-muted-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: var(--font-meta);
+  font-weight: 600;
+}
+
+.restore-checkpoint-time {
+  color: var(--text-muted);
+  font-size: var(--font-meta);
+}
+
+.restore-checkpoint-cwd {
+  min-width: 0;
+  flex: 1 1 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-family: 'Cascadia Code', Consolas, monospace;
+  font-size: var(--font-meta);
+  color: var(--text-muted);
+}
+
+.restore-checkpoint-notice-line {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.restore-checkpoint-conflict-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--status-warning-border);
+  border-radius: var(--radius-md);
+  background: var(--status-warning-bg);
+  color: var(--status-attention);
+  font-size: var(--font-control);
+}
+
+.restore-checkpoint-conflict-alert > svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.restore-checkpoint-conflict-alert strong {
+  display: block;
+  color: var(--text-primary);
+  margin-bottom: 2px;
+}
+
+.restore-checkpoint-conflict-alert p {
+  color: var(--text-secondary);
+  font-size: var(--font-control);
+}
+
+.restore-checkpoint-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.restore-checkpoint-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-control);
+  color: var(--text-secondary);
+}
+
+.restore-checkpoint-files {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.restore-file-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+}
+
+.restore-file-row.has-conflict {
+  border-color: var(--status-warning-border);
+}
+
+.restore-file-select {
+  display: flex;
+  align-items: center;
+  padding: 7px 2px 7px 6px;
+  flex: none;
+}
+
+.restore-file-select input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.restore-file-details {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.restore-file-details > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  padding: 6px 8px 6px 2px;
+  cursor: pointer;
+  font-size: var(--font-control);
+  color: var(--text-primary);
+  list-style: none;
+}
+
+.restore-file-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.restore-file-details > summary:hover {
+  color: var(--text-accent);
+}
+
+.restore-file-details > summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.restore-file-details[open] > summary > .activity-chevron {
+  transform: rotate(90deg);
+}
+
+.restore-file-badge {
+  padding: 1px 7px;
+  border: 1px solid var(--border-muted-strong);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  font-size: var(--font-meta);
+  font-weight: 600;
+}
+
+.restore-file-diff {
+  margin-top: var(--space-1);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.restore-checkpoint-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+}
+
+.restore-checkpoint-selection-summary {
+  font-size: var(--font-control);
+  color: var(--text-secondary);
+}
+
+@media (max-width: 640px) {
+  .restore-checkpoint-cwd {
+    text-align: left;
+  }
+}

@@ -76,7 +76,7 @@ Os números preservam a prioridade de produto da análise inicial. Impacto e com
 
 ### Onda 1 — recuperar e continuar o trabalho
 
-- [ ] **R01 · Restauração por mensagem.** Registrar o estado dos arquivos antes de cada turno e mostrar o diff antes de restaurar. Separar o histórico do código do progresso já salvo do workflow. Aceite — restaurar criação, edição e exclusão após reiniciar o app, preservar alterações anteriores à tarefa, detectar edições posteriores do usuário e permitir cancelar sem perder arquivos. Não alterar o histórico Git da branch.
+- [x] **R01 · Restauração por mensagem.** Registrar o estado dos arquivos antes de cada turno e mostrar o diff antes de restaurar. Separar o histórico do código do progresso já salvo do workflow. Aceite — restaurar criação, edição e exclusão após reiniciar o app, preservar alterações anteriores à tarefa, detectar edições posteriores do usuário e permitir cancelar sem perder arquivos. Não alterar o histórico Git da branch.
 - [ ] **R02 · Limites de uso.** Oferecer políticas explícitas por projeto para pausar, aguardar renovação ou transferir para outro provedor autorizado. Aceite — simular limite no meio da tarefa, preservar fila, anexos e repasses, explicar a decisão e retomar uma única vez. Sem alternativa, horário confiável ou consentimento para transferir dados, pausar. Impedir trocas em ciclo e repetição de ações externas de resultado incerto.
 
 ### Onda 2 — planejar e acompanhar
