@@ -107,6 +107,101 @@ test('parseSha256Sums, parseElectronBuilderYmlChecksum e verifyDownloadedChecksu
   );
 });
 
+test('consulta autenticada pelo gh tem prioridade e seleciona os instaladores do Windows e Linux', async () => {
+  for (const [platform, extension] of [['win32', 'exe'], ['linux', 'run']]) {
+    const installer = `Agent Arsenal Setup 0.6.0.${extension}`;
+    const release = {
+      tag_name: 'v0.6.0',
+      assets: [{ name: installer, browser_download_url: `https://github.com/example/arsenal/releases/download/v0.6.0/setup.${extension}` }],
+    };
+    const updater = createUpdaterService({
+      currentVersion: '0.5.63',
+      userDataDir: os.tmpdir(),
+      platform,
+      env: { ARSENAL_UPDATE_REPO: 'example/arsenal' },
+      execGh: async (command, args, options) => {
+        assert.equal(command, 'gh');
+        assert.deepEqual(args, [
+          'api', '--hostname', 'github.com', '--include', '--header', 'Accept: application/vnd.github+json',
+          'repos/example/arsenal/releases/latest',
+        ]);
+        assert.equal(options.env.GH_PROMPT_DISABLED, '1');
+        assert.equal(options.windowsHide, true);
+        return { stdout: `HTTP/2.0 200 OK\nContent-Type: application/json\r\n\r\n${JSON.stringify(release)}` };
+      },
+      fetchImpl: async () => assert.fail('A consulta autenticada dispensa a consulta pública'),
+    });
+    const state = await updater.checkForUpdates({ manual: true });
+    assert.equal(state.status, 'available', state.error);
+    assert.equal(state.availableVersion, '0.6.0');
+    assert.equal(state.asset.name, installer);
+  }
+});
+
+test('consulta pública cobre gh ausente, sem login e com credenciais rejeitadas', async t => {
+  for (const [name, failure] of [
+    ['ausente', { code: 'ENOENT' }],
+    ['sem login', { code: 4, stderr: 'gh auth login' }],
+    ['credenciais rejeitadas', { code: 1, stdout: 'HTTP/2.0 401 Unauthorized\r\n\r\n{}' }],
+  ]) {
+    await t.test(name, async () => {
+      const calls = [];
+      const updater = createUpdaterService({
+        currentVersion: '0.5.63',
+        userDataDir: os.tmpdir(),
+        env: { ARSENAL_UPDATE_REPO: 'example/arsenal' },
+        execGh: async () => {
+          calls.push('gh');
+          throw Object.assign(new Error(), failure);
+        },
+        fetchImpl: async (url, options) => {
+          calls.push('fetch');
+          assert.equal(url, 'https://api.github.com/repos/example/arsenal/releases/latest');
+          assert.equal(new Headers(options.headers).has('Authorization'), false);
+          return Response.json({ tag_name: 'v0.6.0' });
+        },
+      });
+      const state = await updater.checkForUpdates({ manual: true });
+      assert.equal(state.availableVersion, '0.6.0', state.error);
+      assert.deepEqual(calls, ['gh', 'fetch']);
+    });
+  }
+});
+
+test('respostas HTTP 404 e 403 do gh preservam o resultado da consulta', async () => {
+  for (const [status, expected] of [[404, 'up-to-date'], [403, 'error']]) {
+    const updater = createUpdaterService({
+      userDataDir: os.tmpdir(),
+      env: {},
+      execGh: async () => {
+        throw Object.assign(new Error(), { code: 1, stdout: `HTTP/2.0 ${status}\n\n{}` });
+      },
+      fetchImpl: async () => assert.fail('A resposta autenticada deve ser usada'),
+    });
+    const state = await updater.checkForUpdates({ manual: true });
+    assert.equal(state.status, expected);
+    if (status === 403) assert.match(state.error, /HTTP 403/);
+  }
+});
+
+test('feed personalizado usa o transporte HTTP direto', async () => {
+  let ghCalls = 0;
+  const updater = createUpdaterService({
+    userDataDir: os.tmpdir(),
+    env: { ARSENAL_UPDATE_FEED_URL: 'https://example.com/releases/latest' },
+    execGh: async () => {
+      ghCalls += 1;
+    },
+    fetchImpl: async url => {
+      assert.equal(url, 'https://example.com/releases/latest');
+      return Response.json({ tag_name: 'v0.6.0' });
+    },
+  });
+  const state = await updater.checkForUpdates({ manual: true });
+  assert.equal(state.availableVersion, '0.6.0', state.error);
+  assert.equal(ghCalls, 0);
+});
+
 test('fluxo completo Windows: check -> download (SHA-256) -> install (/S --force-run + quit)', async t => {
   const dir = tmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
