@@ -1,5 +1,7 @@
 # Agent Arsenal Desktop
 
+[Análise competitiva e plano de implementação](docs/agent-arsenal-roadmap.md) · Diferenciais atuais, propostas, dependências e critérios de aceite.
+
 Aplicação desktop local para iniciar sessões de Claude Code, Codex e Antigravity em um PTY, acompanhar terminais, consultar mudanças OpenSpec e descobrir skills por projeto, usuário e catálogo interno.
 
 ## Executar
@@ -40,7 +42,7 @@ Escolha uma skill no formulário **Inicie um agente** ou use **Skills → Usar e
 
 No editor de **Workflows**, selecione **Subagente** em **Executar como** para abrir uma sessão vinculada ao orquestrador. O seletor **Provedor** exibe os CLIs detectados na máquina e permite editar o modelo e o esforço de cada um na mesma etapa. Durante a execução, o subagente usa o provedor do orquestrador e herda os valores dos campos que ficarem vazios.
 
-Em uma conexão, use **Subagentes em paralelo** para disparar outras etapas junto com o destino principal. Se as ramificações apontarem para uma mesma etapa, ela roda uma vez depois que os caminhos ativos chegarem a ela. Os subagentes compartilham a pasta do projeto. Ao configurar etapas paralelas que alteram arquivos, atribua arquivos diferentes a cada uma.
+Em uma conexão, use **Subagentes em paralelo** para disparar outras etapas junto com o destino principal. Se as ramificações apontarem para uma mesma etapa, ela roda uma vez depois que os caminhos ativos chegarem a ela. Em projetos Git, é possível habilitar uma worktree isolada por etapa de subagente. Quando as etapas compartilharem a pasta do projeto, atribua arquivos diferentes a cada uma.
 
 Skills do projeto em `.arsenal/skills` têm prioridade sobre as do usuário em `~/.agent-arsenal/skills` e sobre o catálogo interno. Um `SKILL.md` usa o corpo Markdown como instruções. Um YAML pode fornecer o texto em `instructions` ou `prompt`. A biblioteca monitora alterações nesses arquivos.
 
