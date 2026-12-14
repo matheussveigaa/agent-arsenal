@@ -526,6 +526,14 @@
 .conversation-markdown a { color: var(--text-accent); text-decoration: underline; }
 .conversation-markdown table { display: block; overflow-x: auto; border-collapse: collapse; }
 .conversation-markdown :is(th, td) { padding: 4px 8px; border: 1px solid var(--border-strong); }
+.conversation-markdown.compact { font-size: inherit; line-height: 1.32; }
+.conversation-markdown.compact :is(h1, h2, h3, h4) { font-size: 1em; margin: 3px 0 2px; font-weight: 600; color: var(--text-primary); }
+.conversation-markdown.compact :is(p, ol, ul, table, blockquote, pre) + * { margin-top: 3px; }
+.conversation-markdown.compact :is(ol, ul) { padding-left: 1.15em; }
+.conversation-markdown.compact strong { color: var(--text-primary); font-weight: 600; }
+.conversation-markdown.compact code { font-size: .88em; padding: 0 4px; }
+.conversation-markdown.compact pre { max-height: 5.5em; overflow: hidden; padding: 4px 8px; font-size: .86em; border-color: var(--border-subtle); }
+.conversation-markdown.compact blockquote { padding-left: 8px; }
 .conversation-handoff {
   display: flex;
   align-items: flex-start;

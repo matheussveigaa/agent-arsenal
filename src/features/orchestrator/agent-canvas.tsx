@@ -1,5 +1,8 @@
 import { Button, EmptyState, InlineNotice, LoadingState } from '../../shared/ui/ui';
-import { Bell, Ellipsis, Expand, Shrink, Workflow, Undo2, MessageCircle, Maximize, Minus, Network, Plus } from 'lucide-react';
+import {
+  AlertCircle, Bell, Bot, Coins, Ellipsis, Expand, GitFork, Info, Maximize, MessageCircle, Minus, Network, Plus,
+  Shrink, Sparkles, Terminal, Undo2, User, Workflow,
+} from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { CanvasSidebar } from './canvas-sidebar';
@@ -11,11 +14,13 @@ import {
 import { ArchivedOutput, DeleteSessionButton, isSessionRunning, SessionProviderIcon, sessionTitle, type AgentSession, type SessionGroup } from './agents';
 import {
   arrangeAreaSessions, arrangeCanvas, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasLinks, canvasSessions, centerCanvas,
-  canvasHasChat, canvasId, canvasStatus, centerCanvasAtZoom, placeCanvasNode, prepareCanvasNodes, readCanvasLayout,
+  canvasHasChat, canvasId, canvasStatus, canvasTokenSummary, centerCanvasAtZoom, formatCompactTokens, formatExactTokens, placeCanvasNode, prepareCanvasNodes, readCanvasLayout,
   reconcileCanvasAreaLinks, resizeCanvasCard, writeCanvasLayout, zoomCanvas,
-  type CanvasCardEdge, type CanvasLayout, type CanvasPoint, type CanvasRect,
+  type CanvasActivityKind, type CanvasCardEdge, type CanvasLayout, type CanvasPoint, type CanvasRect,
 } from './agent-canvas-model';
-import { useConversation, useConversationPreview, type SessionActivity } from './orchestrator';
+import { ConversationMarkdown, useConversationPreview, type Conversation, type SessionActivity } from './orchestrator';
+import { TokenUsageModal } from './token-usage-modal';
+import type { TokenUsage } from '../../../shared/ipc';
 import './agent-canvas.css';
 
 function closeOutside(event: React.FocusEvent<HTMLDetailsElement>) {
@@ -31,6 +36,94 @@ type Drag = {
 const noAreas: CanvasArea[] = [];
 const interactiveSurface = 'input, textarea, select, [contenteditable], .xterm, .agent-canvas-chat, dialog, [role="dialog"]';
 const canvasSessionsForAreas = (sessions: AgentSession[]) => new Map(canvasSessions(sessions, [], 'all').map(session => [canvasId(session), session]));
+
+function useCanvasConversations(sessions: AgentSession[]) {
+  const [byId, setById] = useState<Map<string, Conversation>>(() => new Map());
+  const tracked = useMemo(() => {
+    const map = new Map<string, AgentSession>();
+    for (const session of sessions) {
+      if (canvasHasChat(session) || session.driver === 'antigravity') map.set(session.id, session);
+    }
+    return map;
+  }, [sessions]);
+  const trackedRef = useRef(tracked);
+  trackedRef.current = tracked;
+  const sessionKey = useMemo(
+    () => [...tracked.values()].map(s => `${s.project}\t${s.contextId}\t${s.id}`).sort().join('\0'),
+    [tracked],
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.arsenal?.readConversation) return;
+    let active = true;
+    const timers = new Map<string, number>();
+    const revisions = new Map<string, number>();
+
+    const fetchOne = async (session: AgentSession) => {
+      const nextRev = (revisions.get(session.id) ?? 0) + 1;
+      revisions.set(session.id, nextRev);
+      try {
+        const conversation = await window.arsenal.readConversation(session.project, session.contextId, session.id);
+        if (!active || revisions.get(session.id) !== nextRev) return;
+        setById(previous => {
+          if (previous.get(session.id) === conversation) return previous;
+          const next = new Map(previous);
+          next.set(session.id, conversation);
+          return next;
+        });
+      } catch { /* Missing or unavailable conversation stays absent. */ }
+    };
+
+    const schedule = (session: AgentSession) => {
+      if (timers.has(session.id)) return;
+      timers.set(session.id, window.setTimeout(() => {
+        timers.delete(session.id);
+        const current = trackedRef.current.get(session.id);
+        if (current) void fetchOne(current);
+      }, 60));
+    };
+
+    setById(previous => {
+      let changed = false;
+      const next = new Map<string, Conversation>();
+      for (const [id, conv] of previous) {
+        if (tracked.has(id)) next.set(id, conv);
+        else changed = true;
+      }
+      return changed ? next : previous;
+    });
+
+    for (const session of tracked.values()) void fetchOne(session);
+
+    const unsubscribe = window.arsenal.onEvent?.(event => {
+      if (event.type === 'context-changed') {
+        for (const session of trackedRef.current.values()) {
+          if (session.archived) schedule(session);
+        }
+        return;
+      }
+      if (!event.id || !['conversation-changed', 'exit'].includes(event.type)) return;
+      const session = trackedRef.current.get(event.id);
+      if (session) schedule(session);
+    });
+
+    return () => {
+      active = false;
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      unsubscribe?.();
+    };
+  }, [sessionKey]);
+
+  const usageById = useMemo(() => {
+    const map = new Map<string, TokenUsage>();
+    for (const [id, conv] of byId) {
+      if (conv.usage) map.set(id, conv.usage);
+    }
+    return map;
+  }, [byId]);
+
+  return { conversationById: byId, usageById };
+}
 
 export function AgentCanvas(props: {
   reveal?: { id: string; launch?: boolean; chat?: boolean };
@@ -78,6 +171,8 @@ export function AgentCanvas(props: {
   const drag = useRef<Drag>();
   const loadedRevision = useRef(revision);
   const revisionLayout = useRef<CanvasLayout>();
+  const hydrated = useRef(!loading);
+  if (!loading) hydrated.current = true;
   const ignoreClick = useRef(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const [layout, setLayout] = useState(() => prepareCanvasNodes(readCanvasLayout(project, context, view), visible, sessions));
@@ -94,6 +189,8 @@ export function AgentCanvas(props: {
   const [marquee, setMarquee] = useState<CanvasRect>();
   const [menu, setMenu] = useState<{ trigger: HTMLElement; screen: CanvasPoint; point?: CanvasPoint; area?: CanvasArea }>();
   const [areaDialog, setAreaDialog] = useState<{ type: 'color' | 'members'; id: string }>();
+  const [tokenModal, setTokenModal] = useState<AgentSession>();
+  const { conversationById, usageById } = useCanvasConversations(sessions);
   const sidebarLayout = useMemo(() => view === 'all' ? undefined : readCanvasLayout(project, context, 'all'),
     [project, context, view, revision]);
   const areas = view === 'all' ? layout.areas ?? noAreas : sidebarLayout?.areas ?? noAreas;
@@ -194,7 +291,7 @@ export function AgentCanvas(props: {
   useLayoutEffect(() => {
     if (revisionLayout.current && revisionLayout.current !== layout) return;
     revisionLayout.current = undefined;
-    if (!loading && !drag.current) setSaveFailed(!writeCanvasLayout(project, context, view, layout));
+    if (hydrated.current && !drag.current) setSaveFailed(!writeCanvasLayout(project, context, view, layout));
   }, [project, context, view, loading, layout]);
 
   useEffect(() => {
@@ -600,7 +697,7 @@ export function AgentCanvas(props: {
           onTransitionEnd={event => { if (event.target === event.currentTarget) setSmooth(false); }}
           style={{ transform: focused ? 'none' : `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})` }}>
           {!focused && view === 'all' && areas.map(area => <CanvasAreaFrame key={area.id} area={area} members={membersOf(area)}
-            activity={activity} active={activeArea === area.id} highlight={highlight?.id === area.id}
+            activity={activity} usageById={usageById} active={activeArea === area.id} highlight={highlight?.id === area.id}
             drop={drop === area.id} editing={editing === area.id} far={detail === 'mini'} zoom={camera.zoom}
             select={() => { setActiveArea(area.id); setMarked([]); }}
             edit={() => setEditing(area.id)} finishEdit={name => {
@@ -667,7 +764,11 @@ export function AgentCanvas(props: {
                   ? <MessageCircle size={13}/> : <i aria-hidden="true"/>}{label}</span>
               </button>
               {compact && detail === 'summary' && <CanvasSummary session={session} title={title}
-                label={label} queued={activity[session.id]?.queued}/>}
+                label={label} queued={activity[session.id]?.queued}
+                conversation={canChat ? conversationById.get(session.id) : undefined} usage={usageById.get(session.id)}
+                onOpenTokens={() => setTokenModal(session)}/>}
+              {compact && detail === 'mini' && <CanvasMiniTokens usage={usageById.get(session.id)}
+                onOpen={() => setTokenModal(session)}/>}
               <div className="agent-canvas-card-actions">
                 <button className="context-action canvas-expand" type="button"
                   aria-label={maximized ? 'Sair do modo foco' : 'Modo foco'} title={maximized ? 'Sair do modo foco (Esc)' : 'Modo foco'}
@@ -747,25 +848,118 @@ export function AgentCanvas(props: {
         changeArea(dialogArea.id, area => ({ ...area, color }));
         setAreaDialog(undefined);
       }}/>}
+    {tokenModal && <TokenUsageModal session={tokenModal} usage={usageById.get(tokenModal.id)}
+      running={Boolean(conversationById.get(tokenModal.id)?.running ?? activity[tokenModal.id]?.running)}
+      onClose={() => setTokenModal(undefined)}
+      onOpenSubagent={subagentId => {
+        setTokenModal(undefined);
+        const target = sessions.find(entry => entry.id === subagentId);
+        if (target) navigate(target, visible.some(entry => entry.id === target.id) ? view : 'all', true);
+      }}/>}
   </section>;
 }
 
-function CanvasSummary({ session, title, label, queued }: {
+const activityIcons: Record<CanvasActivityKind, typeof Bot> = {
+  tool: Terminal,
+  draft: Sparkles,
+  assistant: Bot,
+  user: User,
+  handoff: GitFork,
+  notice: Info,
+  error: AlertCircle,
+};
+
+function useTokenFlash(total?: number) {
+  const [flash, setFlash] = useState(false);
+  const previous = useRef<number | undefined>(total);
+  useEffect(() => {
+    const prev = previous.current;
+    previous.current = total;
+    if (prev !== undefined && total !== undefined && total > prev) {
+      setFlash(true);
+      const timer = window.setTimeout(() => setFlash(false), 450);
+      return () => window.clearTimeout(timer);
+    }
+  }, [total]);
+  return flash;
+}
+
+function tokenTooltipText(tokens: ReturnType<typeof canvasTokenSummary>) {
+  const parts = [`Total: ${formatExactTokens(tokens.total)} tokens`];
+  if (tokens.input !== undefined && tokens.output !== undefined) {
+    parts.push(`Entrada: ${formatExactTokens(tokens.input)} · Saída: ${formatExactTokens(tokens.output)}`);
+  }
+  if (tokens.subagentsCount > 0) {
+    parts.push(`${tokens.subagentsCount} ${tokens.subagentsCount === 1 ? 'subagente' : 'subagentes'}`);
+  }
+  return parts.join(' · ');
+}
+
+function CanvasMiniTokens({ usage, onOpen }: { usage?: TokenUsage; onOpen(): void }) {
+  const tokens = canvasTokenSummary(usage);
+  const flash = useTokenFlash(tokens.total);
+  if (!tokens.hasUsage) return null;
+  const label = tokenTooltipText(tokens);
+  return <button type="button" className="canvas-mini-tokens" data-flash={flash || undefined}
+    aria-haspopup="dialog" title={label} aria-label={label}
+    onPointerDown={event => event.stopPropagation()}
+    onClick={event => { event.stopPropagation(); onOpen(); }}>
+    <Coins size={12} aria-hidden="true"/>
+    <span>{formatCompactTokens(tokens.total)} tok</span>
+    {tokens.subagentsCount > 0 && <span className="canvas-subagent-badge">+{tokens.subagentsCount} sub</span>}
+  </button>;
+}
+
+function CanvasSummary({ session, title, label, queued, conversation, usage, onOpenTokens }: {
   session: AgentSession; title: string; label: string; queued?: number;
+  conversation?: Conversation; usage?: TokenUsage; onOpenTokens(): void;
 }) {
-  const canChat = canvasHasChat(session);
-  const { conversation } = useConversation(canChat ? session : undefined) ?? {};
   const preview = useConversationPreview(session.id, conversation?.preview);
   const activity = canvasChatActivity(conversation, preview);
   const task = session.task?.startsWith(title + '. ') ? session.task.slice(title.length + 2) : session.task;
+  const taskText = task?.trim();
+  const showTask = Boolean(taskText && taskText !== label);
+  const tokens = canvasTokenSummary(usage);
+  const flash = useTokenFlash(tokens.total);
+  const ActivityIcon = activity ? activityIcons[activity.kind] : undefined;
+  const isStreaming = activity?.kind === 'tool' || activity?.kind === 'draft';
+  const tokenLabel = tokens.hasUsage ? tokenTooltipText(tokens) : undefined;
+  const hasIoBar = tokens.inputShare + tokens.outputShare > 0;
+  const hasSubBar = !hasIoBar && tokens.subagentsTotal > 0 && (tokens.total ?? 0) > 0;
+  const orchShare = hasSubBar ? Math.max(0, Math.min(100, Math.round(((tokens.orchestratorTotal ?? 0) / (tokens.total ?? 1)) * 100))) : 0;
+
   return <div className="canvas-summary">
-    <p className="canvas-summary-task">{task || label}</p>
-    {activity && <div className="canvas-chat-activity" aria-label="Atividade do chat">
-      <strong>{activity.label}</strong>
-      <p>{activity.text}</p>
+    {showTask && <p className="canvas-summary-task">{taskText}</p>}
+    {activity && ActivityIcon && <div className="canvas-chat-activity" data-kind={activity.kind} aria-label="Atividade do chat">
+      <div className="canvas-activity-head">
+        <ActivityIcon size={13} aria-hidden="true"/>
+        <strong>{activity.label}</strong>
+        {isStreaming && <span className="canvas-live-bars" aria-hidden="true"><i/><i/><i/></span>}
+      </div>
+      <div key={activity.key} className="canvas-activity-body">
+        <ConversationMarkdown text={activity.text} project={session.project} compact/>
+      </div>
     </div>}
-    <div className="canvas-summary-meta">{session.skillName || session.effective?.model || session.model || session.name}
-      {!!queued && ' · ' + queued + ' na fila'}</div>
+    {(hasIoBar || hasSubBar) && <div className="canvas-token-bar" aria-hidden="true">
+      <span className="canvas-token-bar-primary" style={{ width: `${hasIoBar ? tokens.inputShare : orchShare}%` }}/>
+      <span className="canvas-token-bar-secondary" style={{ width: `${hasIoBar ? tokens.outputShare : 100 - orchShare}%` }}/>
+    </div>}
+    <div className="canvas-summary-footer">
+      <span className="canvas-summary-model">
+        {session.skillName || session.effective?.model || session.model || session.name}
+        {!!queued && ` · ${queued} na fila`}
+      </span>
+      {tokens.hasUsage && <button type="button" className="canvas-token-pill" data-flash={flash || undefined}
+        aria-haspopup="dialog" title={tokenLabel} aria-label={tokenLabel}
+        onPointerDown={event => event.stopPropagation()}
+        onClick={event => { event.stopPropagation(); onOpenTokens(); }}>
+        <span>∑ {formatCompactTokens(tokens.total)}</span>
+        {tokens.input !== undefined && tokens.output !== undefined && (
+          <span> · ↓ {formatCompactTokens(tokens.input)} · ↑ {formatCompactTokens(tokens.output)}</span>
+        )}
+        {tokens.subagentsCount > 0 && <span className="canvas-subagent-badge">+{tokens.subagentsCount} sub</span>}
+      </button>}
+    </div>
   </div>;
 }
 

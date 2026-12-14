@@ -1,4 +1,5 @@
 import { sessionStatus, sessionStatusTone, type AgentSession, type SessionGroup } from './agents';
+import type { TokenUsage } from '../../../shared/ipc';
 import type { Conversation, ConversationPreview, SessionActivity } from './orchestrator';
 import { areaContainsCard, canvasBounds, canvasRectsOverlap, fitAreaMembers, fitCanvasAreas, moveCanvasArea, normalizeCanvasAreas, type AreaEdge, type CanvasArea } from './canvas-area-model';
 
@@ -15,12 +16,17 @@ export function canvasHasChat(session: Pick<AgentSession, 'integrated' | 'mode'>
   return Boolean(session.integrated || session.mode === 'background-subagent');
 }
 
-export function canvasChatActivity(conversation?: Conversation, live?: ConversationPreview) {
+export type CanvasActivityKind = 'tool' | 'draft' | 'assistant' | 'user' | 'handoff' | 'notice' | 'error';
+export type CanvasChatActivity = { kind: CanvasActivityKind; key: string; label: string; text: string };
+
+export function canvasChatActivity(conversation?: Conversation, live?: ConversationPreview): CanvasChatActivity | undefined {
   const preview = live ?? conversation?.preview;
-  const tool = preview?.tools.at(-1)?.title.trim();
-  if (tool) return { label: 'Em andamento', text: tool };
-  const draft = preview?.drafts.at(-1)?.text.trim();
-  if (draft) return { label: 'Respondendo', text: draft };
+  const lastTool = preview?.tools.at(-1);
+  const tool = lastTool?.title.trim();
+  if (lastTool && tool) return { kind: 'tool', key: `tool:${lastTool.id}`, label: 'Em andamento', text: tool };
+  const lastDraft = preview?.drafts.at(-1);
+  const draft = lastDraft?.text.trim();
+  if (lastDraft && draft) return { kind: 'draft', key: `draft:${lastDraft.id}`, label: 'Respondendo', text: draft };
   const entries = conversation?.entries ?? [];
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
@@ -29,8 +35,101 @@ export function canvasChatActivity(conversation?: Conversation, live?: Conversat
       notice: 'Aviso', error: 'Erro', log: undefined,
     }[entry.kind];
     const text = (entry.summary || entry.text).trim();
-    if (label && text) return { label, text };
+    if (label && text && entry.kind !== 'log') {
+      return { kind: entry.kind, key: `entry:${entry.seq ?? index}`, label, text };
+    }
   }
+}
+
+export type CanvasTokenSummary = {
+  total?: number;
+  input?: number;
+  output?: number;
+  orchestratorTotal?: number;
+  subagentsTotal: number;
+  subagentsCount: number;
+  subagentsRunning: number;
+  inputShare: number;
+  outputShare: number;
+  hasUsage: boolean;
+};
+
+const exactTokenFormatter = new Intl.NumberFormat('pt-BR');
+const compactDecimalFormatter = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
+
+export function formatExactTokens(value?: number): string {
+  if (value === undefined || !Number.isFinite(value)) return '—';
+  return exactTokenFormatter.format(Math.round(value));
+}
+
+export function formatCompactTokens(value?: number): string {
+  if (value === undefined || !Number.isFinite(value)) return '—';
+  const rounded = Math.max(0, Math.round(value));
+  if (rounded < 1000) return String(rounded);
+  if (rounded < 100_000) return `${compactDecimalFormatter.format(rounded / 1000)}k`;
+  if (rounded < 999_500) return `${Math.round(rounded / 1000)}k`;
+  return `${compactDecimalFormatter.format(rounded / 1_000_000)}M`;
+}
+
+export function canvasTokenSummary(usage?: TokenUsage): CanvasTokenSummary {
+  const total = usage?.composition?.combined?.total ?? usage?.total ?? usage?.current ?? usage?.nativeTotal;
+  const input = usage?.composition?.combined?.totals?.input ?? usage?.totals?.input ?? usage?.breakdown?.input;
+  const output = usage?.composition?.combined?.totals?.output ?? usage?.totals?.output ?? usage?.breakdown?.output;
+  const orchestratorTotal = usage?.composition?.orchestrator?.total ?? usage?.total;
+  const subagentsTotal = usage?.composition?.subagents?.total ?? 0;
+  const subagentsCount = usage?.composition?.subagents?.count ?? 0;
+  const subagentsRunning = usage?.composition?.subagents?.runningCount ?? 0;
+  const ioSum = (input ?? 0) + (output ?? 0);
+  const inputShare = input !== undefined && output !== undefined && ioSum > 0 ? Math.round((input / ioSum) * 100) : 0;
+  const outputShare = input !== undefined && output !== undefined && ioSum > 0 ? 100 - inputShare : 0;
+  const hasUsage = (total ?? 0) > 0 || (input ?? 0) > 0 || (output ?? 0) > 0 || subagentsCount > 0;
+  return {
+    total, input, output, orchestratorTotal, subagentsTotal, subagentsCount, subagentsRunning,
+    inputShare, outputShare, hasUsage,
+  };
+}
+
+export type CanvasAreaTokenSummary = {
+  total: number;
+  input: number;
+  output: number;
+  hasIo: boolean;
+  hasUsage: boolean;
+};
+
+export function canvasAreaTokenSummary(
+  members: AgentSession[],
+  usageById: ReadonlyMap<string, TokenUsage>,
+): CanvasAreaTokenSummary {
+  const coveredSubagentIds = new Set<string>();
+  const parentsWithCombined = new Set<string>();
+  for (const member of members) {
+    const usage = usageById.get(member.id) ?? usageById.get(canvasId(member));
+    if (!usage?.composition) continue;
+    for (const item of usage.composition.subagents?.items ?? []) coveredSubagentIds.add(item.id);
+    if ((usage.composition.subagents?.count ?? 0) > 0 || (usage.composition.subagents?.total ?? 0) > 0) {
+      parentsWithCombined.add(member.id);
+      parentsWithCombined.add(canvasId(member));
+    }
+  }
+  let total = 0;
+  let input = 0;
+  let output = 0;
+  let hasIo = false;
+  let hasUsage = false;
+  for (const member of members) {
+    if (coveredSubagentIds.has(member.id) || (member.parentId && parentsWithCombined.has(member.parentId))) continue;
+    const summary = canvasTokenSummary(usageById.get(member.id) ?? usageById.get(canvasId(member)));
+    if (!summary.hasUsage) continue;
+    hasUsage = true;
+    total += summary.total ?? 0;
+    if (summary.input !== undefined && summary.output !== undefined) {
+      input += summary.input;
+      output += summary.output;
+      hasIo = true;
+    }
+  }
+  return { total, input, output, hasIo, hasUsage };
 }
 
 export function canvasSessionInView(id: string | undefined, sessions: AgentSession[], nodes: AgentSession[]) {

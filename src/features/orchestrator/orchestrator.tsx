@@ -146,17 +146,19 @@ function renderTextWithFileMentions(
   });
 }
 
-const ConversationMarkdown = memo(function ConversationMarkdown({
+export const ConversationMarkdown = memo(function ConversationMarkdown({
   text,
   project,
   onOpenCodeFile,
+  compact = false,
 }: {
   text: string;
   project: string;
   onOpenCodeFile?: (target: CodeFileTarget) => void;
+  compact?: boolean;
 }) {
   const [linkError, setLinkError] = useState(false);
-  const candidates = useMemo(() => extractFileMentionCandidates(text), [text]);
+  const candidates = useMemo(() => (compact ? [] : extractFileMentionCandidates(text)), [compact, text]);
   const resolved = useResolvedFileMentions(project, candidates);
 
   const openLink = useCallback(async (href: string) => {
@@ -174,9 +176,15 @@ const ConversationMarkdown = memo(function ConversationMarkdown({
   const components = useMemo(() => ({
     a: ({ href, children, title }: { href?: string; children?: React.ReactNode; title?: string }) => href
       ? <a href={href} title={title} target="_blank" rel="noreferrer"
-          onClick={event => { event.preventDefault(); void openLink(href); }}
+          onPointerDown={compact ? event => event.stopPropagation() : undefined}
+          onClick={event => {
+            event.preventDefault();
+            if (compact) event.stopPropagation();
+            void openLink(href);
+          }}
           onAuxClick={event => {
             event.preventDefault();
+            if (compact) event.stopPropagation();
             if (event.button === 1) void openLink(href);
           }}>{children}</a>
       : <span>{children}</span>,
@@ -196,7 +204,10 @@ const ConversationMarkdown = memo(function ConversationMarkdown({
             type="button"
             className="conversation-file-mention code-mention"
             title={`Abrir ${formatCodeFileTarget(target)} no editor de código`}
-            onClick={() => onOpenCodeFile(target)}
+            onClick={event => {
+              if (compact) event.stopPropagation();
+              onOpenCodeFile(target);
+            }}
           >
             <code>{children}</code>
           </button>
@@ -209,9 +220,9 @@ const ConversationMarkdown = memo(function ConversationMarkdown({
     td: ({ children }: { children?: React.ReactNode }) => <td>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</td>,
     th: ({ children }: { children?: React.ReactNode }) => <th>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</th>,
     blockquote: ({ children }: { children?: React.ReactNode }) => <blockquote>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</blockquote>,
-  }), [openLink, resolved, onOpenCodeFile]);
+  }), [compact, openLink, resolved, onOpenCodeFile]);
 
-  return <div className="conversation-markdown">
+  return <div className={compact ? 'conversation-markdown compact' : 'conversation-markdown'}>
     <ReactMarkdown skipHtml disallowedElements={['img']} remarkPlugins={markdownPlugins}
       urlTransform={markdownUrlTransform}
       components={components}>{text}</ReactMarkdown>

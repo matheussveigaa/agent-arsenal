@@ -3,9 +3,14 @@ import { ChevronRight, Ellipsis, Plus } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { Modal } from '../../shared/ui/ui';
 import { sessionTitle, type AgentSession } from './agents';
-import { canvasAttention, canvasId, canvasStatus, type CanvasPoint } from './agent-canvas-model';
+import {
+  canvasAreaTokenSummary, canvasAttention, canvasId, canvasStatus, formatCompactTokens, formatExactTokens, type CanvasPoint,
+} from './agent-canvas-model';
 import { areaColors, type AreaEdge, type CanvasArea } from './canvas-area-model';
+import type { TokenUsage } from '../../../shared/ipc';
 import type { SessionActivity } from './orchestrator';
+
+const emptyUsageMap: ReadonlyMap<string, TokenUsage> = new Map();
 
 export const canvasSessionDrag = 'application/x-arsenal-canvas-session';
 const edges: Record<AreaEdge, string> = { n: 'superior', e: 'direita', s: 'inferior', w: 'esquerda' };
@@ -29,9 +34,10 @@ function AreaStatus({ members, activity }: { members: AgentSession[]; activity: 
   return tone && <span className="canvas-area-status" data-tone={tone} role="img" aria-label={label} title={label}/>;
 }
 
-export function CanvasAreaFrame({ area, members, activity, active, highlight, drop, editing, far, zoom,
+export function CanvasAreaFrame({ area, members, activity, usageById, active, highlight, drop, editing, far, zoom,
   select, edit, finishEdit, frame, menu, begin, resize }: {
   area: CanvasArea; members: AgentSession[]; activity: Record<string, SessionActivity>;
+  usageById?: ReadonlyMap<string, TokenUsage>;
   active: boolean; highlight: boolean; drop: boolean; editing: boolean; far: boolean; zoom: number;
   select(): void; edit(): void; finishEdit(name?: string): void; frame(): void;
   menu(trigger: HTMLButtonElement): void; begin(event: PointerEvent<HTMLElement>, edge?: AreaEdge): void;
@@ -41,6 +47,10 @@ export function CanvasAreaFrame({ area, members, activity, active, highlight, dr
   const nameButton = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => { if (editing) { input.current?.focus(); input.current?.select(); } }, [editing]);
   const count = members.length;
+  const areaTokens = canvasAreaTokenSummary(members, usageById ?? emptyUsageMap);
+  const areaTokenLabel = areaTokens.hasIo
+    ? `Total na área: ${formatExactTokens(areaTokens.total)} tokens (entrada: ${formatExactTokens(areaTokens.input)}, saída: ${formatExactTokens(areaTokens.output)})`
+    : `Total na área: ${formatExactTokens(areaTokens.total)} tokens`;
   const font = Math.min(30, 10 / zoom, area.rect.width / 10);
   return <div className="canvas-area" data-area-id={area.id} data-color={area.color} data-active={active || undefined}
     data-highlight={highlight || undefined} data-drop={drop || undefined} data-far={far || undefined}
@@ -59,6 +69,9 @@ export function CanvasAreaFrame({ area, members, activity, active, highlight, dr
         }}/> : <button ref={nameButton} className="canvas-area-name" title={area.name}
           aria-pressed={active} onClick={select} onDoubleClick={edit}>{area.name}</button>}
       <span className="canvas-area-count" aria-label={count + (count === 1 ? ' sessão' : ' sessões')}>{count}</span>
+      {areaTokens.hasUsage && <span className="canvas-area-tokens" title={areaTokenLabel} aria-label={areaTokenLabel}>
+        ∑ {formatCompactTokens(areaTokens.total)} tok
+      </span>}
       <AreaStatus members={members} activity={activity}/>
       <button className="canvas-more canvas-area-more" aria-label={'Ações de ' + area.name} aria-haspopup="menu"
         onClick={event => menu(event.currentTarget)}><Ellipsis size={17}/></button>
