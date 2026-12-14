@@ -1,13 +1,13 @@
 .telegram-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
   gap: 18px;
 }
 
 .telegram-card {
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
-  border-radius: 14px;
+  border-radius: var(--radius-xl);
   padding: 20px;
   display: flex;
   flex-direction: column;
@@ -46,8 +46,8 @@
 }
 
 .telegram-badge.error {
-  color: #f87171;
-  border-color: rgba(248, 113, 113, 0.4);
+  color: var(--danger-text);
+  border-color: var(--danger-border);
 }
 
 .telegram-field {
@@ -83,7 +83,7 @@
 .telegram-pair-box {
   background: var(--bg-surface);
   border: 1px dashed var(--border-strong);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -135,7 +135,7 @@
 .telegram-guide code {
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   padding: 1px 6px;
   font-size: 12px;
 }
@@ -169,3 +169,10 @@
 .telegram-toggle input {
   accent-color: var(--accent);
 }
+
+.telegram-card.panel { min-width: 0; overflow-wrap: anywhere; }
+.telegram-card .ui-section-header { margin: 0; }
+.telegram-advanced > summary { font-size: var(--font-control); color: var(--text-secondary); }
+.telegram-advanced[open] > summary { margin-bottom: var(--space-2); }
+
+.telegram-field.ui-field :is(input, select) { border-color: var(--border-control); }

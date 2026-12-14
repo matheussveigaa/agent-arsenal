@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Tabs } from '../../shared/ui/patterns';
+import { useEffect, useId, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -15,11 +16,10 @@ import {
   Send,
   Sparkles,
   Trash2,
-  X,
   XCircle,
 } from 'lucide-react';
 import type { PlanBlock, PlanReview, PlanTaskStatus, Skill } from '../../../shared/ipc';
-import { ErrorAlert } from '../../shared/ui/ui';
+import { Button, ConfirmDialog, ErrorAlert, Modal } from '../../shared/ui/ui';
 import './plan-review.css';
 
 const markdownPlugins = [remarkGfm];
@@ -114,6 +114,9 @@ export function PlanReviewBanner({
 
 const skillKey = (skill?: { id: string; scope: string }) => (skill ? JSON.stringify([skill.id, skill.scope]) : '');
 
+type ReviewDraft = { note: string; block: string | null; comment: string; tab: string };
+const reviewDrafts = new Map<string, ReviewDraft>();
+
 export function PlanReviewModal({
   review,
   project,
@@ -121,6 +124,7 @@ export function PlanReviewModal({
   sessionId,
   skills = [],
   onClose,
+  host,
   onUpdated,
 }: {
   review: PlanReview;
@@ -129,13 +133,18 @@ export function PlanReviewModal({
   sessionId: string;
   skills?: Skill[];
   onClose(): void;
+  host?: Document;
   onUpdated(next: PlanReview): void;
 }) {
-  const [activeTab, setActiveTab] = useState<string>(() => review.documents[0]?.id ?? 'tasks');
+  const draftKey = JSON.stringify([project, contextId, sessionId, review.id]);
+  const previousDraft = reviewDrafts.get(draftKey);
+  const tabsId = useId();
+  const [cancelPending, setCancelPending] = useState(false);
+  const [activeTab, setActiveTab] = useState<string>(() => previousDraft?.tab ?? review.documents[0]?.id ?? 'tasks');
   const [selectedFirstSpec, setSelectedFirstSpec] = useState(review.firstOpenSpec ?? '');
-  const [commentingBlockId, setCommentingBlockId] = useState<string | null>(null);
-  const [commentDraft, setCommentDraft] = useState('');
-  const [noteDraft, setNoteDraft] = useState(review.generalNote ?? '');
+  const [commentingBlockId, setCommentingBlockId] = useState<string | null>(() => previousDraft?.block ?? null);
+  const [commentDraft, setCommentDraft] = useState(() => previousDraft?.comment ?? '');
+  const [noteDraft, setNoteDraft] = useState(() => previousDraft?.note ?? review.generalNote ?? '');
   const [selectedSkillValue, setSelectedSkillValue] = useState<string>(() => skillKey(review.defaultReviewSkill));
   const [runningSkill, setRunningSkill] = useState(false);
   const [copiedReviewId, setCopiedReviewId] = useState('');
@@ -149,8 +158,8 @@ export function PlanReviewModal({
   const otherSkills = useMemo(() => usableSkills.filter(item => !['built-in', 'global', 'project'].includes(item.scope)), [usableSkills]);
 
   useEffect(() => {
-    setNoteDraft(review.generalNote ?? '');
-  }, [review.id, review.generalNote]);
+    if (!reviewDrafts.has(draftKey)) setNoteDraft(review.generalNote ?? '');
+  }, [draftKey, review.generalNote]);
 
   useEffect(() => {
     if (review.defaultReviewSkill) {
@@ -258,6 +267,7 @@ export function PlanReviewModal({
         note: noteDraft.trim() !== (review.generalNote ?? '').trim() ? noteDraft.trim() : undefined,
       });
       onUpdated(result.review);
+      reviewDrafts.delete(draftKey);
       onClose();
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));
@@ -266,16 +276,71 @@ export function PlanReviewModal({
     }
   }
 
+  const reviewTabs = [
+    ...visibleDocs.map(doc => {
+      const comments = review.comments.filter(item => item.documentId === doc.id).length;
+      return { id: doc.id, label: <><FileText size={13} aria-hidden="true"/><span>{doc.name}</span>
+        {comments > 0 && <span className="plan-review-tab-count">{comments}</span>}</> };
+    }),
+    ...(allTasks.length ? [{ id: 'tasks', label: <><ClipboardCheck size={13} aria-hidden="true"/>
+      <span>Cards de tarefas</span><span className="plan-review-tab-count">{counts.approvedTasks}/{counts.totalTasks}</span></> }] : []),
+    { id: 'skill-reviews', label: <>{runningSkillCount > 0 ? <LoaderCircle size={13} className="spin" aria-hidden="true"/> : <Sparkles size={13} aria-hidden="true"/>}
+      <span>2º Review</span>{skillReviews.length > 0 && <span className="plan-review-tab-count">{skillReviews.length}</span>}</> },
+  ];
+  const selectedTabIndex = reviewTabs.findIndex(item => item.id === activeTab);
+
+  function dismiss() {
+    if (commentDraft || noteDraft !== (review.generalNote ?? '')) {
+      reviewDrafts.set(draftKey, { note: noteDraft, block: commentingBlockId, comment: commentDraft, tab: activeTab });
+    } else {
+      reviewDrafts.delete(draftKey);
+    }
+    onClose();
+  }
+
   return (
-    <div className="plan-review-backdrop" role="dialog" aria-modal="true" aria-label={`Revisão: ${review.title}`}>
-      <div className="plan-review-modal">
-        <header className="plan-review-header">
-          <div className="plan-review-title-group">
-            <div className="plan-review-title-row">
-              <ClipboardCheck size={18} />
-              <h2>{review.title}</h2>
-            </div>
-            <div className="plan-review-badges">
+    <Modal title={review.title} label={'Revisão: ' + review.title} size="wide" className="plan-review-modal" host={host}
+      icon={<ClipboardCheck size={18}/>} closeLabel="Fechar revisão" busy={busy} onClose={dismiss}
+      footer={        <div className="plan-review-footer">
+          {error && !cancelPending && <ErrorAlert>{error}</ErrorAlert>}
+          <small>
+            {isWorkflow
+              ? 'Ao aprovar, esta etapa é concluída e o workflow segue automaticamente para as próximas etapas com as tarefas aprovadas.'
+              : 'Todas as anotações e aprovações por card persistem nesta sessão e são enviadas em um único turno.'}
+          </small>
+          <div className="plan-review-footer-actions">
+            {isPending && (
+              <>
+                <button
+                  type="button"
+                  className="ui-secondary ui-danger"
+                  disabled={busy}
+                  onClick={() => { setError(''); setCancelPending(true); }}
+                >
+                  {isWorkflow ? 'Cancelar workflow' : 'Cancelar revisão'}
+                </button>
+                <button
+                  type="button"
+                  className="context-action"
+                  disabled={busy || awaitingSkillReview || !canRequestRevision}
+                  title={canRequestRevision ? 'Enviar todas as anotações em um único turno para revisar o plano' : 'Adicione ao menos um comentário, nota geral ou tarefa rejeitada'}
+                  onClick={() => void decide('revise')}
+                >
+                  <Send size={14} /> Solicitar ajustes
+                </button>
+                <button
+                  type="button"
+                  className="primary ui-compact"
+                  disabled={busy || awaitingSkillReview || (hasMultipleSpecs && !firstOpenSpec)}
+                  onClick={() => void decide('approve')}
+                >
+                  <CheckCircle2 size={14} /> {isWorkflow ? 'Aprovar e avançar workflow' : 'Aprovar e executar'}
+                </button>
+              </>
+            )}
+          </div>
+        </div>}
+      description={<span className="plan-review-badges">
               <span className={`pr-badge ${review.status === 'approved' ? 'pr-badge-approved' : review.status === 'changes-requested' ? 'pr-badge-revised' : 'pr-badge-pending'}`}>
                 {statusLabels[review.status]} · Rodada {review.revision}
               </span>
@@ -295,9 +360,7 @@ export function PlanReviewModal({
               <span className="pr-badge">
                 {counts.commentCount} anotação(ões)
               </span>
-            </div>
-          </div>
-          <div className="ui-actions plan-review-header-actions">
+      </span>} actions={<div className="ui-actions plan-review-header-actions">
             {(review.openspecChange || hasMultipleSpecs) && (
               <button
                 type="button"
@@ -309,11 +372,7 @@ export function PlanReviewModal({
                 <RefreshCw size={14} /> {hasMultipleSpecs ? 'Recarregar specs' : 'Recarregar spec'}
               </button>
             )}
-            <button type="button" className="context-action" onClick={onClose} aria-label="Fechar revisão">
-              <X size={15} /> Fechar
-            </button>
-          </div>
-        </header>
+      </div>}>
 
         {hasMultipleSpecs && (
           <div className="plan-review-spec-controls">
@@ -341,51 +400,12 @@ export function PlanReviewModal({
           </div>
         )}
 
-        <nav className="plan-review-tabs" aria-label="Documentos da revisão">
-          {visibleDocs.map(doc => {
-            const docComments = review.comments.filter(c => c.documentId === doc.id).length;
-            return (
-              <button
-                key={doc.id}
-                type="button"
-                className="plan-review-tab"
-                aria-pressed={activeTab === doc.id}
-                onClick={() => setActiveTab(doc.id)}
-              >
-                <FileText size={13} />
-                <span>{doc.name}</span>
-                {docComments > 0 && <span className="plan-review-tab-count">{docComments}</span>}
-              </button>
-            );
-          })}
-          {allTasks.length > 0 && (
-            <button
-              type="button"
-              className="plan-review-tab"
-              aria-pressed={activeTab === 'tasks'}
-              onClick={() => setActiveTab('tasks')}
-            >
-              <ClipboardCheck size={13} />
-              <span>Cards de tarefas</span>
-              <span className="plan-review-tab-count">{counts.approvedTasks}/{counts.totalTasks}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="plan-review-tab"
-            aria-pressed={activeTab === 'skill-reviews'}
-            onClick={() => setActiveTab('skill-reviews')}
-          >
-            {runningSkillCount > 0 ? <LoaderCircle size={13} className="spin" /> : <Sparkles size={13} />}
-            <span>2º Review</span>
-            {skillReviews.length > 0 && <span className="plan-review-tab-count">{skillReviews.length}</span>}
-          </button>
-        </nav>
-
+        <Tabs id={tabsId} className="plan-review-tabs" tabClassName="plan-review-tab" label="Documentos da revisão"
+          value={activeTab} select={setActiveTab} items={reviewTabs}/>
         <div className="plan-review-body">
-          <div className="plan-review-content">
-            {error && <ErrorAlert>{error}</ErrorAlert>}
-
+          <div className="plan-review-content" id={tabsId + '-panel'} role="tabpanel"
+            aria-labelledby={selectedTabIndex >= 0 ? tabsId + '-tab-' + selectedTabIndex : undefined}
+            aria-label={selectedTabIndex < 0 ? 'Conteúdo da revisão' : undefined}>
             {activeTab === 'skill-reviews' ? (
               <div className="plan-skill-review-list">
                 {skillReviews.length === 0 ? (
@@ -690,8 +710,10 @@ export function PlanReviewModal({
                 value={noteDraft}
                 disabled={!isPending || busy}
                 onChange={event => setNoteDraft(event.target.value)}
-                onBlur={() => void saveNoteIfDirty()}
+                aria-label="Nota geral"
               />
+              {isPending && <Button disabled={busy || noteDraft.trim() === (review.generalNote ?? '').trim()}
+                onClick={() => void saveNoteIfDirty()}>Salvar nota</Button>}
             </div>
 
             <div>
@@ -736,45 +758,11 @@ export function PlanReviewModal({
           </aside>
         </div>
 
-        <footer className="plan-review-footer">
-          <small>
-            {isWorkflow
-              ? 'Ao aprovar, esta etapa é concluída e o workflow segue automaticamente para as próximas etapas com as tarefas aprovadas.'
-              : 'Todas as anotações e aprovações por card persistem nesta sessão e são enviadas em um único turno.'}
-          </small>
-          <div className="plan-review-footer-actions">
-            {isPending && (
-              <>
-                <button
-                  type="button"
-                  className="ui-secondary ui-danger"
-                  disabled={busy}
-                  onClick={() => void decide('cancel')}
-                >
-                  {isWorkflow ? 'Cancelar workflow' : 'Cancelar revisão'}
-                </button>
-                <button
-                  type="button"
-                  className="context-action"
-                  disabled={busy || awaitingSkillReview || !canRequestRevision}
-                  title={canRequestRevision ? 'Enviar todas as anotações em um único turno para revisar o plano' : 'Adicione ao menos um comentário, nota geral ou tarefa rejeitada'}
-                  onClick={() => void decide('revise')}
-                >
-                  <Send size={14} /> Solicitar ajustes
-                </button>
-                <button
-                  type="button"
-                  className="primary ui-compact"
-                  disabled={busy || awaitingSkillReview || (hasMultipleSpecs && !firstOpenSpec)}
-                  onClick={() => void decide('approve')}
-                >
-                  <CheckCircle2 size={14} /> {isWorkflow ? 'Aprovar e avançar workflow' : 'Aprovar e executar'}
-                </button>
-              </>
-            )}
-          </div>
-        </footer>
-      </div>
-    </div>
+        {cancelPending && <ConfirmDialog host={host} title={isWorkflow ? 'Cancelar workflow?' : 'Cancelar revisão?'}
+          confirm={isWorkflow ? 'Cancelar workflow' : 'Cancelar revisão'} confirmClassName="plan-review-confirm-cancel"
+          busy={busy} error={error} onCancel={() => { setCancelPending(false); setError(''); }} onConfirm={() => void decide('cancel')}>
+          {isWorkflow ? 'A execução deste workflow será interrompida.' : 'A revisão pendente será encerrada.'}
+        </ConfirmDialog>}
+      </Modal>
   );
 }

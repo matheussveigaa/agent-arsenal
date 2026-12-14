@@ -116,6 +116,47 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     assert.equal(centerOverview.hasMemoryCards, 2, 'MemoryPanel deve exibir 2 cards com cabeçalho de edição');
     assert.equal(centerOverview.hasEmptyTree, true, 'AgentTree vazia deve exibir empty state estilizado');
 
+    assert.equal(await app.run('document.querySelector(".terminal-mount").offsetHeight'), 132);
+    for (const id of Object.keys(require('../../shared/providers.json'))) {
+      assert.ok(await app.run(`!!document.querySelector('.harness .ui-provider-icon.' + CSS.escape(${JSON.stringify(id)}))`), id);
+    }
+    const navigate = async label => {
+      await app.run(`[...document.querySelectorAll('.workspace-nav button')].find(b => b.textContent.includes(${JSON.stringify(label)})).click()`);
+      await waitFor(() => app.run(`document.querySelector('.workspace-nav [aria-current="page"]').textContent.includes(${JSON.stringify(label)})`));
+    };
+    const searchAndClear = async selector => {
+      await waitFor(() => app.run(`!!document.querySelector('${selector} input[type=search]')`));
+      await app.run(`document.querySelector('${selector} input').focus()`);
+      await app.send('Input.insertText', { text: 'z'.repeat(100) });
+      await waitFor(() => app.run(`!!document.querySelector('${selector} .ui-search-clear')`));
+      const result = await app.run(`(() => {
+        const root = document.querySelector('${selector}');
+        const rect = s => root.querySelector(s).getBoundingClientRect();
+        const input = rect('input');
+        const fits = input.left >= rect('.ui-search-icon').right + 6 && input.right <= rect('.ui-search-clear').left;
+        const focus = getComputedStyle(root).outlineStyle;
+        root.querySelector('.ui-search-clear').click();
+        return { fits, focus };
+      })()`);
+      assert.ok(result.fits, selector);
+      assert.notEqual(result.focus, 'none');
+      await waitFor(() => app.run(`document.activeElement === document.querySelector('${selector} input') && !document.activeElement.value`));
+    };
+    for (const width of [800, 1280]) {
+      await app.send('Emulation.setDeviceMetricsOverride', { width, height: 720, deviceScaleFactor: 1, mobile: false });
+      await navigate('Código');
+      await waitFor(() => app.run('!!document.querySelector(".code-placeholder")'));
+      if (width === 1280) await app.run('document.querySelector(".code-explorer-actions button:last-child").click()');
+      await waitFor(() => app.run('!!document.querySelector(".code-placeholder button")'));
+      await app.run('document.querySelector(".code-placeholder button").click()');
+      await waitFor(() => app.run('document.activeElement === document.querySelector(".code-explorer-search input")'));
+      await navigate('Skills');
+      await searchAndClear('.skills-library-tools .ui-search');
+      assert.ok(await app.run('document.body.scrollWidth <= innerWidth'));
+      await navigate('Central de agentes');
+    }
+    await app.send('Emulation.clearDeviceMetricsOverride', {});
+
     // Verify blocked CTA hint in subagent mode without parent orchestrator
     await app.run('document.querySelectorAll(".switch button")[1].click()');
     await waitFor(() => app.run('Boolean(document.querySelector(".launch-blocked-hint"))'));
@@ -124,7 +165,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await app.run('document.querySelectorAll(".switch button")[0].click()');
 
     // Verify memory editor char counter
-    await app.run('Array.from(document.querySelectorAll(".memory-edit-btn")).find(b => b.textContent.includes("Editar contexto")).click()');
+    await app.run('Array.from(document.querySelectorAll(".memory-edit-btn")).find(b => b.textContent.includes("Escrever primeira nota")).click()');
     await waitFor(() => app.run('Boolean(document.querySelector(".memory-char-count"))'));
     assert.match(await app.run('document.querySelector(".memory-char-count").textContent'), /8\.000 caracteres/);
     await app.run('Array.from(document.querySelectorAll(".memory-editor button")).find(b => b.textContent.includes("Cancelar")).click()');
@@ -261,6 +302,9 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         await waitFor(() => app.run('document.querySelector(".plan-review-footer-actions .context-action:enabled") !== null'));
         assert.equal(await app.run('document.querySelector(".plan-skill-review-card-actions button").getAttribute("aria-pressed")'), 'true');
         await app.run('document.querySelector(".plan-review-footer-actions .ui-danger").click()');
+        await waitFor(() => app.run('!!document.querySelector("dialog.ui-confirm:modal .ui-danger")'));
+        assert.equal(await app.run('!!document.querySelector(".plan-review-modal:modal .plan-skill-review-box")'), true);
+        await app.run('document.querySelector("dialog.ui-confirm:modal .ui-danger").click()');
         await waitFor(() => app.run('!document.querySelector(".plan-skill-review-box")'));
       }
 
@@ -280,6 +324,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         await app.run(`window.arsenal.saveWorkflow(${JSON.stringify(workflow)})`);
         await app.run(`window.arsenal.sendPrompt(${JSON.stringify(sessionId)}, 'Criar duas specs', [], ${JSON.stringify(workflowId)})`);
         await waitFor(() => app.run('document.querySelector(".plan-review-spec-controls") !== null'));
+        assert.ok(await app.run('document.activeElement.closest("dialog:modal")?.classList.contains("plan-review-modal")'));
         const approve = '.plan-review-footer-actions .primary';
         assert.equal(await app.run(`document.querySelector('${approve}').disabled`), true);
         await app.run(`(() => {
@@ -309,6 +354,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await waitFor(() => app.run('Boolean(document.querySelector(".workflow-editor"))'));
     await app.run('Array.from(document.querySelectorAll(".workflow-editor button")).find(b => b.textContent.includes("Novo workflow")).click()');
     await waitFor(() => app.run('Boolean(document.querySelector(".workflow-graph svg.workflow-edges"))'));
+    await searchAndClear('.workflow-search');
     assert.equal(await app.run('Boolean(document.querySelector(".workflow-graph canvas"))'), false, 'WorkflowGraph deve usar SVG em vez de canvas');
 
     // Edit workflow name to make it dirty, then click "Novo" and expect ConfirmDialog

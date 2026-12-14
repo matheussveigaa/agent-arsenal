@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Tabs } from '../../shared/ui/patterns';
+import { useId, useLayoutEffect, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Editor, { DiffEditor, type OnMount } from '@monaco-editor/react';
 import {
   ChevronDown,
@@ -15,13 +16,12 @@ import {
   PanelLeftOpen,
   RefreshCw,
   Save,
-  Search,
   Unlock,
   WrapText,
   X,
 } from 'lucide-react';
 import { ARSENAL_MONACO_THEME, ensureMonacoConfigured } from './monaco-setup';
-import { ConfirmDialog, EmptyState, ErrorAlert } from '../../shared/ui/ui';
+import { Button, ConfirmDialog, EmptyState, ErrorAlert, IconButton, LoadingState, SearchField } from '../../shared/ui/ui';
 import type { CodeFileTarget } from '../../../shared/ipc';
 import './code-viewer.css';
 
@@ -170,8 +170,31 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
+  const explorerSearch = useRef<HTMLInputElement>(null);
+  const explorerToggle = useRef<HTMLButtonElement>(null);
+  const focusExplorer = useRef(false);
+  const [failedFile, setFailedFile] = useState('');
+  const tabId = useId();
+  const focusAfterTabClose = useRef(false);
+
+  useLayoutEffect(() => {
+    if (!focusExplorer.current) return;
+    focusExplorer.current = false;
+    (sidebarOpen ? explorerSearch.current : explorerToggle.current)?.focus();
+  }, [sidebarOpen]);
+
+  function changeExplorer(open: boolean) {
+    if (open === sidebarOpen) {
+      if (open) explorerSearch.current?.focus();
+      return;
+    }
+    focusExplorer.current = true;
+    setSidebarOpen(open);
+  }
   const [searchResults, setSearchResults] = useState<WorkspaceEntry[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const [searchAttempt, setSearchAttempt] = useState(0);
 
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activePath, setActivePath] = useState<string>('');
@@ -261,6 +284,7 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
     setDiffMode(false);
     setDiffOriginal(null);
     setStatusMessage('');
+    setFailedFile('');
     setError('');
     setCursor({ line: 1, column: 1 });
     if (project) {
@@ -277,6 +301,7 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
       return;
     }
     let cancelled = false;
+    setSearchError('');
     setSearching(true);
     const timer = window.setTimeout(() => {
       void window.arsenal.searchWorkspaceFiles(project, trimmed).then(results => {
@@ -285,7 +310,7 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
         }
       }).catch(err => {
         if (!cancelled && projectRef.current === project) {
-          setError(err instanceof Error ? err.message : String(err));
+          setSearchError(err instanceof Error ? err.message : String(err));
         }
       }).finally(() => {
         if (!cancelled) setSearching(false);
@@ -295,7 +320,7 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [project, searchQuery]);
+  }, [project, searchQuery, searchAttempt]);
 
   const loadDiffOriginal = useCallback(async (filePath: string) => {
     const currentProject = projectRef.current;
@@ -331,6 +356,7 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
     const currentProject = projectRef.current;
     if (!currentProject) return;
     setError('');
+    setFailedFile('');
     setStatusMessage('');
 
     const existing = tabsRef.current.find(tab => tab.path === filePath);
@@ -385,7 +411,11 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
     } catch (err) {
       if (projectRef.current !== currentProject) return;
       setError(err instanceof Error ? err.message : String(err));
-      setTabs(previous => previous.filter(tab => tab.path !== filePath || !tab.loading));
+      setTabs(previous => previous.flatMap(tab => {
+        if (tab.path !== filePath || !tab.loading) return [tab];
+        return existing ? [{ ...existing, loading: false }] : [];
+      }));
+      if (!existing && activePathRef.current === filePath) setFailedFile(filePath);
     }
   }, []);
 
@@ -470,17 +500,23 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
       setPendingCloseTab(target);
       return;
     }
-    setTabs(previous => {
-      const index = previous.findIndex(tab => tab.path === targetPath);
-      if (index < 0) return previous;
-      const next = previous.filter(tab => tab.path !== targetPath);
-      if (activePath === targetPath) {
-        const fallback = next[index] ?? next[index - 1];
-        setActivePath(fallback ? fallback.path : '');
-      }
-      return next;
-    });
-  }, [activePath]);
+    const previous = tabsRef.current;
+    const index = previous.findIndex(tab => tab.path === targetPath);
+    if (index < 0) return;
+    const next = previous.filter(tab => tab.path !== targetPath);
+    focusAfterTabClose.current = true;
+    if (activePathRef.current === targetPath) setActivePath((next[index] ?? next[index - 1])?.path ?? '');
+    setTabs(next);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!focusAfterTabClose.current) return;
+    focusAfterTabClose.current = false;
+    const index = tabs.findIndex(tab => tab.path === activePath);
+    const target = index < 0 ? (sidebarOpen ? explorerSearch.current : explorerToggle.current)
+      : document.getElementById(tabId + '-tab-' + index);
+    target?.focus();
+  }, [activePath, sidebarOpen, tabId, tabs]);
 
   const toggleDirectory = useCallback((dirPath: string) => {
     setExpanded(previous => {
@@ -528,7 +564,10 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
 
   const openFileFromTree = useCallback((filePath: string) => {
     void openFile(filePath);
-    if (window.innerWidth <= 900) setSidebarOpen(false);
+    if (window.innerWidth <= 900) {
+      focusExplorer.current = true;
+      setSidebarOpen(false);
+    }
   }, [openFile]);
 
   const diffEditorOptions = useMemo(() => ({
@@ -563,7 +602,7 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
     return (
       <div className="code-empty-wrapper">
         <EmptyState title="Selecione um projeto">
-          Escolha uma pasta de projeto no topo para explorar e editar o código no estilo VS Code.
+          Escolha uma pasta de projeto no topo para explorar e editar os arquivos.
         </EmptyState>
       </div>
     );
@@ -583,30 +622,17 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
                 <button type="button" title="Recolher pastas" onClick={() => setExpanded({})}>
                   <ChevronRight size={13} />
                 </button>
-                <button type="button" title="Ocultar explorador" onClick={() => setSidebarOpen(false)}>
-                  <PanelLeftClose size={13} />
-                </button>
+                <IconButton label="Ocultar explorador" variant="quiet" onClick={() => changeExplorer(false)}><PanelLeftClose size={13}/></IconButton>
               </div>
             </div>
-            <div className="code-explorer-search">
-              <Search size={13} />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={event => setSearchQuery(event.target.value)}
-                placeholder="Buscar arquivo…"
-                aria-label="Buscar arquivo no projeto"
-              />
-              {searchQuery && (
-                <button type="button" className="code-search-clear" title="Limpar busca" onClick={() => setSearchQuery('')}>
-                  <X size={12} />
-                </button>
-              )}
-            </div>
-            <div className="code-tree" role="tree">
+            <SearchField className="code-explorer-search" ref={explorerSearch}
+              value={searchQuery} onChange={setSearchQuery} placeholder="Buscar arquivo…"
+              label="Buscar arquivo no projeto" clearClassName="code-search-clear"/>
+            <div className="code-tree" role="region" aria-label="Arquivos do projeto">
               {searchQuery.trim() ? (
-                searching || searchResults === null ? (
-                  <div className="code-tree-status">Buscando…</div>
+                searchError ? <ErrorAlert action={<Button onClick={() => setSearchAttempt(value => value + 1)}>Repetir busca</Button>}>{searchError}</ErrorAlert>
+                  : searching || searchResults === null ? (
+                  <LoadingState className="code-tree-status">Buscando…</LoadingState>
                 ) : searchResults.length === 0 ? (
                   <div className="code-tree-status">Nenhum arquivo encontrado</div>
                 ) : (
@@ -641,51 +667,39 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
               )}
             </div>
           </aside>
-          <div className="code-resizer" role="separator" aria-orientation="vertical" onMouseDown={startResize} />
+          <div className="code-resizer" role="separator" aria-orientation="vertical" aria-label="Largura do explorador"
+            tabIndex={0} aria-valuemin={180} aria-valuemax={480} aria-valuenow={sidebarWidth} onMouseDown={startResize}
+            onKeyDown={event => {
+              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+              event.preventDefault();
+              setSidebarWidth(width => event.key === 'Home' ? 180 : event.key === 'End' ? 480
+                : Math.min(480, Math.max(180, width + (event.key === 'ArrowRight' ? 20 : -20))));
+            }}/>
         </>
       )}
 
       <div className="code-editor-column">
-        <div className="code-tabs-bar" role="tablist" aria-label="Arquivos abertos">
-          {!sidebarOpen && (
-            <button type="button" className="code-sidebar-toggle" title="Mostrar explorador" onClick={() => setSidebarOpen(true)}>
-              <PanelLeftOpen size={14} />
-            </button>
-          )}
-          <div className="code-tabs-list">
-            {tabs.map(tab => {
-              const dirty = !tab.binary && !tab.tooLarge && tab.content !== tab.savedContent;
-              return (
-                <div
-                  key={tab.path}
-                  className={`code-tab ${activePath === tab.path ? 'active' : ''}`}
-                  role="tab"
-                  aria-selected={activePath === tab.path}
-                  title={tab.path}
-                  onMouseDown={event => {
-                    if (event.button === 1) {
-                      event.preventDefault();
-                      closeTab(tab.path);
-                    }
-                  }}
-                >
-                  <button type="button" className="code-tab-select" onClick={() => setActivePath(tab.path)}>
-                    <FileCode2 size={13} />
-                    <span>{tab.name}</span>
-                    {dirty && <span className="code-dirty-dot" title="Modificado" />}
-                  </button>
-                  <button
-                    type="button"
-                    className="code-tab-close"
-                    aria-label={`Fechar ${tab.name}`}
-                    onClick={() => closeTab(tab.path)}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
+        <div className="code-tabs-bar">
+          {!sidebarOpen && <IconButton ref={explorerToggle} variant="quiet" className="code-sidebar-toggle"
+            label="Mostrar explorador" onClick={() => changeExplorer(true)}><PanelLeftOpen size={14}/></IconButton>}
+          <Tabs id={tabId} label="Arquivos abertos" className="code-tabs-list" value={activePath}
+            select={path => { setFailedFile(''); setActivePath(path); }} tabClassName="code-tab-select" items={tabs.map(tab => ({
+              id: tab.path, title: tab.path, label: <>
+                <FileCode2 size={13} aria-hidden="true"/><span>{tab.name}</span>
+                {!tab.binary && !tab.tooLarge && tab.content !== tab.savedContent && <span className="code-dirty-dot" title="Modificado"/>}
+              </>,
+            }))} wrap={(path, selectTab) => {
+              const tab = tabs.find(item => item.path === path)!;
+              return <div className={'code-tab' + (activePath === path ? ' active' : '')} role="presentation" title={path}
+                onMouseDown={event => {
+                  if (event.button === 1) { event.preventDefault(); closeTab(path); }
+                }}>
+                {selectTab}
+                <IconButton variant="quiet" className="code-tab-close" label={'Fechar ' + tab.name} onClick={() => closeTab(path)}>
+                  <X size={12}/>
+                </IconButton>
+              </div>;
+            }}/>
         </div>
 
         {activeTab && (
@@ -728,30 +742,30 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
                 {readOnly ? <Lock size={13} /> : <Unlock size={13} />}
                 {readOnly ? 'Leitura' : 'Edição'}
               </button>
-              <button
-                type="button"
+              <IconButton variant="quiet"
+                label="Alternar minimapa"
                 className={`code-action-btn ${minimap ? 'active' : ''}`}
                 title="Alternar minimapa"
                 onClick={() => setMinimap(previous => !previous)}
               >
                 <MapIcon size={13} />
-              </button>
-              <button
-                type="button"
+              </IconButton>
+              <IconButton variant="quiet"
+                label="Alternar quebra de linha"
                 className={`code-action-btn ${wordWrap ? 'active' : ''}`}
                 title="Alternar quebra de linha"
                 onClick={() => setWordWrap(previous => !previous)}
               >
                 <WrapText size={13} />
-              </button>
-              <button
-                type="button"
+              </IconButton>
+              <IconButton variant="quiet"
+                label="Recarregar do disco"
                 className="code-action-btn"
                 title="Recarregar do disco"
                 onClick={() => void openFile(activeTab.path, { forceReload: true })}
               >
                 <RefreshCw size={13} />
-              </button>
+              </IconButton>
             </div>
           </div>
         )}
@@ -762,17 +776,20 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
           </div>
         )}
 
-        <div className="code-editor-stage">
+        <div className="code-editor-stage" id={tabId + '-panel'} role={activeTab ? 'tabpanel' : undefined}
+          aria-labelledby={activeTab ? tabId + '-tab-' + tabs.indexOf(activeTab) : undefined}>
           {!activeTab ? (
-            <div className="code-placeholder">
-              <div className="empty-icon"><Code2 size={24} /></div>
-              <strong>Visualização de código (Monaco)</strong>
-              <p>Selecione um arquivo no explorador à esquerda ou use a busca para abrir.</p>
-            </div>
+            <EmptyState density="plain" className="code-placeholder" title={failedFile ? 'Não foi possível abrir o arquivo' : 'Abra um arquivo'}
+              icon={<Code2 size={24}/>} action={<>
+                {failedFile && <Button onClick={() => void openFile(failedFile, { forceReload: true })}>Tentar novamente</Button>}
+                {(!sidebarOpen || failedFile) && <Button variant="primary" onClick={() => changeExplorer(true)}>
+                  {sidebarOpen ? 'Buscar outro arquivo' : 'Mostrar explorador'}
+                </Button>}
+              </>}>
+              {failedFile || (sidebarOpen ? 'Selecione um arquivo no explorador ou use a busca.' : 'Mostre o explorador para navegar ou buscar arquivos neste projeto.')}
+            </EmptyState>
           ) : activeTab.loading ? (
-            <div className="code-placeholder">
-              <p>Carregando {activeTab.name}…</p>
-            </div>
+            <LoadingState className="code-placeholder">Carregando {activeTab.name}…</LoadingState>
           ) : activeTab.tooLarge ? (
             <div className="code-placeholder">
               <div className="empty-icon"><FileText size={24} /></div>
@@ -784,6 +801,7 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
               <div className="empty-icon"><FileText size={24} /></div>
               <strong>Arquivo binário</strong>
               <p>Este arquivo não contém texto legível para exibição no editor.</p>
+              <Button onClick={() => changeExplorer(true)}>Abrir outro arquivo</Button>
             </div>
           ) : diffMode ? (
             diffLoading ? (
@@ -793,7 +811,13 @@ export function CodeViewer({ project, openRequest }: { project: string | null; o
                 <div className="empty-icon"><GitCompare size={24} /></div>
                 <strong>Diff indisponível</strong>
                 <p>{diffOriginal.reason || 'Não foi possível comparar com o Git HEAD.'}</p>
+                <Button onClick={() => setDiffMode(false)}>Voltar ao editor</Button>
               </div>
+            ) : diffOriginal?.content === activeTab.content ? (
+              <EmptyState density="plain" className="code-placeholder" title="Sem diferenças com Git HEAD"
+                icon={<GitCompare size={24}/>} action={<Button onClick={() => setDiffMode(false)}>Voltar ao editor</Button>}>
+                O conteúdo aberto corresponde à versão registrada no Git.
+              </EmptyState>
             ) : (
               <DiffEditor
                 height="100%"

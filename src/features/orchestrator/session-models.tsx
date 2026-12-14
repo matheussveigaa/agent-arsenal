@@ -1,4 +1,6 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState } from 'react';
+import { isRegisteredProvider, ModelFields } from '../../shared/ui/providers';
+import { LoadingState } from '../../shared/ui/ui';
 import { ChevronRight } from 'lucide-react';
 import './session-models.css';
 
@@ -14,20 +16,12 @@ export type SessionModel = { model?: string; effort?: string };
 type ModelPreference = SessionModel & { automatic?: boolean };
 type SessionDefaults = { driver: string; models: Record<string, ModelPreference> };
 const defaultsKey = 'arsenal.sessionDefaults';
-const codexIcon = new URL('../../shared/assets/codex-icon.png', import.meta.url).href;
-const antigravityIcon = new URL('../../shared/assets/antigravity-icon.svg', import.meta.url).href;
-export const providerIcons: Record<string, ReactNode> = {
-  claude: '✳',
-  codex: <img src={codexIcon} alt="" className="provider-logo-image" />,
-  antigravity: <img src={antigravityIcon} alt="" className="provider-logo-image" />,
-};
-
-export function useSessionDefaults() {
+export function useSessionDefaults(harnesses: readonly { id: string }[] = []) {
   const [defaults, setDefaults] = useState<SessionDefaults>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(defaultsKey) ?? 'null') as Partial<SessionDefaults> | null;
       return {
-        driver: saved?.driver && Object.hasOwn(providerIcons, saved.driver) ? saved.driver : 'claude',
+        driver: typeof saved?.driver === 'string' && saved.driver.trim() ? saved.driver : 'claude',
         models: saved?.models ?? {},
       };
     } catch {
@@ -40,7 +34,9 @@ export function useSessionDefaults() {
     catch { /* Keep the selection for the current run if storage is unavailable. */ }
   }, [defaults]);
 
-  const { driver, models } = defaults;
+  const { models } = defaults;
+  const driver = isRegisteredProvider(defaults.driver) || harnesses.some(item => item.id === defaults.driver)
+    ? defaults.driver : harnesses[0]?.id ?? 'claude';
   return {
     driver,
     selectDriver: (driver: string) => setDefaults(previous => ({ ...previous, driver })),
@@ -157,24 +153,13 @@ export function useSessionModels({ workspace, driver, binary, visible, subagent,
             <label><input type="checkbox" checked={automatic}
               onChange={event => savePreference(event.target.checked ? { ...preference, automatic: true } : value)}/> Selecionar pela tarefa</label>
           </div>}
-          {loading ? <p role="status">Consultando modelos do harness…</p> : <>
-            <div className="model-inputs">
-              <label htmlFor="session-model">Modelo
-                {models.length ? <select id="session-model" className="session-skill" value={value.model ?? ''}
-                  onChange={event => selectModel(event.target.value)}>
-                  <option value="">Padrão do harness</option>
-                  {models.filter(item => item.id !== 'default').map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
-                </select> : <input id="session-model" type="text" value={value.model ?? ''} maxLength={160}
-                  placeholder="Padrão do harness" onChange={event => selectModel(event.target.value.trim())}/>}
-              </label>
-              {!!model?.efforts.length && <label htmlFor="session-effort">Esforço
-                <select id="session-effort" className="session-skill" value={value.effort ?? ''}
-                  onChange={event => savePreference({ ...value, effort: event.target.value || undefined })}>
-                  <option value="">{value.model && model.defaultEffort ? `Padrão (${levelLabels[model.defaultEffort]})` : 'Padrão'}</option>
-                  {model.efforts.map(level => <option key={level} value={level}>{levelLabels[level] ?? level}</option>)}
-                </select>
-              </label>}
-            </div>
+          {loading ? <LoadingState>Consultando modelos do harness…</LoadingState> : <>
+            <ModelFields id="session-model" catalog={models.filter(item => item.id !== 'default')}
+              model={value.model} effort={value.effort} efforts={model?.efforts ?? []} effortVisible={Boolean(model?.efforts.length)}
+              effortLabel={level => levelLabels[level] ?? level} defaultModel="Padrão do harness"
+              defaultEffort={value.model && model?.defaultEffort ? 'Padrão (' + (levelLabels[model.defaultEffort] ?? model.defaultEffort) + ')' : 'Padrão'}
+              modelMode={models.length ? 'select' : 'text'} onModel={id => selectModel(models.length ? id : id.trim())}
+              onEffort={effort => savePreference({ ...value, effort: effort || undefined })}/>
             {suggestion && <p role="status">{suggestion.reason}</p>}
             {!models.length && <div className="model-toolbar">
               <p>Catálogo indisponível. Você pode usar o padrão ou informar um modelo pelo ID.</p>

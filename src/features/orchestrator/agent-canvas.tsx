@@ -1,4 +1,5 @@
-import { Bell, Ellipsis, Expand, Shrink, Workflow, Undo2, MessageCircle, Maximize, Minus, Network, Plus, PencilLine, Trash2 } from 'lucide-react';
+import { Button, EmptyState, InlineNotice, LoadingState } from '../../shared/ui/ui';
+import { Bell, Ellipsis, Expand, Shrink, Workflow, Undo2, MessageCircle, Maximize, Minus, Network, Plus } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { CanvasSidebar } from './canvas-sidebar';
@@ -514,7 +515,7 @@ export function AgentCanvas(props: {
       </header>
       <div className="agent-canvas-toolbar canvas-dock" hidden={!!focused}>
         <div className="agent-canvas-tools">
-          <button className="primary ui-compact" disabled={loading || pending?.starting}
+          <button className={visible.length || pending || layout.areas?.length ? 'primary ui-compact' : 'ui-secondary'} disabled={loading || pending?.starting}
             onClick={() => launch()}>
             <Plus size={15}/> {pending && !pending.starting ? 'Consultar lançamento' : 'Novo'}
           </button>
@@ -531,7 +532,7 @@ export function AgentCanvas(props: {
             aria-label={historyEntry.organization ? 'Desfazer organização' : 'Desfazer alteração no Canvas'} onClick={undo}><Undo2 size={15}/></button>}
         </div>
       </div>
-      {saveFailed && <div role="alert" className="notice">Não foi possível salvar o layout do Canvas.</div>}
+      {saveFailed && <InlineNotice tone="error">Não foi possível salvar o layout do Canvas.</InlineNotice>}
       <div ref={viewport} className="agent-canvas-viewport" data-focus={!!focused || undefined}
         style={{ backgroundSize: (24 * Math.max(.55, camera.zoom)) + 'px ' + (24 * Math.max(.55, camera.zoom)) + 'px, cover',
           backgroundPosition: camera.x + 'px ' + camera.y + 'px, center' }} tabIndex={0} role="region" aria-label="Quadro de sessões"
@@ -584,11 +585,17 @@ export function AgentCanvas(props: {
             setLayout(previous => ({ ...previous, camera: { ...current, x: current.x + dx, y: current.y + dy } }));
           }
         }}>
-        {!visible.length && !pending && !layout.areas?.length && <div className="agent-canvas-empty">
-          <Network size={38} aria-hidden="true"/>
-          <strong>{loading ? 'Carregando sessões…' : 'Nenhuma sessão nesta vista'}</strong>
-          {!loading && <span>Use + Novo ou clique com o botão direito no quadro para começar.</span>}
-        </div>}
+        {!visible.length && !pending && (view !== 'all' || !layout.areas?.length) && (loading
+          ? <LoadingState className="agent-canvas-empty">Carregando sessões…</LoadingState>
+          : <EmptyState density="plain" className="agent-canvas-empty" title="Nenhuma sessão nesta vista" icon={<Network size={32}/>}
+            action={<div className="ui-actions">
+              <Button variant="primary" onClick={() => launch()}><Plus size={14} aria-hidden="true"/> Novo</Button>
+              {view !== 'all' && sessions.some(session => !props.hiddenIds.has(session.id)) &&
+                <Button onClick={() => props.selectView('all')}>Limpar filtros</Button>}
+              {props.hiddenIds.size > 0 && <Button onClick={props.openHidden}>Ver abas ocultas</Button>}
+            </div>}>
+            Crie uma sessão para começar ou use o menu do quadro para configurar uma área.
+          </EmptyState>)}
         <div ref={world} className="agent-canvas-world" data-detail={detail} data-smooth={smooth && !focused || undefined}
           onTransitionEnd={event => { if (event.target === event.currentTarget) setSmooth(false); }}
           style={{ transform: focused ? 'none' : `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})` }}>

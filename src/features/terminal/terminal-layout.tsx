@@ -4,15 +4,16 @@ import { AppWindow, ChevronDown, ChevronUp, Maximize2, Minimize2, PanelBottom } 
 import './terminal-layout.css';
 
 const MIN_HEIGHT = 240;
+const EMPTY_HEIGHT = 132;
 const WORKSPACE_MIN_HEIGHT = 160;
 const settingsKey = 'arsenal-terminal-layout';
 
-function loadHeight(): number {
+function loadHeight(): number | undefined {
   try {
     const settings = JSON.parse(localStorage.getItem(settingsKey) || '{}');
-    if (typeof settings?.height === 'number' && Number.isFinite(settings.height)) return Math.max(MIN_HEIGHT, settings.height);
+    if (typeof settings?.height === 'number' && Number.isFinite(settings.height)) return Math.max(EMPTY_HEIGHT, settings.height);
   } catch { /* Optional preference. */ }
-  return 340;
+  return undefined;
 }
 
 export function TerminalLayout({
@@ -22,6 +23,7 @@ export function TerminalLayout({
   onCollapsedChange,
   embedded = false,
   toolbarAction,
+  compactWhenEmpty = false,
 }: {
   children(host: Document): ReactNode;
   onError(message: string): void;
@@ -29,6 +31,7 @@ export function TerminalLayout({
   onCollapsedChange?(collapsed: boolean): void;
   embedded?: boolean;
   toolbarAction?: ReactNode;
+  compactWhenEmpty?: boolean;
 }) {
   const [height, setHeight] = useState(loadHeight);
   const [popup, setPopup] = useState<Window | null>(null);
@@ -46,7 +49,10 @@ export function TerminalLayout({
   const mount = useRef<HTMLDivElement>(null);
   const popupRef = useRef<Window | null>(null);
   const drag = useRef<{ y: number; height: number; current: number } | null>(null);
-  const actualHeight = maximized ? limit : Math.min(Math.max(height, minHeight), limit);
+  const emptyDock = compactWhenEmpty && !popup && !embedded;
+  const compact = emptyDock && !maximized && (height ?? EMPTY_HEIGHT) < MIN_HEIGHT;
+  const effectiveMinimum = emptyDock ? Math.min(EMPTY_HEIGHT, minHeight) : minHeight;
+  const actualHeight = maximized ? limit : Math.min(Math.max(height ?? (emptyDock ? EMPTY_HEIGHT : 340), effectiveMinimum), limit);
 
   useLayoutEffect(() => {
     host.className = 'terminal-host' + (popup ? ' detached' : '');
@@ -58,6 +64,7 @@ export function TerminalLayout({
   }, [host]);
 
   useEffect(() => {
+    if (height === undefined) return;
     try { localStorage.setItem(settingsKey, JSON.stringify({ height })); } catch { /* Optional preference. */ }
   }, [height]);
 
@@ -126,7 +133,7 @@ export function TerminalLayout({
   }
 
   function clampHeight(next: number) {
-    return Math.min(Math.max(next, minHeight), limit);
+    return Math.min(Math.max(next, effectiveMinimum), limit);
   }
 
   function resizeTo(next: number) {
@@ -152,10 +159,10 @@ export function TerminalLayout({
         <button type="button" className="context-action" onClick={() => reattach()}><PanelBottom size={15}/> Encaixar embaixo</button>
       </>}
     </div>
-    {createPortal(<section className={'terminal-dock' + (collapsed && !popup ? ' collapsed' : '')}
+    {createPortal(<section className={'terminal-dock' + (collapsed && !popup ? ' collapsed' : '') + (compact ? ' terminal-dock--compact' : '')}
       aria-label={embedded ? 'Conversa da sessão' : 'Terminal'}>
       {!embedded && !popup && !collapsed && <div className="terminal-resize" tabIndex={0} role="separator" aria-orientation="horizontal"
-        aria-label="Altura do terminal" aria-valuemin={minHeight} aria-valuemax={limit} aria-valuenow={actualHeight}
+        aria-label="Altura do terminal" aria-valuemin={effectiveMinimum} aria-valuemax={limit} aria-valuenow={actualHeight}
         onPointerDown={event => {
           if (event.button !== 0) return;
           event.preventDefault();
@@ -173,7 +180,7 @@ export function TerminalLayout({
         onKeyDown={event => {
           if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
           event.preventDefault();
-          resizeTo(event.key === 'Home' ? minHeight : event.key === 'End' ? limit : actualHeight + (event.key === 'ArrowUp' ? 24 : -24));
+          resizeTo(event.key === 'Home' ? effectiveMinimum : event.key === 'End' ? limit : actualHeight + (event.key === 'ArrowUp' ? 24 : -24));
         }} />}
       {!embedded && <div className="terminal-toolbar">
         <strong>Terminal</strong>

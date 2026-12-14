@@ -2,7 +2,7 @@
   min-width: 0;
   margin: 16px 0 0;
   padding: 10px 12px 12px;
-  border: 1px solid #38423a;
+  border: 1px solid var(--border-strong);
   border-radius: 7px;
 }
 .model-disclosure .model-fields {
@@ -20,7 +20,7 @@
 }
 .model-fields legend {
   padding: 0 5px;
-  color: #cdd6ce;
+  color: var(--text-secondary);
   font-size: 12px;
 }
 .model-inputs {
@@ -44,10 +44,10 @@
 }
 .model-inputs input {
   padding: 8px;
-  border: 1px solid #38423a;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  background: #111614;
-  color: #e4ece3;
+  background: var(--bg-input);
+  color: var(--text-primary);
   font: inherit;
   font-size: 12px;
   letter-spacing: normal;
@@ -64,10 +64,10 @@
   align-items: center;
   gap: 6px;
   margin-bottom: 10px;
-  color: #cdd6ce;
+  color: var(--text-secondary);
   font-size: 11px;
   letter-spacing: normal;
 }
-.model-toolbar input { accent-color: #c5f477; }
+.model-toolbar input { accent-color: var(--accent); }
 .model-fields p { margin-top: 7px; font-size: 11px; }
 .provider-logo-image { width: 1em; height: 1em; vertical-align: middle; }

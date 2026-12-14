@@ -13,8 +13,10 @@ import {
 } from 'lucide-react';
 import type { TelemetryProviderUsage, TelemetrySnapshot } from '../../../shared/ipc';
 import type { ProviderLimit } from '../orchestrator/conversation-usage';
-import { providerIcons } from '../orchestrator/session-models';
-import { ErrorAlert } from '../../shared/ui/ui';
+import { ProviderIcon } from '../../shared/ui/providers';
+import { ActionBar, MetricCard, PathActions, SectionHeader, SwitchField } from '../../shared/ui/patterns';
+import { Button, LoadingState, ErrorAlert } from '../../shared/ui/ui';
+
 import './telemetry.css';
 
 const integerFormat = new Intl.NumberFormat('pt-BR');
@@ -102,12 +104,23 @@ export function TelemetryView() {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [error, setError] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
+  const [pathError, setPathError] = useState('');
+  const [limitQuery, setLimitQuery] = useState<'idle' | 'complete' | 'failed'>('idle');
+  const [limitError, setLimitError] = useState('');
+  const [clock, setClock] = useState(Date.now);
+  const nextReset = data?.providers.flatMap(provider => provider.limits)
+    .map(limit => (limit.resetsAt ?? 0) * 1000).filter(reset => reset > clock).sort((a, b) => a - b)[0];
+  useEffect(() => {
+    if (!nextReset) return;
+    const timer = window.setTimeout(() => setClock(Date.now()), Math.min(2_147_483_647, Math.max(0, nextReset - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [nextReset]);
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setRefreshing(true);
     try {
       const next = await window.arsenal.telemetrySnapshot();
-      setData(next);
+      setData(previous => previous && previous.collectedAt > next.collectedAt ? previous : next);
       setError('');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -146,32 +159,35 @@ export function TelemetryView() {
 
   async function refreshLimits() {
     setProbingLimits(true);
-    setError('');
+    setLimitError('');
     try {
       const next = await window.arsenal.telemetryRefreshLimits();
-      setData(next);
+      setData(previous => previous && previous.collectedAt > next.collectedAt ? previous : next);
+      setLimitQuery('complete');
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setLimitQuery('failed');
+      setLimitError(err instanceof Error ? err.message : String(err));
     } finally {
       setProbingLimits(false);
     }
   }
 
   async function openPath(targetPath: string) {
-    setError('');
+    setPathError('');
     try {
       await window.arsenal.telemetryOpenPath(targetPath);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setPathError(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function copyPath(key: string, targetPath: string) {
+    setPathError('');
     try {
       await window.arsenal.copyTerminal(targetPath);
       setCopiedKey(key);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setPathError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -179,7 +195,7 @@ export function TelemetryView() {
     return (
       <section className="telemetry-view" aria-label="Telemetria e armazenamento">
         <div className="telemetry-section">
-          <p className="telemetry-muted">Coletando telemetria de memória, provedores e espaço em disco…</p>
+          <LoadingState>Coletando telemetria de memória, provedores e espaço em disco…</LoadingState>
         </div>
       </section>
     );
@@ -199,7 +215,7 @@ export function TelemetryView() {
   }
 
   const { memory, providers, disk } = data;
-  const now = data.collectedAt;
+  const now = Math.max(clock, data.collectedAt);
   const otherSystemBytes = Math.max(0, memory.systemUsedBytes - memory.combinedAppBytes);
   const ramTotal = Math.max(1, memory.systemTotalBytes);
   const diskTotal = Math.max(1, disk.totalUserDataBytes);
@@ -215,16 +231,21 @@ export function TelemetryView() {
   const renderProviderLimits = (provider: TelemetryProviderUsage) => {
     const activeLimits = provider.limits.filter(limit => !limit.resetsAt || limit.resetsAt * 1000 > now);
     if (!activeLimits.length) {
-      return (
-        <p className="telemetry-muted">
-          {provider.available
-            ? 'Clique em "Atualizar limites" para consultar as cotas atuais da conta.'
-            : 'CLI não encontrado neste ambiente.'}
-        </p>
-      );
+      const message = !provider.available ? 'CLI não encontrado neste ambiente.'
+        : !provider.canProbeLimits ? 'Consulta de cotas indisponível para este provedor.'
+        : probingLimits ? 'Consultando limites…'
+        : (provider.limitQueryFailed || limitQuery === 'failed') ? 'Falha na consulta de cotas. Tente atualizar novamente.'
+        : provider.limits.length ? 'Cota anterior vencida. Atualize para consultar o período atual.'
+        : limitQuery === 'complete' ? 'A consulta não retornou cotas para esta conta.'
+        : 'Cota ainda não consultada. Use Atualizar limites.';
+      return <p className="telemetry-muted" data-telemetry-quota-state={
+        !provider.available || !provider.canProbeLimits ? 'unavailable' : probingLimits ? 'loading'
+          : (provider.limitQueryFailed || limitQuery === 'failed') ? 'failed' : provider.limits.length ? 'expired' : limitQuery === 'complete' ? 'no-data' : 'unqueried'
+      }>{message}</p>;
     }
     return (
-      <div className="telemetry-compact-list">
+      <div className="telemetry-compact-list" data-telemetry-quota-state="active">
+        {provider.limitQueryFailed && !probingLimits && <p className="telemetry-muted" role="status">Falha ao atualizar. Exibindo a última consulta disponível.</p>}
         {activeLimits.map(limit => {
           const level = limit.remaining <= 15 ? 'low' : limit.remaining <= 40 ? 'medium' : '';
           return (
@@ -255,110 +276,55 @@ export function TelemetryView() {
         <div className="telemetry-toolbar-meta">
           <span>Atualizado às <strong>{timeFormat.format(data.collectedAt)}</strong></span>
           <span>Uptime do app: <strong>{formatUptime(memory.uptimeSeconds)}</strong></span>
-          <label className="telemetry-auto-toggle">
-            <input
-              type="checkbox"
-              checked={autoRefresh}
-              onChange={event => setAutoRefresh(event.target.checked)}
-            />
-            Atualização automática (5s)
-          </label>
+          <SwitchField className="telemetry-auto-toggle" label="Atualização automática (5s)"
+            checked={autoRefresh} onChange={setAutoRefresh}/>
         </div>
-        <div className="telemetry-toolbar-actions">
-          <button
-            type="button"
-            className="context-action"
-            disabled={probingLimits}
-            onClick={() => void refreshLimits()}
-          >
-            <Gauge size={14} className={probingLimits ? 'telemetry-spin' : ''} />
+        <ActionBar className="telemetry-toolbar-actions">
+          <Button busy={probingLimits} onClick={() => void refreshLimits()}>
+            <Gauge size={14} aria-hidden="true" className={probingLimits ? 'telemetry-spin' : ''}/>
             {probingLimits ? 'Consultando limites…' : 'Atualizar limites'}
-          </button>
-          <button
-            type="button"
-            className="primary ui-compact"
-            disabled={refreshing}
-            onClick={() => void load(false)}
-          >
-            <RefreshCw size={14} className={refreshing ? 'telemetry-spin' : ''} />
+          </Button>
+          <Button variant="primary" busy={refreshing} onClick={() => void load(false)}>
+            <RefreshCw size={14} aria-hidden="true" className={refreshing ? 'telemetry-spin' : ''}/>
             {refreshing ? 'Atualizando…' : 'Atualizar agora'}
-          </button>
-        </div>
+          </Button>
+        </ActionBar>
       </div>
+      {limitError && <ErrorAlert onDismiss={() => setLimitError('')}>{limitError}</ErrorAlert>}
 
       <div className="telemetry-kpis">
-        <article className="telemetry-kpi" data-telemetry-kpi="app-memory">
-          <div className="telemetry-kpi-top">
-            <span>Memória do App</span>
-            <Activity size={16} />
-          </div>
-          <div className="telemetry-kpi-value">{formatBytes(memory.combinedAppBytes)}</div>
-          <div className="telemetry-kpi-sub">
-            {percentFormat.format(memory.appSharePercent)}% da RAM da máquina · {memory.processes.length} processos Electron
-            {memory.childProcessesBytes > 0 ? ` + ${formatBytes(memory.childProcessesBytes)} em CLIs` : ''}
-          </div>
-        </article>
-
-        <article className="telemetry-kpi" data-telemetry-kpi="system-memory">
-          <div className="telemetry-kpi-top">
-            <span>Memória da Máquina</span>
-            <Cpu size={16} />
-          </div>
-          <div className="telemetry-kpi-value">{formatBytes(memory.systemUsedBytes)} / {formatBytes(memory.systemTotalBytes)}</div>
-          <div className="telemetry-kpi-sub">
-            {formatBytes(memory.systemFreeBytes)} livres · {memory.cpuCount} núcleos de CPU
-          </div>
-        </article>
-
-        <article className="telemetry-kpi" data-telemetry-kpi="provider-tokens">
-          <div className="telemetry-kpi-top">
-            <span>Consumo de Provedores</span>
-            <Layers size={16} />
-          </div>
-          <div className="telemetry-kpi-value">{formatTokens(data.totalTokensAllProviders)} tokens</div>
-          <div className="telemetry-kpi-sub">
-            {integerFormat.format(data.totalSessionsAllProviders)} sessões registradas · {memory.activeSessions.length} ativas agora
-          </div>
-        </article>
-
-        <article className="telemetry-kpi" data-telemetry-kpi="disk-space">
-          <div className="telemetry-kpi-top">
-            <span>Espaço em Disco</span>
-            <HardDrive size={16} />
-          </div>
-          <div className="telemetry-kpi-value">{formatBytes(disk.totalUserDataBytes)}</div>
-          <div className="telemetry-kpi-sub">
-            {integerFormat.format(disk.totalUserDataFiles)} arquivos · {formatBytes(disk.contextMemoryBytes)} em memórias
-          </div>
-        </article>
+        <MetricCard className="telemetry-kpi" classPrefix="telemetry-kpi" data-telemetry-kpi="app-memory"
+          label="Memória do App" icon={<Activity size={16}/>} value={formatBytes(memory.combinedAppBytes)}
+          detail={percentFormat.format(memory.appSharePercent) + '% da RAM da máquina · ' + memory.processes.length + ' processos Electron'
+            + (memory.childProcessesBytes > 0 ? ' + ' + formatBytes(memory.childProcessesBytes) + ' em CLIs' : '')}/>
+        <MetricCard className="telemetry-kpi" classPrefix="telemetry-kpi" data-telemetry-kpi="system-memory"
+          label="Memória da Máquina" icon={<Cpu size={16}/>} value={formatBytes(memory.systemUsedBytes) + ' / ' + formatBytes(memory.systemTotalBytes)}
+          detail={formatBytes(memory.systemFreeBytes) + ' livres · ' + memory.cpuCount + ' núcleos de CPU'}/>
+        <MetricCard className="telemetry-kpi" classPrefix="telemetry-kpi" data-telemetry-kpi="provider-tokens"
+          label="Consumo de Provedores" icon={<Layers size={16}/>} value={formatTokens(data.totalTokensAllProviders)} unit="tokens"
+          detail={integerFormat.format(data.totalSessionsAllProviders) + ' sessões registradas até ' + dateTimeFormat.format(data.collectedAt)
+            + ' · ' + memory.activeSessions.length + ' ativas agora'}/>
+        <MetricCard className="telemetry-kpi" classPrefix="telemetry-kpi" data-telemetry-kpi="disk-space"
+          label="Espaço em Disco" icon={<HardDrive size={16}/>} value={formatBytes(disk.totalUserDataBytes)}
+          detail={integerFormat.format(disk.totalUserDataFiles) + ' arquivos · ' + formatBytes(disk.contextMemoryBytes) + ' em memórias'}/>
       </div>
 
       {/* 1. Pastas de configurações e memórias */}
       <section className="telemetry-section" aria-label="Pastas de configurações e memórias">
-        <div className="telemetry-section-head">
-          <div>
-            <h2><FolderOpen size={17} /> Pastas de Configurações e Memórias</h2>
-            <p>Caminhos exatos onde o Agent Arsenal armazena configurações, histórico de sessões, notas e repasses.</p>
-          </div>
-          <span className="telemetry-badge ok">{formatBytes(disk.totalUserDataBytes)} no perfil</span>
-        </div>
+        <SectionHeader className="telemetry-section-head" title="Pastas de Configurações e Memórias" icon={<FolderOpen size={17}/>}
+          description="Caminhos de configurações, sessões, notas e repasses."
+          actions={<span className="telemetry-badge ok">{formatBytes(disk.totalUserDataBytes)} no perfil</span>}/>
 
+        {pathError && <ErrorAlert onDismiss={() => setPathError('')}>{pathError}</ErrorAlert>}
         <div className="telemetry-paths-highlight">
           <div className="telemetry-path-card featured" data-telemetry-path="user-data">
             <div className="telemetry-path-card-head">
               <strong>Pasta de configurações do app</strong>
               <span className="telemetry-badge">{formatBytes(disk.totalUserDataBytes)}</span>
             </div>
-            <div className="telemetry-path-code">{disk.userDataPath}</div>
-            <div className="telemetry-path-actions">
-              <button type="button" className="telemetry-mini-btn" onClick={() => void openPath(disk.userDataPath)}>
-                <FolderOpen size={13} /> Abrir pasta
-              </button>
-              <button type="button" className="telemetry-mini-btn" onClick={() => void copyPath('user-data', disk.userDataPath)}>
-                {copiedKey === 'user-data' ? <Check size={13} /> : <Copy size={13} />}
-                {copiedKey === 'user-data' ? 'Copiado' : 'Copiar caminho'}
-              </button>
-            </div>
+            <PathActions className="telemetry-path-actions" buttonClassName="telemetry-mini-btn" pathClassName="telemetry-path-code" path={disk.userDataPath} copied={copiedKey === 'user-data'}
+              onOpen={() => void openPath(disk.userDataPath)}
+              onCopy={() => void copyPath('user-data', disk.userDataPath)}/>
           </div>
 
           <div className="telemetry-path-card featured" data-telemetry-path="context-memory">
@@ -366,21 +332,9 @@ export function TelemetryView() {
               <strong>Pasta de memórias e sessões</strong>
               <span className="telemetry-badge">{formatBytes(disk.contextMemoryBytes)}</span>
             </div>
-            <div className="telemetry-path-code">{disk.contextMemoryPath}</div>
-            <div className="telemetry-path-actions">
-              <button
-                type="button"
-                className="telemetry-mini-btn"
-                disabled={!disk.locations.find(loc => loc.id === 'context-memory')?.exists}
-                onClick={() => void openPath(disk.contextMemoryPath)}
-              >
-                <FolderOpen size={13} /> Abrir pasta
-              </button>
-              <button type="button" className="telemetry-mini-btn" onClick={() => void copyPath('context-memory', disk.contextMemoryPath)}>
-                {copiedKey === 'context-memory' ? <Check size={13} /> : <Copy size={13} />}
-                {copiedKey === 'context-memory' ? 'Copiado' : 'Copiar caminho'}
-              </button>
-            </div>
+            <PathActions className="telemetry-path-actions" buttonClassName="telemetry-mini-btn" pathClassName="telemetry-path-code" path={disk.contextMemoryPath} copied={copiedKey === 'context-memory'}
+              openDisabled={!disk.locations.find(loc => loc.id === 'context-memory')?.exists} onOpen={() => void openPath(disk.contextMemoryPath)}
+              onCopy={() => void copyPath('context-memory', disk.contextMemoryPath)}/>
           </div>
 
           {disk.currentProjectMemoryPath && (
@@ -389,16 +343,9 @@ export function TelemetryView() {
                 <strong>Memórias do projeto atual</strong>
                 <span className="telemetry-badge ok">Selecionado</span>
               </div>
-              <div className="telemetry-path-code">{disk.currentProjectMemoryPath}</div>
-              <div className="telemetry-path-actions">
-                <button type="button" className="telemetry-mini-btn" onClick={() => void openPath(disk.currentProjectMemoryPath!)}>
-                  <FolderOpen size={13} /> Abrir pasta
-                </button>
-                <button type="button" className="telemetry-mini-btn" onClick={() => void copyPath('current-project', disk.currentProjectMemoryPath!)}>
-                  {copiedKey === 'current-project' ? <Check size={13} /> : <Copy size={13} />}
-                  {copiedKey === 'current-project' ? 'Copiado' : 'Copiar caminho'}
-                </button>
-              </div>
+              <PathActions className="telemetry-path-actions" buttonClassName="telemetry-mini-btn" pathClassName="telemetry-path-code" path={disk.currentProjectMemoryPath!} copied={copiedKey === 'current-project'}
+              onOpen={() => void openPath(disk.currentProjectMemoryPath!)}
+              onCopy={() => void copyPath('current-project', disk.currentProjectMemoryPath!)}/>
             </div>
           )}
         </div>
@@ -409,7 +356,7 @@ export function TelemetryView() {
         <div className="telemetry-section-head">
           <div>
             <h2><Layers size={17} /> Consumo por Provedor</h2>
-            <p>Todos os tokens e sessões registrados em Claude Code, OpenAI Codex e Antigravity (incluindo sessões ativas, arquivadas e excluídas).</p>
+            <p>Total acumulado dos provedores, incluindo sessões ativas, arquivadas e excluídas.</p>
           </div>
           <span className="telemetry-badge ok">{formatTokens(tokensTotal)} tokens no total</span>
         </div>
@@ -448,7 +395,7 @@ export function TelemetryView() {
             <article key={provider.id} className="telemetry-provider-card" data-telemetry-provider={provider.id}>
               <div className="telemetry-provider-head">
                 <div className="telemetry-provider-title">
-                  <span className={`harness-logo ${provider.id}`}>{providerIcons[provider.id]}</span>
+                  <ProviderIcon id={provider.id} className={`harness-logo ${provider.id}`}/>
                   <div>
                     <strong>{provider.displayName}</strong>
                     <small>CLI: <code>{provider.cli}</code></small>

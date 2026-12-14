@@ -49,7 +49,7 @@
 
 .telemetry-kpis {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(225px, 100%), 1fr));
   gap: 14px;
 }
 
@@ -522,3 +522,12 @@
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
+
+.telemetry-kpi { position: relative; min-width: 0; }
+.telemetry-kpi-icon { position: absolute; top: var(--space-4); right: var(--space-4); color: var(--accent); }
+.telemetry-kpi-body { display: grid; gap: var(--space-2); }
+.telemetry-kpi-label { padding-right: 24px; font-size: var(--font-meta); font-weight: 700; color: var(--text-dim); }
+.telemetry-kpi-sub { display: block; font-weight: 400; letter-spacing: 0; margin-top: var(--space-2); }
+.telemetry-kpi-value small { font-size: var(--font-body); }
+.telemetry-path-card .ui-path { display: grid; align-items: start; }
+.telemetry-view .ui-section-header h2 { display: inline; }

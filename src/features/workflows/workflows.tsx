@@ -1,11 +1,13 @@
+import { Button, ConfirmDialog, EmptyState, ErrorAlert, Modal, SearchField, TextArea, TextInput } from '../../shared/ui/ui';
+import { ModelFields, ProviderBadge } from '../../shared/ui/providers';
+import { StatusBadge } from '../../shared/ui/patterns';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowRight, Blocks, Bot, CheckCircle2, ClipboardCheck, Clock, Copy, Download,
-  FileText, Flag, GitBranch, GitFork, LoaderCircle, PauseCircle, Play, Plus, Repeat, Save, Search, SkipForward, Trash2, User, X,
+  FileText, Flag, GitBranch, GitFork, LoaderCircle, PauseCircle, Play, Plus, Repeat, Save, SkipForward, Trash2, User, X,
 } from 'lucide-react';
 import { levelLabels, useHarnessModelCatalog, type SessionModel } from '../orchestrator/session-models';
 import './workflows.css';
-import { ConfirmDialog, EmptyState, ErrorAlert } from '../../shared/ui/ui';
 import { SubagentScopeFields } from '../../shared/ui/subagent-scope';
 import type { SubagentScope } from '../../../shared/ipc';
 import {
@@ -19,7 +21,7 @@ import {
 
 type SkillRef = { id: string; scope: string };
 type Skill = SkillRef & { name: string; usable: boolean };
-type Provider = 'claude' | 'codex' | 'antigravity';
+type Provider = string;
 type WorkflowHarness = { id: string; name: string; path: string | null };
 type LoopConfig = { maxIterations: number; onLimit: string | null; delaySeconds?: number };
 type Transition = { event: string; target: string | null; parallel?: string[]; waitForSubagents?: boolean; loop?: LoopConfig };
@@ -441,12 +443,11 @@ function WorkflowModelFields({ workspace, harnesses, settings, onChange }: {
   onChange(settings: Step['models']): void;
 }) {
   const [selectedProvider, setSelectedProvider] = useState('');
-  const available = harnesses.filter((harness): harness is WorkflowHarness & { id: Provider; path: string } =>
-    Boolean(harness.path) && (harness.id === 'claude' || harness.id === 'codex' || harness.id === 'antigravity'));
+  const available = harnesses.filter(harness => Boolean(harness.path));
   const active = available.find(item => item.id === selectedProvider)
     ?? available.find(item => settings?.[item.id]) ?? available[0];
   const { models } = useHarnessModelCatalog(workspace, active?.id ?? '', active?.path, Boolean(active));
-  if (!active) return <p className="hint">Nenhum provedor disponível. Instale Claude Code, Codex ou Antigravity para configurar modelo e esforço.</p>;
+  if (!active) return <p className="hint">Nenhum provedor disponível. Instale um CLI compatível para configurar modelo e esforço.</p>;
 
   const provider = active.id;
   const value = settings?.[provider];
@@ -464,24 +465,19 @@ function WorkflowModelFields({ workspace, harnesses, settings, onChange }: {
           return <button key={item.id} type="button"
             className={`wf-pill-btn ${item.id === provider ? 'active' : ''} ${configured ? 'configured' : ''}`}
             onClick={() => setSelectedProvider(item.id)}>
-            {item.name}{configured ? ' ·' : ''}
+            <ProviderBadge id={item.id} displayName={item.name} state={configured ? 'Configurado' : undefined}/>
           </button>;
         })}
       </div>
     </div>
-    <div className="workflow-fields workflow-model-fields">
-      <label>Modelo<input list={`workflow-models-${provider}`} maxLength={160} placeholder="Herdar do orquestrador"
-        value={value?.model ?? ''} onChange={event => {
-          const model = event.target.value.trim() || undefined;
-          const supported = models.find(item => item.id === model)?.efforts;
-          update({ model, effort: supported && value?.effort && !supported.includes(value.effort) ? undefined : value?.effort });
-        }}/></label>
-      <datalist id={`workflow-models-${provider}`}>{models.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</datalist>
-      <label>Esforço<select value={value?.effort ?? ''} onChange={event => update({ ...value, effort: event.target.value || undefined })}>
-        <option value="">Herdar do orquestrador</option>
-        {efforts.map(level => <option key={level} value={level}>{levelLabels[level]}</option>)}
-      </select></label>
-    </div>
+    <ModelFields id={'workflow-model-' + provider} className="workflow-fields workflow-model-fields"
+      catalog={models} efforts={efforts} effortLabel={level => levelLabels[level] ?? level}
+      model={value?.model} effort={value?.effort} defaultModel="Herdar do orquestrador" defaultEffort="Herdar do orquestrador"
+      modelMode="suggest" onModel={input => {
+        const model = input.trim() || undefined;
+        const supported = models.find(item => item.id === model)?.efforts;
+        update({ model, effort: supported && value?.effort && !supported.includes(value.effort) ? undefined : value?.effort });
+      }} onEffort={effort => update({ ...value, effort: effort || undefined })}/>
   </div>;
 }
 
@@ -501,6 +497,14 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
   const [notice, setNotice] = useState('');
   const [removing, setRemoving] = useState(false);
   const autoOpened = useRef(false);
+  const graphRegion = useRef<HTMLDivElement>(null);
+  const stepName = useRef<HTMLInputElement>(null);
+  const moveToGraph = useRef(false);
+  useLayoutEffect(() => {
+    if (!moveToGraph.current) return;
+    moveToGraph.current = false;
+    graphRegion.current?.querySelector<HTMLElement>('.workflow-node.selected .workflow-node-select')?.focus();
+  }, [draft?.id, selected]);
 
   const step = draft?.steps.find(item => item.id === selected);
   const usableSkills = useMemo(() => skills.filter(skill => skill.usable), [skills]);
@@ -553,7 +557,10 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
     }
     setDraft(workflow);
     setBaseline(JSON.stringify(workflow));
-    select(workflow.start);
+    const query = search.trim().toLocaleLowerCase('pt-BR');
+    const matchingStep = query && !workflow.name.toLocaleLowerCase('pt-BR').includes(query)
+      ? workflow.steps.find(item => item.name.toLocaleLowerCase('pt-BR').includes(query)) : undefined;
+    select(matchingStep?.id ?? workflow.start);
     setError('');
     setNotice('');
     setRemoving(false);
@@ -566,6 +573,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
       setPendingSwitch({ workflow });
       return;
     }
+    if (workflow) moveToGraph.current = true;
     applyOpen(workflow);
   }
 
@@ -685,7 +693,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
   if (!workflows.length && !draft && !loadError) {
     return <section className="workflow-editor">
       <EmptyState title="Nenhum workflow salvo" action={newWorkflowButton}>
-        Crie um workflow para conectar etapas de skills e instruções aos eventos do chat.
+        Exemplo: ao enviar uma mensagem no chat, execute uma etapa de revisão e encaminhe o resultado à próxima etapa.
       </EmptyState>
     </section>;
   }
@@ -708,15 +716,11 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
           <button type="button" className="primary ui-compact workflow-new-btn" disabled={busy || Boolean(loadError)}
             onClick={() => open()}><Plus size={14}/> Novo</button>
         </div>
-        <div className="workflow-search">
-          <Search size={14}/>
-          <input type="text" placeholder="Buscar workflow ou etapa…" aria-label="Buscar workflow"
-            value={search} onChange={event => setSearch(event.target.value)}/>
-          {search && <button type="button" className="workflow-search-clear" aria-label="Limpar busca"
-            onClick={() => setSearch('')}><X size={13}/></button>}
-        </div>
+        <SearchField className="workflow-search" clearClassName="workflow-search-clear"
+          placeholder="Buscar workflow ou etapa…" label="Buscar workflow" value={search} onChange={setSearch}/>
         <div className="workflow-list">
-          {draft && !isSavedWorkflow && <button type="button" className="workflow-list-item active draft" onClick={() => undefined}>
+          {draft && !isSavedWorkflow && <button type="button" className="workflow-list-item active draft" aria-current="true"
+            onClick={() => graphRegion.current?.querySelector<HTMLElement>('.workflow-node.selected .workflow-node-select')?.focus()}>
             <div className="workflow-list-item-top">
               <strong>{draft.name.trim() || 'Novo workflow'}</strong>
               <span className="wf-status-dot draft" title="Rascunho não salvo"/>
@@ -735,7 +739,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
               onClick={() => open(item)}>
               <div className="workflow-list-item-top">
                 <strong>{item.name}</strong>
-                {active && dirty && <span className="wf-status-dot dirty" title="Alterações não salvas"/>}
+                {active && dirty && <StatusBadge className="wf-meta-tag draft" tone="warning">Não salvo</StatusBadge>}
               </div>
               <div className="workflow-list-meta">
                 <span>{stats.steps} {stats.steps === 1 ? 'etapa' : 'etapas'}</span>
@@ -745,7 +749,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
               </div>
             </button>;
           })}
-          {!filteredWorkflows.length && workflows.length > 0 && <p className="workflow-list-empty">Nenhum workflow encontrado para “{search}”.</p>}
+          {!filteredWorkflows.length && workflows.length > 0 && <p className="workflow-list-empty" role="status">Nenhum workflow encontrado para “{search}”.</p>}
         </div>
       </aside>
 
@@ -778,7 +782,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
           </div>
 
           <div className="workflow-studio">
-            <div className="panel workflow-canvas-panel">
+            <div ref={graphRegion} className="panel workflow-canvas-panel">
               <div className="workflow-canvas-bar">
                 <div className="workflow-canvas-stats">
                   <span>{draftSummary?.steps} {draftSummary?.steps === 1 ? 'etapa' : 'etapas'}</span>
@@ -797,7 +801,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                   </span>}
                 </div>
               </div>
-              <WorkflowGraph workflow={draft} skills={skills} selected={selected} select={select}
+              <WorkflowGraph workflow={draft} skills={skills} selected={selected} select={id => { select(id); stepName.current?.focus(); }}
                 onQuickAdd={addStep} canAdd={draft.steps.length < 24}/>
             </div>
 
@@ -824,10 +828,11 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
               </div>
 
               <div className="workflow-section">
-                <label>Nome da etapa
-                  <input maxLength={100} placeholder="Ex.: Revisar código" value={step.name}
-                    onChange={event => updateStep({ name: event.target.value })}/>
-                </label>
+                <TextInput ref={stepName} label="Nome da etapa" maxLength={100} placeholder="Ex.: Revisar código" value={step.name}
+                  onChange={event => updateStep({ name: event.target.value })}/>
+                <Button onClick={() => graphRegion.current?.querySelector<HTMLElement>('.workflow-node.selected .workflow-node-select')?.focus()}>
+                  Mostrar etapa no grafo
+                </Button>
 
                 <div className="workflow-toggle-row">
                   <div className="workflow-toggle-group">
@@ -1099,7 +1104,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
 
     {pendingSwitch && <ConfirmDialog title="Descartar alterações não salvas?" confirm="Descartar e continuar"
       onCancel={() => setPendingSwitch(null)}
-      onConfirm={() => { const next = pendingSwitch; setPendingSwitch(null); applyOpen(next.workflow); }}>
+      onConfirm={() => { const next = pendingSwitch; setPendingSwitch(null); moveToGraph.current = Boolean(next.workflow); applyOpen(next.workflow); }}>
       O workflow atual possui alterações não salvas que serão perdidas se você continuar.
     </ConfirmDialog>}
 
@@ -1136,12 +1141,15 @@ export type WorkflowModalRunRequest = {
   replaceUnfinished: boolean;
 };
 
+const workflowRunDrafts = new Map<string, { step: string; message: string; prompts: Record<string, string>; reuse: boolean }>();
+
 export function WorkflowRunModal({
   sessionId,
   workflow,
   run,
   skills,
   initialPrompt = '',
+  host,
   canRun,
   editable,
   onClose,
@@ -1152,29 +1160,25 @@ export function WorkflowRunModal({
   run?: WorkflowRun;
   skills: Skill[];
   initialPrompt?: string;
+  host?: Document;
   canRun: boolean;
   editable: boolean;
   onClose(): void;
   onRunStep(request: WorkflowModalRunRequest): Promise<void>;
 }) {
   const sameWorkflowRun = run && (run.workflowId ? run.workflowId === workflow.id : run.name === workflow.name) ? run : undefined;
-  const activeId = sameWorkflowRun?.activeStepIds?.[0] ?? sameWorkflowRun?.stepId;
+  const draftKey = JSON.stringify([sessionId, workflow.id]);
+  const previousDraft = workflowRunDrafts.get(draftKey);
+  const activeId = previousDraft?.step ?? sameWorkflowRun?.activeStepIds?.[0] ?? sameWorkflowRun?.stepId;
   const [selectedStepId, setSelectedStepId] = useState<string>(() => activeId && workflow.steps.some(s => s.id === activeId) ? activeId : workflow.start);
-  const [chatMessage, setChatMessage] = useState(initialPrompt);
-  const [stepPrompts, setStepPrompts] = useState<Record<string, string>>({});
-  const [reusePrevious, setReusePrevious] = useState(false);
+  const [chatMessage, setChatMessage] = useState(() => previousDraft?.message ?? initialPrompt);
+  const [stepPrompts, setStepPrompts] = useState<Record<string, string>>(() => previousDraft?.prompts ?? {});
+  const [reusePrevious, setReusePrevious] = useState(() => previousDraft?.reuse ?? false);
   const [launching, setLaunching] = useState(false);
   const [controlling, setControlling] = useState(false);
   const [confirmingResume, setConfirmingResume] = useState(false);
+  const [cancelRun, setCancelRun] = useState(false);
   const [error, setError] = useState('');
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
 
   useEffect(() => {
     if (!workflow.steps.some(step => step.id === selectedStepId)) {
@@ -1211,6 +1215,7 @@ export function WorkflowRunModal({
     setError('');
     try {
       await window.arsenal.controlWorkflow(sessionId, sameWorkflowRun.id, action, confirmingResume);
+      if (action === 'cancel') setCancelRun(false);
     } catch (failure) {
       setError(errorText(failure));
     } finally {
@@ -1220,7 +1225,7 @@ export function WorkflowRunModal({
   }
 
   async function trigger(mode: 'from-step' | 'single-step') {
-    if (!canRun || blockedByActiveRun || launching) return;
+    if (!canRun || blockedByActiveRun || launching || controlling) return;
     setLaunching(true);
     setError('');
     try {
@@ -1233,6 +1238,10 @@ export function WorkflowRunModal({
         reusePrevious: completedPreviousCount > 0 && reusePrevious,
         replaceUnfinished: hasUnfinishedRun,
       });
+      workflowRunDrafts.delete(draftKey);
+      setStepPrompts({});
+      setChatMessage('');
+      setReusePrevious(false);
     } catch (failure) {
       setError(errorText(failure));
     } finally {
@@ -1244,17 +1253,33 @@ export function WorkflowRunModal({
     ? (skills.find(item => item.id === selectedStep.skill?.id && item.scope === selectedStep.skill?.scope)?.name ?? selectedStep.skill.id)
     : undefined;
 
-  return <div
-    className="workflow-run-modal-backdrop"
-    role="dialog"
-    aria-modal="true"
-    aria-label={`Fluxo do workflow ${workflow.name}`}
-    onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <div className="workflow-run-modal">
-      <header className="workflow-run-modal-header">
-        <div className="workflow-run-modal-title">
-          <GitFork size={16}/>
-          <strong>{workflow.name}</strong>
+  return <Modal title={workflow.name} label={'Fluxo do workflow ' + workflow.name} size="wide"
+    className="workflow-run-modal" icon={<GitFork size={16}/>} closeLabel="Fechar visualização do workflow"
+    closeClassName="workflow-modal-close" busy={launching || controlling} host={host}
+    onClose={() => {
+      if (chatMessage !== initialPrompt || Object.keys(stepPrompts).length || reusePrevious) {
+        workflowRunDrafts.set(draftKey, { step: selectedStepId, message: chatMessage, prompts: stepPrompts, reuse: reusePrevious });
+      } else {
+        workflowRunDrafts.delete(draftKey);
+      }
+      onClose();
+    }}
+    footer={canRun && <>
+      {error && !cancelRun && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
+      {blockedByActiveRun && <p className="workflow-run-panel-hint">
+        Há um workflow em execução neste chat. Aguarde concluir ou cancele acima para disparar outra etapa.
+      </p>}
+      <div className="workflow-run-panel-actions">
+        <Button variant="primary" className="workflow-run-btn-primary" busy={launching}
+          disabled={controlling || blockedByActiveRun} onClick={() => void trigger('single-step')}>
+          <Play size={13} aria-hidden="true"/> {launching ? 'Iniciando…' : 'Executar só esta etapa'}
+        </Button>
+        <Button disabled={launching || controlling || blockedByActiveRun} onClick={() => void trigger('from-step')}>
+          <SkipForward size={13} aria-hidden="true"/> Iniciar workflow daqui
+        </Button>
+      </div>
+    </>}
+    description={<span className="workflow-run-modal-title">
           {sameWorkflowRun ? <>
             <span className="workflow-state" data-status={sameWorkflowRun.status}>
               {sameWorkflowRun.status === 'running' && <LoaderCircle size={11} className="wf-spin"/>}
@@ -1270,8 +1295,7 @@ export function WorkflowRunModal({
               {sameWorkflowRun.loop.waitingDelaySeconds ? ` · Aguardando ${sameWorkflowRun.loop.waitingDelaySeconds}s` : ''}
             </span>}
           </> : <span className="wf-progress-pill">Pré-execução · {workflow.steps.length} etapas</span>}
-        </div>
-        <div className="workflow-run-modal-header-actions">
+    </span>} actions={<div className="workflow-run-modal-header-actions">
           {editable && sameWorkflowRun && (resumable || runningLoop || isRunningNow) && <>
             {resumable && <button type="button" className="context-action" disabled={controlling}
               onClick={() => void controlActive('resume')}>{confirmingResume ? 'Confirmar repetição' : 'Retomar etapa'}</button>}
@@ -1281,16 +1305,11 @@ export function WorkflowRunModal({
               {sameWorkflowRun.loop.stopRequested ? 'Encerrando loop…' : 'Encerrar loop'}
             </button>}
             {(resumable || isRunningNow) && <button type="button" className="context-action" disabled={controlling}
-              onClick={() => confirmingResume ? setConfirmingResume(false) : void controlActive('cancel')}>
+              onClick={() => confirmingResume ? setConfirmingResume(false) : setCancelRun(true)}>
               {confirmingResume ? 'Voltar' : 'Cancelar workflow'}
             </button>}
           </>}
-          <button type="button" className="workflow-modal-close" aria-label="Fechar visualização do workflow" onClick={onClose}>
-            <X size={16}/>
-          </button>
-        </div>
-      </header>
-
+    </div>}>
       <div className="workflow-run-modal-body">
         <div className="workflow-run-modal-canvas">
           <WorkflowGraph
@@ -1329,30 +1348,13 @@ export function WorkflowRunModal({
           </details>}
 
           {canRun && <div className="workflow-run-panel-form">
-            <label className="workflow-run-field">
-              <span>{selectedStep.kind === 'skill' ? 'Instruções adicionais para a skill (opcional)' : 'Prompt da etapa (editável para esta execução)'}</span>
-              <textarea
-                rows={4}
-                value={currentStepPromptValue}
-                placeholder={selectedStep.kind === 'skill'
-                  ? 'Opcional: acrescente orientações extras além da skill configurada.'
-                  : 'Instruções que serão executadas nesta etapa.'}
-                disabled={launching}
-                onChange={event => setStepPrompts(previous => ({ ...previous, [selectedStep.id]: event.target.value }))}
-              />
-            </label>
-
-            <label className="workflow-run-field">
-              <span>Contexto / mensagem da tarefa (opcional)</span>
-              <textarea
-                rows={2}
-                value={chatMessage}
-                placeholder="Deixe vazio para executar apenas com o prompt/skill da etapa."
-                disabled={launching}
-                onChange={event => setChatMessage(event.target.value)}
-              />
-            </label>
-
+            <TextArea fieldClassName="workflow-run-field" rows={4} value={currentStepPromptValue}
+              label={selectedStep.kind === 'skill' ? 'Instruções adicionais para a skill (opcional)' : 'Prompt da etapa (editável para esta execução)'}
+              placeholder={selectedStep.kind === 'skill' ? 'Opcional: acrescente orientações extras além da skill configurada.' : 'Instruções que serão executadas nesta etapa.'}
+              disabled={launching} onChange={event => setStepPrompts(previous => ({ ...previous, [selectedStep.id]: event.target.value }))}/>
+            <TextArea fieldClassName="workflow-run-field" rows={2} value={chatMessage}
+              label="Contexto / mensagem da tarefa (opcional)" placeholder="Deixe vazio para executar apenas com o prompt/skill da etapa."
+              disabled={launching} onChange={event => setChatMessage(event.target.value)}/>
             {completedPreviousCount > 0 && <label className="workflow-wait-toggle workflow-reuse-toggle">
               <input
                 type="checkbox"
@@ -1363,33 +1365,17 @@ export function WorkflowRunModal({
               <span>Reaproveitar resultados das {completedPreviousCount} {completedPreviousCount === 1 ? 'etapa já concluída' : 'etapas já concluídas'}</span>
             </label>}
 
-            {blockedByActiveRun && <p className="workflow-run-panel-hint">
-              Há um workflow em execução neste chat. Aguarde concluir ou cancele acima para disparar outra etapa.
-            </p>}
-
-            <div className="workflow-run-panel-actions">
-              <button
-                type="button"
-                className="context-action workflow-run-btn-primary"
-                disabled={launching || blockedByActiveRun}
-                onClick={() => void trigger('single-step')}>
-                <Play size={13}/> {launching ? 'Iniciando…' : 'Executar só esta etapa'}
-              </button>
-              <button
-                type="button"
-                className="context-action"
-                disabled={launching || blockedByActiveRun}
-                onClick={() => void trigger('from-step')}>
-                <SkipForward size={13}/> Iniciar workflow daqui
-              </button>
-            </div>
           </div>}
 
-          {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
+          {!canRun && error && !cancelRun && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
         </aside>
       </div>
-    </div>
-  </div>;
+      {cancelRun && <ConfirmDialog host={host} title="Cancelar workflow?" confirm="Cancelar workflow"
+        busy={controlling} error={error} onCancel={() => { setCancelRun(false); setError(''); }}
+        onConfirm={() => void controlActive('cancel')}>
+        A execução de {workflow.name} será interrompida.
+      </ConfirmDialog>}
+  </Modal>;
 }
 
 export function WorkflowStatus({ sessionId, run, editable, onOpenVisual, onOpenPlanReview }: {
@@ -1425,7 +1411,7 @@ export function WorkflowStatus({ sessionId, run, editable, onOpenVisual, onOpenP
       {run.runMode === 'single-step' && <span className="wf-mode-pill">Etapa isolada</span>}
       {run.runMode === 'from-step' && <span className="wf-mode-pill">Início parcial</span>}
       {run.loop && <span className="workflow-loop-badge">Rodada {run.loop.current}/{run.loop.max}{run.loop.waitingDelaySeconds ? ` · Aguardando ${run.loop.waitingDelaySeconds}s` : ''}</span>}
-      <span className="workflow-state" data-status={run.status}>{statusLabels[run.status]}</span>
+      <StatusBadge className="workflow-state" status={run.status}>{statusLabels[run.status]}</StatusBadge>
       {onOpenVisual && <button type="button" className="context-action workflow-open-visual" onClick={onOpenVisual}>
         <GitFork size={12}/> Ver fluxo
       </button>}

@@ -1,3 +1,4 @@
+import { IconButton } from '../../shared/ui/ui';
 import { EyeOff, GitBranch, Plus, X } from 'lucide-react';
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { SessionProviderIcon, sessionTitle, subagentModelLabel, type AgentSession, type SessionGroup } from '../orchestrator/agents';
@@ -19,8 +20,8 @@ function TerminalTab({ children, active, title, select, close, closing }: {
 }) {
   return <div className={'terminal-tab' + (active ? ' active' : '')}>
     <button type="button" className="terminal-tab-select" aria-pressed={active} title={title} onClick={select}>{children}</button>
-    {close && <button type="button" className="terminal-tab-close" disabled={closing} onClick={close}
-      title={'Ocultar aba: ' + title} aria-label={'Ocultar aba: ' + title}><X size={13} aria-hidden="true"/></button>}
+    {close && <IconButton variant="quiet" className="terminal-tab-close" disabled={closing} onClick={close}
+      label={'Ocultar aba: ' + title}><X size={13}/></IconButton>}
   </div>;
 }
 
@@ -81,7 +82,7 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
         const title = root ? sessionTitle(root) : group.id ? 'Orquestrador indisponível' : group.name;
         return <TerminalTab active={group === activeGroup} key={group.id} select={() => select(target.id)}
           title={title} close={root ? () => close(root) : undefined} closing={closing.includes(target.id)}>
-          <SessionDot session={root} running={state?.running}/>
+          <SessionDot session={root} running={state?.running && !state.approvals && !state.questions}/>
           {root && <SessionProviderIcon session={root}/>}
           <span className="terminal-session-task">{title}</span>
           {state && (state.approvals > 0 || state.questions || state.running || state.queued > 0) && <span className="terminal-branch-count">
@@ -95,7 +96,7 @@ export function TerminalSessions({ groups, current, select, close, closing, dele
       })}
     </div>
     {activeGroup?.root && !activeGroup.root.archived && activeGroup.root.exitCode === undefined && !closing.includes(activeGroup.root.id) &&
-      <button type="button" className="terminal-delegate" onClick={() => delegate(activeGroup.root!.id)}><Plus size={14} aria-hidden="true"/><span>Novo subagente</span></button>}
+      <button type="button" className="terminal-delegate" aria-label="Novo subagente" title="Novo subagente" onClick={() => delegate(activeGroup.root!.id)}><Plus size={14} aria-hidden="true"/><span>Novo subagente</span></button>}
     {hiddenCount > 0 && openHidden && (
       <button type="button" className="terminal-hidden-trigger" onClick={openHidden}
         title="Abrir gerenciador de abas ocultas" aria-label={`Abas ocultas (${hiddenCount})`}>

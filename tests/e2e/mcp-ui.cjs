@@ -201,8 +201,11 @@ process.exit(0);
     await waitFor(() => app.run('Boolean(document.querySelector("[data-mcp-cli=\'claude\'].available") && document.querySelector("[data-mcp-cli=\'codex\'].available") && document.querySelector("[data-mcp-cli=\'antigravity\'].available"))'));
 
     // 1. Create a new HTTP MCP server and sync to all 3 CLIs
+    const createCount = () => app.run('Array.from(document.querySelectorAll("button")).filter(b => b.textContent.includes("Novo servidor MCP")).length');
+    assert.equal(await createCount(), 1);
     await app.run('Array.from(document.querySelectorAll("button")).find(b => b.textContent.includes("Novo servidor MCP")).click()');
     await waitFor(() => app.run('Boolean(document.querySelector("[data-mcp-form]"))'));
+    assert.equal(await createCount(), 0);
     await app.run(`(() => {
       const setVal = (sel, val) => {
         const el = document.querySelector(sel);
@@ -248,8 +251,8 @@ process.exit(0);
 
     // 4. Remove e2e-local and verify removal from all 3 CLIs
     await app.run(`Array.from(document.querySelectorAll('[data-mcp-server="e2e-local"] button')).find(b => b.textContent.includes('Remover')).click()`);
-    await waitFor(() => app.run(`Boolean(Array.from(document.querySelectorAll('[data-mcp-server="e2e-local"] button')).find(b => b.textContent.includes('Confirmar remoção')))`));
-    await app.run(`Array.from(document.querySelectorAll('[data-mcp-server="e2e-local"] button')).find(b => b.textContent.includes('Confirmar remoção')).click()`);
+    await waitFor(() => app.run(`Boolean(Array.from(document.querySelectorAll('dialog[role=alertdialog]:modal button')).find(b => b.textContent.includes('Confirmar remoção')))`));
+    await app.run(`Array.from(document.querySelectorAll('dialog[role=alertdialog]:modal button')).find(b => b.textContent.includes('Confirmar remoção')).click()`);
     await waitFor(() => app.run(`!document.querySelector('[data-mcp-server="e2e-local"]')`));
     for (const provider of ['claude', 'codex', 'antigravity']) {
       const persisted = JSON.parse(await fs.readFile(stateFiles[provider], 'utf8'));

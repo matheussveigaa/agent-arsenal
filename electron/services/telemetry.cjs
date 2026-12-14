@@ -552,6 +552,7 @@ function createTelemetryService(deps) {
           projectsMap: new Map(),
           limits: history.providerLimits?.[id] ? [...history.providerLimits[id]] : [],
           canProbeLimits: id === 'claude' || id === 'codex' || id === 'antigravity',
+          limitQueryFailed: failedProbes.has(id),
         });
       }
       return providerMap.get(id);
@@ -717,15 +718,20 @@ function createTelemetryService(deps) {
     };
   }
 
+  const failedProbes = new Set();
   async function refreshLimits() {
     if (typeof probeProviderLimits === 'function') {
       const driverIds = Object.keys(drivers);
-      await Promise.allSettled(driverIds.map(async driverId => {
+      const results = await Promise.allSettled(driverIds.map(async driverId => {
         const limits = await probeProviderLimits(driverId);
         if (Array.isArray(limits) && limits.length && telemetryHistory) {
           await telemetryHistory.recordLimits(driverId, limits);
         }
       }));
+      failedProbes.clear();
+      results.forEach((result, i) => {
+        if (result.status === 'rejected') failedProbes.add(driverIds[i]);
+      });
     }
     return getSnapshot();
   }

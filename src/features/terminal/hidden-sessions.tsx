@@ -1,6 +1,6 @@
-import { Eye, GitBranch, Search, TerminalSquare, Trash2, X } from 'lucide-react';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { Eye, GitBranch, TerminalSquare, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Modal, SearchField } from '../../shared/ui/ui';
 import {
   DeleteSessionButton,
   SessionProviderIcon,
@@ -55,7 +55,6 @@ export function HiddenSessionsDialog({
   onDeleteArchived(sessions: AgentSession[], host: Document): void;
 }) {
   const [query, setQuery] = useState('');
-  const dialog = useRef<HTMLDialogElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const visible = open && sessions.length > 0;
 
@@ -63,16 +62,9 @@ export function HiddenSessionsDialog({
     if (open && sessions.length === 0) onClose();
   }, [open, sessions.length, onClose]);
 
-  useLayoutEffect(() => {
-    if (!visible) {
-      setQuery('');
-      return;
-    }
-    const element = dialog.current!;
-    element.showModal();
-    search.current?.focus();
-    return () => element.close();
-  }, [host, visible]);
+  useEffect(() => {
+    if (!visible) setQuery('');
+  }, [visible]);
 
   if (!visible) return null;
 
@@ -103,37 +95,15 @@ export function HiddenSessionsDialog({
     </div>;
   }
 
-  return createPortal(
-      <dialog ref={dialog} className="delegate-dialog terminal-hidden-dialog"
-        aria-label="Abas ocultas"
-        onCancel={event => { event.preventDefault(); onClose(); }}
-        onClick={event => {
-          if (event.target !== event.currentTarget) return;
-          const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
-          if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) onClose();
-        }}>
-        <div className="terminal-hidden-header">
-          <div>
-            <h3>Abas ocultas ({sessions.length})</h3>
-            <p className="terminal-hidden-subtitle">
-              {runningCount > 0
-                ? `${runningCount} em execução · ${sessions.length - runningCount} ${sessions.length - runningCount === 1 ? 'inativa' : 'inativas'}`
-                : `${sessions.length} ${sessions.length === 1 ? 'sessão oculta' : 'sessões ocultas'} neste contexto`}
-            </p>
-          </div>
-          <button type="button" className="delegate-close" aria-label="Fechar" onClick={onClose}>
-            <X size={18}/>
-          </button>
-        </div>
-
+  return <Modal className="delegate-dialog terminal-hidden-dialog" host={host} onClose={onClose}
+    title={'Abas ocultas (' + sessions.length + ')'} label="Abas ocultas" initialFocus={search}
+    returnFocus={() => host.querySelector<HTMLElement>('.terminal-tab-select[aria-pressed="true"], .terminal-placement button')}
+    description={runningCount > 0
+      ? runningCount + ' em execução · ' + (sessions.length - runningCount) + ' inativas'
+      : sessions.length + (sessions.length === 1 ? ' sessão oculta' : ' sessões ocultas') + ' neste contexto'}>
         <div className="terminal-hidden-toolbar">
-          <label className="terminal-hidden-search">
-            <Search size={14} aria-hidden="true"/>
-            <input ref={search} type="search" value={query}
-              placeholder="Filtrar por título, provedor ou modelo..."
-              aria-label="Filtrar abas ocultas"
-              onChange={event => setQuery(event.target.value)}/>
-          </label>
+          <SearchField className="terminal-hidden-search" ref={search} value={query} onChange={setQuery}
+            placeholder="Filtrar por título, provedor ou modelo..." label="Filtrar abas ocultas"/>
           <div className="terminal-hidden-batch">
             <button type="button" className="context-action" disabled={busy || !restorableIds.length}
               onClick={() => { onRestoreAll(restorableIds); onClose(); }}>
@@ -182,7 +152,5 @@ export function HiddenSessionsDialog({
             </div>
           ))}
         </div>
-      </dialog>,
-    host.body,
-  );
+  </Modal>;
 }

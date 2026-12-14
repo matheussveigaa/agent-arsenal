@@ -175,6 +175,20 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       assert.ok(provider.text.includes('restante'), `${provider.id} deve exibir limites da conta após atualizar (texto: ${provider.text})`);
     }
 
+    assert.equal(await app.run('document.querySelectorAll("[data-telemetry-quota-state=active]").length'), limitsAfterRefresh.length);
+    // Remontar a tela depois da janela semanal, sem alterar o relógio do SO nem os dados persistidos.
+    await app.run('document.querySelector(".workspace-nav button").click()');
+    await waitFor(() => app.run('!document.querySelector(".telemetry-view")'));
+    await app.run(`(() => {
+      const now = Date.now;
+      Date.now = () => now() + 8 * 86400000;
+      document.querySelectorAll('.workspace-nav button').forEach(button => {
+        if (button.textContent.includes('Telemetria')) button.click();
+      });
+    })()`);
+    await waitFor(() => app.run('!!document.querySelector("[data-telemetry-provider=antigravity] [data-telemetry-quota-state=expired]")'));
+    assert.equal(await app.run('document.querySelector("[data-telemetry-provider=antigravity]").textContent.includes("restante")'), false);
+
     console.log('Claude, Codex e Antigravity: tela de Telemetria (memória, provedores, pastas e disco) verificada ponta a ponta.');
   } finally {
     app?.close();

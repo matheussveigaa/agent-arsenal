@@ -24,8 +24,8 @@ if (args[0] === 'usage' && args.includes('--json')) {
           {
             name: 'Gemini Models',
             buckets: [
-              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.63, reset_time: '2026-12-07T00:41:11Z' },
-              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.8, reset_time: '2026-12-13T19:41:11Z' },
+              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.63, reset_time: new Date(Date.now() + 5 * 3600000).toISOString() },
+              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.8, reset_time: new Date(Date.now() + 7 * 86400000).toISOString() },
             ],
           },
         ],

@@ -14,6 +14,27 @@ async function makeTempDir(prefix) {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
 }
 
+for (const id of Object.keys(createDrivers())) {
+  test('telemetria isola falha e recupera consulta sem cotas · ' + id, async t => {
+    const userDataDir = await makeTempDir('arsenal-quota-');
+    t.after(() => fs.rm(userDataDir, { recursive: true, force: true }));
+    let failed = true;
+    const service = createTelemetryService({
+      userDataDir, homeDir: userDataDir, drivers: mockDrivers(),
+      projectStore: () => ({ load: async () => ({ projects: [], selected: null }) }),
+      probeProviderLimits: async driver => {
+        if (failed && driver === id) throw new Error('offline');
+        return [];
+      },
+    });
+    const failures = snapshot => snapshot.providers.filter(p => p.limitQueryFailed).map(p => p.id);
+    assert.deepEqual(failures(await service.refreshLimits()), [id]);
+    assert.deepEqual(failures(await service.getSnapshot()), [id]);
+    failed = false;
+    assert.deepEqual(failures(await service.refreshLimits()), []);
+  });
+}
+
 function mockDrivers(available = { claude: '/bin/claude', codex: '/bin/codex', antigravity: '/bin/agy' }) {
   const real = createDrivers();
   const wrapped = {};

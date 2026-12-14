@@ -157,6 +157,7 @@ export interface TelemetryProviderUsage {
   byProject: TelemetryProjectUsage[];
   limits: ProviderLimit[];
   canProbeLimits: boolean;
+  limitQueryFailed: boolean;
 }
 
 export interface TelemetryStorageEntry {
