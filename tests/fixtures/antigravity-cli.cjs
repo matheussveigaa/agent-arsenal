@@ -216,7 +216,7 @@ if (args.includes('-p')) {
       } else if (/^force-urgent-turn(?:\s+(.*))?$/m.test(text)) {
         const tag = text.match(/^force-urgent-turn(?:\s+(.*))?$/m)?.[1]?.trim();
         complete(rpcId, tag ? `Resposta urgente (${tag}) por antigravity` : 'Resposta urgente por antigravity');
-      } else if (/^chat-mcp-test$/m.test(text)) {
+      } else if (/^chat-mcp-test(?: [^\n]+)?$/m.test(text)) {
         const { tryChatMcp } = require('./chat-mcp-client.cjs');
         const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
         record({ mcpSession: true, resumed });
@@ -224,7 +224,7 @@ if (args.includes('-p')) {
           record({ mcpUrl: bridge.url });
           complete(rpcId, 'Integração MCP verificada por antigravity');
         }, error => { console.error(error); process.exit(8); });
-      } else if (/^chat-mcp-(status|queued)-test$/m.test(text)) {
+      } else if (/^chat-mcp-(?:status|queued)-test(?: [a-z-]+){0,2}$/m.test(text)) {
         const { runMcpStatusTest } = require('./chat-mcp-client.cjs');
         void runMcpStatusTest(bridge.url, text).then(result => complete(rpcId, result),
           error => { console.error(error); process.exit(8); });
@@ -268,7 +268,7 @@ if (args.includes('-p')) {
         });
       } else if (text.includes('Repasse automático de subagente(s)') || text.includes('Repasse automático da cron')) {
         const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
-        if (text.includes('Documentação conferida por antigravity')) {
+        if (/Documentação conferida por (claude|codex|antigravity)/.test(text.split('\n\nPedido atual:\n').at(-1))) {
           record('handoff');
           complete(rpcId, 'Repasse de documentação recebido por antigravity');
         } else if (text.includes('Repasse automático da cron')) {

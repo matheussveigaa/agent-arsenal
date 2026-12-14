@@ -12,7 +12,8 @@ const { subagentScopePrompt } = require('./subagent-scheduler.cjs');
 
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
-  cronActions, onPlanReviewReady, loadModels = undefined, listChatChildren = undefined, getLimits = () => [], saveTaskUsage = undefined, prepareWorkflowPrompt = undefined,
+  cronActions, onPlanReviewReady, loadModels = undefined, chatProviders = { [driver.id]: driver },
+  listChatChildren = undefined, getLimits = () => [], saveTaskUsage = undefined, prepareWorkflowPrompt = undefined,
   persistHandoff = async () => {},
   cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
   const events = new EventEmitter();
@@ -47,29 +48,35 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   const mcpName = 'agent_arsenal_' + randomUUID().slice(0, 8);
   const queuedChatChildren = new Map();
   const failedChatChildren = new Map();
-  let catalogProbe;
+  const catalogProbes = new Map();
 
-  function chatModelCatalog(turnDriver) {
-    if (!catalogProbe || catalogProbe.driver !== turnDriver || catalogProbe.expires <= Date.now()) {
-      const probe = { driver: turnDriver, expires: Date.now() + 300000,
-        result: Promise.resolve().then(() => loadModels?.(turnDriver)).then(models => {
+  function chatModelCatalog(provider, binary = undefined) {
+    let probe = catalogProbes.get(provider);
+    if (!probe || (binary && probe.binary !== binary) || probe.expires <= Date.now()) {
+      probe = { binary, expires: Date.now() + 300000,
+        result: Promise.resolve().then(() => loadModels?.(provider, binary)).then(models => {
           if (!models?.length) probe.expires = Date.now() + 15000;
           return models ?? [];
         }).catch(() => {
           probe.expires = Date.now() + 15000;
           return [];
         }) };
-      catalogProbe = probe;
+      catalogProbes.set(provider, probe);
     }
-    return catalogProbe.result;
+    return probe.result;
   }
 
-  async function childSettings(turnDriver, inherited, explicit, role) {
-    const limits = getLimits();
+  async function childSettings(provider, inherited, explicit, role, limits = getLimits(), binary = undefined) {
     if ((!explicit?.model && (role === 'explore' || role === 'test')) || remainingQuota(limits) <= 40) {
-      return subagentOptions(inherited, explicit, await chatModelCatalog(turnDriver), role, limits);
+      return subagentOptions(inherited, explicit, await chatModelCatalog(provider, binary), role, limits);
     }
     return subagentOptions(inherited, explicit, [], role, limits);
+  }
+
+  async function availableChatProvider(provider) {
+    const binary = await provider.detectBinaryPath().catch(() => null);
+    if (!binary) catalogProbes.delete(provider);
+    return binary;
   }
 
   async function listSubagents(id, offset) {
@@ -365,35 +372,61 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             const launched = new Map();
             const activeStep = activeWorkflow && (mainStep ?? activeWorkflow.steps.find(item => item.id === activeWorkflow.stepId));
             const workflowManaged = Boolean(activeStep?.transitions.some(item => item.waitForSubagents));
+            const resolveProvider = id => {
+              if (id === undefined || id === turnDriver.id) return turnDriver;
+              if (Object.hasOwn(chatProviders, id)) return chatProviders[id];
+              throw new Error(`Provedor "${id}" não reconhecido. Consulte list_subagent_providers.`);
+            };
+            const requireBinary = async (provider, id) => {
+              if (id === undefined) return undefined;
+              const binary = await availableChatProvider(provider);
+              if (!binary) throw new Error(`Nenhuma instalação acessível de ${provider.displayName} foi encontrada.`);
+              return binary;
+            };
             chatMcp = await openChatMcp(mcpName, {
               skills: loadSkills,
-              async models() {
-                const models = await chatModelCatalog(turnDriver);
-                if (!models.length) throw new Error('O provedor atual não retornou seu catálogo de modelos.');
-                return { provider: turnDriver.id, models };
+              async providers() {
+                const providers = await Promise.all(Object.values({ ...chatProviders, [turnDriver.id]: turnDriver })
+                  .map(async provider => await availableChatProvider(provider)
+                    ? { id: provider.id, name: provider.displayName } : null));
+                return { currentProvider: turnDriver.id, providers: providers.filter(Boolean) };
+              },
+              async models(providerId) {
+                const provider = resolveProvider(providerId);
+                const models = await chatModelCatalog(provider, await requireBinary(provider, providerId));
+                if (!models.length) throw new Error(providerId === undefined
+                  ? 'O provedor atual não retornou seu catálogo de modelos.'
+                  : `O provedor ${provider.displayName} não retornou seu catálogo de modelos.`);
+                return { provider: provider.id, models };
               },
               subagents: listSubagents,
-              async launch(task, signal, role, scope, requested) {
+              async launch(task, signal, role, scope, requested, providerId) {
                 if (signal.aborted || closing || interrupted || !worker) return toolText('O turno foi encerrado.', true);
-                const launchKey = JSON.stringify([task, role, scope, requested]);
+                const provider = resolveProvider(providerId);
+                const launchKey = JSON.stringify([provider.id, task, role, scope, requested]);
                 if (launched.has(launchKey)) return launched.get(launchKey);
                 if (launching) return toolText('Aguarde a solicitação de subagente em andamento.', true);
                 launching = true;
                 try {
+                  const binary = await requireBinary(provider, providerId);
                   const childRole = role ?? lightweightRole(task);
                   const explicit = requested.model !== undefined || requested.effort !== undefined;
+                  const sameProvider = provider.id === turnDriver.id;
+                  const inherited = sameProvider ? settings : {};
+                  const limits = sameProvider ? getLimits() : [];
                   const options = explicit
-                    ? explicitSubagentOptions(turnDriver.id, { ...settings, model: settings.model ?? effective.model },
-                      requested, await chatModelCatalog(turnDriver), childRole, getLimits())
-                    : await childSettings(turnDriver, settings, undefined, childRole);
+                    ? explicitSubagentOptions(provider.id,
+                      sameProvider ? { ...settings, model: settings.model ?? effective.model } : inherited,
+                      requested, await chatModelCatalog(provider, binary), childRole, limits)
+                    : await childSettings(provider, inherited, undefined, childRole, limits, binary);
                   if (closing || interrupted || signal.aborted || !worker) return toolText('O turno foi encerrado.', true);
                   const modelSource = requested.model !== undefined ? 'escolhido' : 'automático';
                   const effortSource = requested.effort !== undefined ? 'escolhido' : 'automático';
-                  const preview = `Provedor: ${turnDriver.displayName}\nModelo: ${options.model ?? 'padrão do provedor'} (${modelSource})\nEsforço: ${options.effort ?? 'padrão do modelo'} (${effortSource})`;
+                  const preview = `Provedor: ${provider.displayName}\nModelo: ${options.model ?? 'padrão do provedor'} (${modelSource})\nEsforço: ${options.effort ?? 'padrão do modelo'} (${effortSource})`;
                   const detail = [preview, task, subagentScopePrompt(scope)].filter(Boolean).join('\n\n');
                   const allowed = await worker.requestApproval({ title: 'Lançar subagente no Agent Arsenal', detail, cwd }, signal);
                   if (!allowed || closing || interrupted || signal.aborted) return toolText('Lançamento não autorizado.', true);
-                  const reply = await startChatChild({ id: randomUUID(), driver: turnDriver.id, task, configuration: options,
+                  const reply = await startChatChild({ id: randomUUID(), driver: provider.id, task, configuration: options,
                     workflowManaged, scope, preview, modelSource, effortSource,
                     taskId: activeWorkflow?.id ?? turn.id, role: childRole }, signal, child => {
                     if (activeWorkflow && child?.wait) launchedSubagents.push({ id: child.id, task, wait: child.wait, stop: child.stop });

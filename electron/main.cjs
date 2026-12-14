@@ -948,8 +948,9 @@ async function startSession(options, directory, contextStorage, restore, workflo
         ? startOrchestrator({ command, prefix: commandArgs, cwd: workingDirectory, driver,
           configuration, nativeId: nativeResume ? savedIdentity : undefined, newIdentity, commandApprovals, usage,
           persistHandoff: () => record.saveOutput(true),
-          loadModels: async provider => {
-            const executable = await provider.detectBinaryPath();
+          chatProviders: drivers,
+          loadModels: async (provider, binary) => {
+            const executable = binary ?? await provider.detectBinaryPath();
             return executable ? modelCatalog(provider, executable, workingDirectory) : [];
           },
           getLimits: () => record?.limits ?? [],

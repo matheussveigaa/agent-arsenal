@@ -95,6 +95,13 @@
   border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-input);
 }
 .canvas-area-count { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.canvas-area-tokens {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+  border-radius: 999px; border: 1px solid var(--border-default);
+  background: color-mix(in srgb, var(--bg-panel) 78%, transparent);
+  color: var(--text-secondary); font-size: .78em; font-weight: 500;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
 .canvas-area-dot, .canvas-area-status {
   display: inline-block; flex: 0 0 auto; width: .65em; height: .65em; border-radius: 50%;
   background: var(--canvas-area-color);
@@ -116,6 +123,7 @@
   width: max-content; max-width: 100%; gap: .3em; line-height: 1;
 }
 .canvas-area[data-far] .canvas-area-name, .canvas-area[data-far] input { font-size: inherit; }
+.canvas-area[data-far] .canvas-area-tokens { padding: .15em .45em; font-size: .72em; }
 .canvas-area[data-far] .canvas-area-more:focus-visible, .canvas-area[data-far]:hover .canvas-area-more { opacity: 1; }
 .canvas-area[data-far] .canvas-area-more { font-size: inherit; }
 .canvas-area[data-far] .canvas-area-more svg { width: 1em; height: 1em; }
@@ -207,6 +215,14 @@
   box-shadow: 0 8px 22px var(--shade), 0 0 14px color-mix(in srgb, var(--signal) 7%, transparent);
   background: linear-gradient(120deg, color-mix(in srgb, var(--signal) 7%, transparent), transparent 55%), var(--bg-elevated);
 }
+.agent-canvas-card::before {
+  content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+  background: var(--signal); pointer-events: none; z-index: 2;
+}
+.agent-canvas-card:hover:not([data-dragging]):not([data-maximized]) {
+  border-color: color-mix(in srgb, var(--signal) 68%, var(--border-strong));
+  box-shadow: 0 12px 28px var(--shade), 0 0 18px color-mix(in srgb, var(--signal) 12%, transparent);
+}
 .agent-canvas-card[data-tone="running"] { --signal: var(--accent-soft); }
 .agent-canvas-card:is([data-tone="approval"], [data-tone="handoff"]) { --signal: var(--status-attention); }
 .agent-canvas-card[data-tone="question"] { --signal: var(--status-question); }
@@ -257,33 +273,88 @@
   grid-column: 1 / -1; justify-self: start; padding: 6px 13px; gap: 10px;
 }
 .canvas-summary {
-  display: flex; flex: 1; flex-direction: column; gap: 6px; min-height: 0; padding: 0 22px 4px;
+  display: flex; flex: 1; flex-direction: column; gap: 6px; min-height: 0; padding: 0 22px 12px;
   font-size: clamp(19px, min(5.45cqw, 8.2cqh), 28px); color: var(--text-secondary); overflow: hidden; overflow-wrap: anywhere;
 }
-.canvas-summary-meta {
-  position: absolute; bottom: 14px; left: 22px; right: 112px; color: var(--text-muted);
-  overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .93em;
-}
 .agent-canvas-card .canvas-summary p {
-  margin: 0; font: inherit; color: inherit; line-height: 1.25;
+  margin: 0; font: inherit; color: inherit; line-height: 1.28;
 }
 .agent-canvas-card .canvas-summary-task {
   flex: none; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 .canvas-summary:has(.canvas-chat-activity) .canvas-summary-task { -webkit-line-clamp: 1; }
 .canvas-chat-activity {
-  min-height: 0; margin-bottom: 48px; padding: 5px 10px 8px; overflow: hidden;
+  display: flex; flex: 1 1 auto; flex-direction: column; gap: 4px; min-height: 0; padding: 7px 10px 8px; overflow: hidden;
   border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--bg-panel);
+  --activity-color: var(--text-secondary);
 }
-.canvas-chat-activity strong { display: block; color: var(--text-primary); font-size: .8em; }
+.canvas-chat-activity:is([data-kind="tool"], [data-kind="draft"]) { --activity-color: var(--accent); }
+.canvas-chat-activity[data-kind="handoff"] { --activity-color: var(--status-attention); }
+.canvas-chat-activity[data-kind="notice"] { --activity-color: var(--status-question); }
+.canvas-chat-activity[data-kind="error"] { --activity-color: var(--danger-text); }
+.canvas-activity-head {
+  display: flex; align-items: center; gap: 6px; flex: none;
+  color: var(--activity-color); font-size: .76em; font-weight: 600;
+}
+.canvas-activity-head strong { color: inherit; font-size: 1em; font-weight: inherit; }
+.canvas-activity-body {
+  flex: 1 1 auto; min-height: 0; overflow: hidden;
+  mask-image: linear-gradient(to bottom, black 72%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, black 72%, transparent);
+}
+.canvas-live-bars {
+  display: inline-flex; align-items: flex-end; gap: 2px; height: .85em; margin-left: 2px;
+}
+.canvas-live-bars i {
+  width: 2px; height: 100%; border-radius: 1px; background: currentColor;
+  transform-origin: bottom; transform: scaleY(.35);
+}
+.canvas-token-bar {
+  display: flex; flex: none; height: 3px; width: 100%; gap: 1px;
+  border-radius: 999px; overflow: hidden; background: var(--border-subtle);
+}
+.canvas-token-bar-primary { height: 100%; background: var(--accent-soft); }
+.canvas-token-bar-secondary { height: 100%; background: var(--status-question); }
+.canvas-summary-footer {
+  display: flex; align-items: center; gap: 8px; flex: none; min-height: 36px; padding-right: 108px;
+  color: var(--text-muted); font-size: .82em; font-variant-numeric: tabular-nums;
+}
+.canvas-summary-model {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.canvas-token-pill {
+  display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 3px 9px;
+  border-radius: 999px; border: 1px solid var(--border-strong); background: var(--surface-subtle);
+  color: var(--text-secondary); font-size: .92em; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.canvas-token-pill:hover {
+  border-color: var(--accent-soft); color: var(--text-primary); background: var(--surface-accent);
+}
+.canvas-token-pill[data-flash], .canvas-mini-tokens[data-flash] {
+  border-color: var(--accent); color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent) 24%, var(--surface-subtle));
+}
+.canvas-subagent-badge {
+  padding: 0 5px; border-radius: 999px; background: var(--surface-accent);
+  color: var(--text-accent); font-size: .88em; font-weight: 600;
+}
 @container (max-height: 252px) {
-  .canvas-summary-meta { display: none; }
-  .canvas-chat-activity { margin-bottom: 0; margin-right: 90px; }
+  .canvas-token-bar, .canvas-summary-model { display: none; }
+  .canvas-summary-footer:not(:has(.canvas-token-pill)) { display: none; }
   .canvas-summary:has(.canvas-chat-activity) .canvas-summary-task { display: none; }
 }
 .agent-canvas-world[data-detail="mini"] .agent-canvas-card[data-compact] .agent-canvas-card-select { flex-direction: column; font-size: min(11cqw, 19cqh); }
 .agent-canvas-world[data-detail="mini"] .agent-canvas-card-select strong { flex: none; max-width: 100%; }
 .agent-canvas-world[data-detail="mini"] .agent-canvas-card .agent-status { font-size: min(7cqw, 12cqh); }
+.canvas-mini-tokens {
+  display: inline-flex; align-items: center; justify-content: center; gap: .35em; align-self: center;
+  max-width: calc(100% - 24px); margin: 0 auto 8px; padding: .22em .65em;
+  border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-panel);
+  color: var(--text-secondary); font-size: clamp(14px, min(5.4cqw, 9.5cqh), 24px);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.canvas-mini-tokens svg { width: 1em; height: 1em; flex: none; color: var(--accent-soft); }
+.canvas-mini-tokens:hover { border-color: var(--accent-soft); color: var(--text-primary); }
 @container (max-width: 620px) {
   .canvas-count { display: none; }
   .agent-canvas-sidebar { max-width: min(38%, 168px); padding: 4px; font-size: 12px; }
@@ -313,12 +384,42 @@
 @media (prefers-reduced-motion: no-preference) {
   .agent-canvas-world[data-smooth] { transition: transform 320ms ease-out; }
   .agent-canvas-card { animation: canvas-arrive 180ms ease-out; transition: box-shadow 160ms ease, border-color 160ms ease; }
+  .agent-canvas-card[data-tone="running"]::before {
+    background: linear-gradient(90deg, var(--signal) 0%, var(--accent) 45%, var(--text-primary) 50%, var(--accent) 55%, var(--signal) 100%);
+    background-size: 200% 100%; animation: canvas-stripe-shimmer 2.4s linear infinite;
+  }
   .agent-canvas-card[data-tone="running"] .agent-status i { animation: canvas-pulse 1.8s ease-in-out infinite alternate; }
+  .agent-canvas-card:is([data-tone="approval"], [data-tone="question"], [data-tone="error"]) {
+    animation: canvas-attention-halo 2.4s ease-in-out infinite;
+  }
+  .canvas-live-bars i { animation: canvas-live-bar 900ms ease-in-out infinite alternate; }
+  .canvas-live-bars i:nth-child(2) { animation-delay: 180ms; }
+  .canvas-live-bars i:nth-child(3) { animation-delay: 360ms; }
+  .canvas-activity-body { animation: canvas-activity-enter 160ms ease-out; }
+  .canvas-summary, .canvas-mini-tokens { animation: canvas-arrive 180ms ease-out; }
+  .canvas-token-bar-primary, .canvas-token-bar-secondary { transition: width 240ms ease; }
+  .canvas-token-pill, .canvas-mini-tokens { transition: background-color 450ms ease, border-color 450ms ease, color 450ms ease; }
   .canvas-flow { animation: canvas-flow 1.5s linear infinite; }
 }
 @keyframes canvas-arrive { from { opacity: 0; translate: 0 6px; } }
 @keyframes canvas-pulse { to { opacity: .5; } }
 @keyframes canvas-flow { to { stroke-dashoffset: -48; } }
+@keyframes canvas-stripe-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+@keyframes canvas-attention-halo {
+  0%, 100% { box-shadow: 0 8px 22px var(--shade), 0 0 14px color-mix(in srgb, var(--signal) 14%, transparent); }
+  50% { box-shadow: 0 8px 24px var(--shade), 0 0 26px color-mix(in srgb, var(--signal) 34%, transparent); }
+}
+@keyframes canvas-live-bar {
+  from { transform: scaleY(.32); }
+  to { transform: scaleY(1); }
+}
+@keyframes canvas-activity-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 
 .agent-canvas-empty h2 { font-size: var(--font-section); color: var(--text-primary); }
 .agent-canvas-empty > .ui-actions { pointer-events: auto; justify-content: center; position: relative; z-index: 2; }
