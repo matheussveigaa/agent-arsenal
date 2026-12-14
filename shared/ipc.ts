@@ -573,6 +573,57 @@ export type ConversationGit = {
   pullRequests?: { number: number; url: string }[];
 };
 
+export interface TokenBreakdown {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  reasoning?: number;
+}
+
+export interface TokenUsageSummary {
+  total?: number;
+  totals?: TokenBreakdown;
+  totalsPartial?: boolean;
+}
+
+export interface SubagentUsageItem {
+  id: string;
+  title: string;
+  driver?: string;
+  providerName?: string;
+  model?: string;
+  effort?: string;
+  status: 'running' | 'completed' | 'failed' | 'interrupted';
+  workflowChild?: boolean;
+  cronManaged?: boolean;
+  startedAt?: string;
+  endedAt?: string;
+  usage: TokenUsage;
+}
+
+export interface TokenUsageComposition {
+  orchestrator: TokenUsageSummary;
+  subagents: TokenUsageSummary & {
+    count: number;
+    runningCount: number;
+    items: SubagentUsageItem[];
+  };
+  combined: TokenUsageSummary;
+}
+
+export interface TokenUsage {
+  current?: number;
+  total?: number;
+  nativeTotal?: number;
+  breakdown?: TokenBreakdown;
+  nativeBreakdown?: TokenBreakdown;
+  totals?: TokenBreakdown;
+  totalsPartial?: boolean;
+  byProvider?: Record<string, number>;
+  composition?: TokenUsageComposition;
+}
+
 export interface SessionWorktree {
   path: string;
   branch: string;

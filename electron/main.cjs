@@ -24,7 +24,7 @@ const { readProjectInstructions } = require('./services/project-instructions.cjs
 const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode } = require('./services/caveman.cjs');
 const { validateMessageImages } = require('./services/message-images.cjs');
 const { conversationLog } = require('./services/conversation-log.cjs');
-const { tokenSnapshot, conversationTokenTotals, claudeUsageLimits, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
+const { tokenSnapshot, conversationTokenTotals, accumulateProviderUsage, claudeUsageLimits, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./services/workflows.cjs');
 const { createSessionController } = require('./services/session-controller.cjs');
 const { createCanvasLaunchJournal } = require('./services/canvas-launch.cjs');
@@ -348,7 +348,7 @@ function flushTerminal(id, session) {
     session.paused = false;
     session.pty.resume();
   }
-  if (session.exited && !session.awaitingWrite) {
+  if (session.exited && !session.awaitingWrite && !session.savingExit) {
     sessions.delete(id);
     emitExit(id, session);
   }
@@ -858,13 +858,14 @@ async function startSession(options, directory, contextStorage, restore, workflo
   const previousUsage = tokenSnapshot(restore?.previous.usage);
   const nativeAntigravity = !background && !integrated && driver.id === 'antigravity';
   const resumeNativeUsage = nativeAntigravity && nativeResume && !restore?.previous.integrated;
+  const baseBackgroundUsage = restore && background ? previousUsage : undefined;
   const usage = {
-    total: integrated || resumeNativeUsage ? previousUsage.total : undefined,
-    current: integrated ? previousUsage.current : undefined,
-    ...(integrated ? conversationTokenTotals(previousUsage, undefined, undefined) : {}),
+    total: integrated || resumeNativeUsage || baseBackgroundUsage ? previousUsage.total : undefined,
+    current: integrated || baseBackgroundUsage ? previousUsage.current : undefined,
+    ...(integrated || baseBackgroundUsage ? conversationTokenTotals(previousUsage, undefined, undefined) : {}),
     nativeTotal: nativeResume ? previousUsage.nativeTotal : undefined,
     nativeBreakdown: nativeResume ? previousUsage.nativeBreakdown : undefined,
-    ...((integrated || resumeNativeUsage) && previousUsage.byProvider ? { byProvider: previousUsage.byProvider } : {}),
+    ...((integrated || resumeNativeUsage || baseBackgroundUsage) && previousUsage.byProvider ? { byProvider: previousUsage.byProvider } : {}),
   };
   const previousConversation = integrated && restore
     ? await memory.readConversation(contextStorage, context.id, id).catch(error => {
@@ -1033,7 +1034,9 @@ async function startSession(options, directory, contextStorage, restore, workflo
   let resolveFinished;
   let savedConversationRevision = 0;
   let savedUsage = usage;
-  record = { pty: terminal, output: recoveryNote, log: (restoredOutput + recoveryNote).slice(-memory.LOG_LIMIT), attached: false, exited: false, contextStorage, contextId: context.id, mode, directory, workingDirectory, worktree: sessionWorktree,
+  record = { pty: terminal, output: recoveryNote, log: (restoredOutput + recoveryNote).slice(-memory.LOG_LIMIT), attached: false, exited: false, contextStorage, contextId: context.id, mode,
+    parentId: parentRecord?.id, workflowChild: Boolean(workflowChild), cronManaged: Boolean(options.cronManaged), startedAt, model: configuration.model, effort: configuration.effort,
+    directory, workingDirectory, worktree: sessionWorktree,
     usage, cavemanMode, promptSync,
     handoffQueue: integrated ? new Set() : undefined,
     subagentQueue: background ? undefined : new AbortController(),
@@ -1088,7 +1091,11 @@ async function startSession(options, directory, contextStorage, restore, workflo
     skillName: skills.length ? skills.map(skill => skill.name).join(', ') : restore?.previous.skillName, terminalKey: crypto.randomUUID() };
   activeMemoryRuns.get(id).session = record;
   sessions.set(id, record);
-  const updated = () => emit({ type: 'conversation-changed', id });
+  const updated = () => {
+    emit({ type: 'conversation-changed', id });
+    if (background && parentRecord?.id) emit({ type: 'conversation-changed', id: parentRecord.id });
+  };
+  if (background && parentRecord?.id) emit({ type: 'conversation-changed', id: parentRecord.id });
   function updateLimits(windows, replace) {
     record.limits = mergeLimits(record.limits, windows, replace);
     if (record.limits?.length) {
@@ -1099,8 +1106,17 @@ async function startSession(options, directory, contextStorage, restore, workflo
   terminal.onLimits?.(updateLimits);
   function updateUsage(value) {
     if (background) {
-      const total = value.current ?? value.nativeTotal;
-      record.usage = { ...value, ...conversationTokenTotals({}, total, value.breakdown), total, ...(total !== undefined ? { byProvider: { [record.driver]: total } } : {}) };
+      const deltaTotal = value.current ?? value.nativeTotal;
+      const base = /** @type {any} */ (baseBackgroundUsage ?? {});
+      const baseByProvider = base.byProvider ?? (base.total !== undefined ? { [record.driver]: base.total } : undefined);
+      const total = deltaTotal === undefined ? base.total : (base.total ?? 0) + deltaTotal;
+      const byProvider = deltaTotal === undefined ? baseByProvider : accumulateProviderUsage(baseByProvider, record.driver, deltaTotal);
+      record.usage = {
+        ...value,
+        ...conversationTokenTotals(base, deltaTotal, value.breakdown),
+        total,
+        ...(byProvider ? { byProvider } : {}),
+      };
     } else if (!integrated && value.total !== undefined && !value.byProvider) {
       record.usage = { ...value, byProvider: { [record.driver]: value.total } };
     } else {
@@ -1165,6 +1181,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
   });
   terminal.onExit(({ exitCode, signal, report, fullReport }) => {
     record.exited = true;
+    record.savingExit = true;
     releaseSubagent?.();
     record.subagentQueue?.abort(new Error('O orquestrador foi encerrado.'));
     if (integrated) cronScheduler.clearForParent(id, 'Chat encerrado.');
@@ -1172,11 +1189,17 @@ async function startSession(options, directory, contextStorage, restore, workflo
     record.exitCode = exitCode ?? (signal ? 128 + signal : 1);
     record.report = report ?? '';
     record.fullReport = fullReport;
-    if (background) updated();
-    const save = identityTracker ? identityTracker.close().then(() => record.saveOutput()) : record.saveOutput();
-    void save.then(() => complete(record.exitCode, fullReport ?? report)).finally(resolveFinished);
     flushTerminal(id, record);
-    if (!record.attached) emitExit(id, record);
+    const save = (identityTracker ? identityTracker.close() : Promise.resolve())
+      .then(() => record.saveOutput())
+      .catch(error => console.warn('Session exit save:', error?.message || error));
+    void save.then(() => {
+      record.savingExit = false;
+      if (background) updated();
+      flushTerminal(id, record);
+      if (!record.attached) emitExit(id, record);
+      return complete(record.exitCode, fullReport ?? report);
+    }).finally(resolveFinished);
   });
   if (integrated) {
     let previewTimer;

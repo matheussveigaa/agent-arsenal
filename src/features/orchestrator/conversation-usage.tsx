@@ -2,9 +2,10 @@ import { useEffect, useState } from 'react';
 import { ChevronRight, ExternalLink, GitBranch } from 'lucide-react';
 import type { AgentSession } from './agents';
 
-import type { ConversationGit } from '../../../shared/ipc';
+import type { ConversationGit, TokenUsage } from '../../../shared/ipc';
+import { TokenUsageModal } from './token-usage-modal';
 
-export type TokenUsage = { current?: number; total?: number; totals?: { input?: number; output?: number }; totalsPartial?: boolean };
+export type { TokenUsage };
 export type ProviderLimit = { id: string; name?: string; minutes?: number; monthly?: boolean;
   remaining: number; resetsAt?: number; updatedAt: number };
 
@@ -30,13 +31,17 @@ function windowName({ id, name, minutes, monthly }: ProviderLimit) {
   return name ? `${period} · ${name}` : period;
 }
 
-export function ConversationUsage({ session, usage, limits = [], running }: {
-  session: AgentSession; usage?: TokenUsage; limits?: ProviderLimit[]; running: boolean;
+export function ConversationUsage({ session, usage, limits = [], running, host, onOpenSubagent }: {
+  session: AgentSession; usage?: TokenUsage; limits?: ProviderLimit[]; running: boolean; host?: Document; onOpenSubagent?: (id: string) => void;
 }) {
   const { project, contextId, id, driver, archived } = session;
   const [now, setNow] = useState(Date.now);
   const [linkFailed, setLinkFailed] = useState(false);
   const [git, setGit] = useState<ConversationGit>();
+  const [modalOpen, setModalOpen] = useState(false);
+  useEffect(() => {
+    setModalOpen(false);
+  }, [id]);
   useEffect(() => {
     let active = true;
     let refreshing = false;
@@ -114,12 +119,19 @@ export function ConversationUsage({ session, usage, limits = [], running }: {
       </div>
     </details>
     <div className="conversation-token-counts" aria-label="Tokens registrados">
-      <span>{running ? 'Tarefa atual' : 'Última tarefa'} <strong>{formatTokens(usage?.current)}</strong></span>
-      <span>Total de entrada <strong>{formatTokens(usage?.totals?.input)}</strong></span>
-      <span>Total de saída <strong>{formatTokens(usage?.totals?.output)}</strong></span>
+      <button type="button" className="conversation-token-trigger" aria-haspopup="dialog" onClick={() => setModalOpen(true)}>
+        {running ? 'Tarefa atual' : 'Última tarefa'} <strong>{formatTokens(usage?.current)}</strong>
+      </button>
+      <button type="button" className="conversation-token-trigger" aria-haspopup="dialog" onClick={() => setModalOpen(true)}>
+        Total de entrada <strong>{formatTokens(usage?.totals?.input)}</strong>
+      </button>
+      <button type="button" className="conversation-token-trigger" aria-haspopup="dialog" onClick={() => setModalOpen(true)}>
+        Total de saída <strong>{formatTokens(usage?.totals?.output)}</strong>
+      </button>
       <span>tokens</span>
       {(usage?.totalsPartial || ((usage?.total ?? 0) > 0 && !usage?.totals)) && <small title="Alguns turnos só informaram o total combinado.">Detalhamento parcial</small>}
     </div>
+    {modalOpen && <TokenUsageModal session={session} usage={usage} running={running} host={host} onClose={() => setModalOpen(false)} onOpenSubagent={onOpenSubagent}/>}
   </div>;
 }
 

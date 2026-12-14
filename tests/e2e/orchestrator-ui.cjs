@@ -1705,7 +1705,9 @@ async function verifyChatHistory(app, task) {
     }
     for (const id of usageSessions) {
       const chat = await restarted.app.run(`window.arsenal.readConversation(${JSON.stringify(alpha)}, 'geral', ${JSON.stringify(id)})`);
-      assert.equal(chat.usage.total, 61);
+      assert.equal(chat.usage.total, 91);
+      assert.equal(chat.usage.composition?.orchestrator?.total, 61);
+      assert.equal(chat.usage.composition?.subagents?.total, 30);
     }
     for (const task of histories) await verifyChatHistory(restarted.app, task);
     console.log('Claude e Codex: histórico longo do orquestrador e dos subagentes consultado antes e após reiniciar.');

@@ -501,11 +501,11 @@ function ResumePicker({ sessions, resume, close }: {
   </div>;
 }
 
-export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, onOpenWorkflowVisual, onOpenCodeFile, onReviewMessage, onOpenPlanReview, onQuickApprovePlanReview }: {
+export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, host, onOpenSubagent, onOpenWorkflowVisual, onOpenCodeFile, onReviewMessage, onOpenPlanReview, onQuickApprovePlanReview }: {
   session: AgentSession; conversation?: Conversation; error?: string; raw: boolean; showRaw(value: boolean): void;
   panel?: ChatPanel; closePanel(): void; resumable: AgentSession[]; resume(id: string): void;
   recover(id: string): Promise<void>; canRecover: boolean;
-  prepareHandoff(text: string): void; hasComposer: boolean; onOpenWorkflowVisual?: () => void;
+  prepareHandoff(text: string): void; hasComposer: boolean; host?: Document; onOpenSubagent?: (id: string) => void; onOpenWorkflowVisual?: () => void;
   onOpenCodeFile?: (target: CodeFileTarget) => void;
   onReviewMessage?: (text: string) => void;
   onOpenPlanReview?: () => void;
@@ -625,7 +625,7 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       />
     )}
     {!raw && <ConversationUsage session={session} usage={conversation?.usage} limits={conversation?.limits}
-      running={conversation?.running ?? false}/>}
+      running={conversation?.running ?? false} host={host} onOpenSubagent={onOpenSubagent}/>}
     {raw && requests}
     {!raw && (olderCursor !== undefined || historyPage) && <nav className="conversation-navigation" aria-label="Navegar pelo histórico">
       {olderCursor !== undefined && <button type="button" className="context-action" disabled={loadingHistory}

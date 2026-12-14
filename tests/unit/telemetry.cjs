@@ -8,7 +8,7 @@ const { createProjectStore } = require('../../electron/services/projects.cjs');
 const { createTelemetryHistoryStore } = require('../../electron/services/telemetry-history.cjs');
 const { createTelemetryService, projectStorageKey } = require('../../electron/services/telemetry.cjs');
 const { registerTelemetryIpc } = require('../../electron/ipc/telemetry.ipc.cjs');
-const { tokenSnapshot, accumulateProviderUsage } = require('../../electron/providers/usage.cjs');
+const { tokenSnapshot, accumulateProviderUsage, aggregateOrchestratorUsage } = require('../../electron/providers/usage.cjs');
 
 async function makeTempDir(prefix) {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -363,4 +363,60 @@ test('registerTelemetryIpc valida caminhos permitidos e bloqueia diretórios ext
     () => handlers.get('telemetry:open-path')({ senderFrame: { id: 'other' } }, userData),
     /Origem inválida/,
   );
+});
+
+test('telemetria não duplica tokens de subagentes quando orquestrador é consolidado na leitura', async t => {
+  const root = await makeTempDir('arsenal-telemetry-subagent-');
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const userData = path.join(root, 'userData');
+  const project = path.join(root, 'ProjetoSubagentes');
+  await Promise.all([userData, project].map(dir => fs.mkdir(dir, { recursive: true })));
+
+  const projects = createProjectStore(userData);
+  await projects.select(project, [project]);
+  const storage = path.join(userData, 'context-memory', projectStorageKey(project));
+
+  const orchestratorRecord = {
+    id: '11111111-1111-1111-1111-111111111111',
+    driver: 'claude',
+    agent: 'Claude Code',
+    mode: 'interactive',
+    integrated: true,
+    startedAt: '2026-12-07T10:00:00.000Z',
+    usage: { total: 61, current: 61, totals: { input: 24, output: 37 }, byProvider: { claude: 61 } },
+  };
+  const subagentRecord = {
+    id: '22222222-2222-2222-2222-222222222222',
+    parentId: orchestratorRecord.id,
+    driver: 'claude',
+    agent: 'Claude Code',
+    mode: 'background-subagent',
+    startedAt: '2026-12-07T10:01:00.000Z',
+    usage: { total: 30, current: 30, breakdown: { input: 18, output: 12, cacheRead: 8 }, totals: { input: 18, output: 12 }, byProvider: { claude: 30 } },
+  };
+  await writeSessionJson(storage, 'geral', orchestratorRecord);
+  await writeSessionJson(storage, 'geral', subagentRecord);
+
+  const viewUsage = aggregateOrchestratorUsage(orchestratorRecord.usage, [
+    { id: subagentRecord.id, title: 'Sub', driver: 'claude', status: 'completed', usage: subagentRecord.usage },
+  ]);
+  assert.equal(viewUsage.total, 91);
+
+  const service = createTelemetryService({
+    userDataDir: userData,
+    homeDir: root,
+    drivers: mockDrivers(),
+    sessions: new Map(),
+    projectStore: () => projects,
+    getProject: () => project,
+    getProjectMemory: () => storage,
+  });
+
+  const snap = await service.getSnapshot();
+  const claude = snap.providers.find(p => p.id === 'claude');
+  assert.equal(claude.totalTokens, 91);
+  assert.equal(claude.totalSessions, 2);
+  assert.equal(claude.orchestratorSessions, 1);
+  assert.equal(claude.subagentSessions, 1);
 });

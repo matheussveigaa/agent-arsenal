@@ -76,8 +76,17 @@ function run(prompt, resumed, images = []) {
     if (rpc) {
       send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', text } } });
       send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
-    } else if (codex) send({ type: 'item.completed', item: { type: 'agent_message', text } });
-    else send({ type: 'result', result: text });
+    } else if (codex) {
+      send({ type: 'item.completed', item: { type: 'agent_message', text } });
+      if (prompt.includes('Papel: subagente') && text) {
+        send({ type: 'turn.completed', usage: { input_tokens: 18, cached_input_tokens: 4, output_tokens: 12 } });
+      }
+    } else {
+      const subagentUsage = prompt.includes('Papel: subagente') && text
+        ? { usage: { input_tokens: 10, cache_read_input_tokens: 8, output_tokens: 12 } }
+        : {};
+      send({ type: 'result', result: text, ...subagentUsage });
+    }
   }
   if (!rpc) send(codex ? { type: 'thread.started', thread_id: threadId } : { type: 'system', subtype: 'init', session_id: threadId, model: resolvedModel() });
   if (!rpc && !stream && prompt.includes('Instruções obrigatórias do 2º review:')) {

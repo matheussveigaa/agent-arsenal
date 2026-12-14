@@ -5,6 +5,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { stripVTControlCharacters } = require('node:util');
 const { setTimeout: delay } = require('node:timers/promises');
 const { reportedModel } = require('../providers/models.cjs');
+const { tokenSnapshot } = require('../providers/usage.cjs');
 const { buildCavemanInstruction, normalizeCavemanMode } = require('./caveman.cjs');
 
 const contextId = /^(geral|[a-f0-9-]{36})$/;
@@ -311,6 +312,54 @@ async function getContext(project, id, scope) {
       handoff: handoffs.has(run.id + '.md') ? await read(path.join(handoffDir, run.id + '.md'), 6000) : '',
     }))),
   };
+}
+
+async function listChildSessionUsage(project, id, parentId) {
+  if (typeof parentId !== 'string' || !runId.test(parentId)) return [];
+  await contextInfo(project, id);
+  const sessionDir = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(sessionDir)) return [];
+  const files = (await entries(sessionDir)).filter(file => file.isFile() && file.name.endsWith('.json') && runId.test(file.name.slice(0, -5)));
+  const items = [];
+  for (const file of files) {
+    try {
+      const raw = await read(path.join(sessionDir, file.name), RUN_RECORD_LIMIT);
+      if (!raw) continue;
+      const entry = JSON.parse(raw);
+      if (entry?.id !== file.name.slice(0, -5) || typeof entry.startedAt !== 'string') continue;
+      if (entry.parentId !== parentId || entry.mode !== 'background-subagent') continue;
+      const driver = ['codex', 'claude', 'antigravity'].includes(entry.driver) ? entry.driver
+        : entry.agent === 'OpenAI Codex' ? 'codex' : entry.agent === 'Claude Code' ? 'claude' : entry.agent === 'Antigravity' ? 'antigravity' : undefined;
+      const title = typeof entry.customTitle === 'string' && entry.customTitle.trim()
+        ? entry.customTitle.slice(0, 112)
+        : typeof entry.title === 'string' && entry.title.trim()
+          ? entry.title.slice(0, 500)
+          : typeof entry.task === 'string' && entry.task.trim()
+            ? entry.task.slice(0, 500)
+            : 'Subagente';
+      items.push({
+        id: entry.id,
+        title,
+        driver,
+        providerName: typeof entry.agent === 'string' ? entry.agent.slice(0, 100) : undefined,
+        model: typeof entry.effective?.model === 'string' ? entry.effective.model.slice(0, 160)
+          : typeof entry.model === 'string' ? entry.model.slice(0, 160) : undefined,
+        effort: typeof entry.effective?.effort === 'string' ? entry.effective.effort.slice(0, 12)
+          : typeof entry.effort === 'string' ? entry.effort.slice(0, 12) : undefined,
+        workflowChild: entry.workflowChild === true,
+        cronManaged: entry.cronManaged === true,
+        startedAt: entry.startedAt,
+        endedAt: typeof entry.endedAt === 'string' ? entry.endedAt : undefined,
+        exitCode: Number.isInteger(entry.exitCode) ? entry.exitCode : undefined,
+        interrupted: entry.interrupted === true || (entry.instance !== instance && entry.exitCode === undefined),
+        live: entry.instance === instance && entry.exitCode === undefined,
+        usage: tokenSnapshot(entry.usage),
+      });
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  return items.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 }
 
 async function saveMemory(project, id, kind, text) {
@@ -809,4 +858,4 @@ function buildContextPrompt(context, id, task, options = {}) {
   return prompt;
 }
 
-module.exports = { openProjectStorage, listContexts, getContext, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, renameAgent, readAgent, readAgentRecord, readConversation, readWorkflow, readPlanReview, savePlanReview, archiveOutput, contextExcerpt, handoffPrompt, handoffContinuationPrompt, cronContinuationPrompt, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };
+module.exports = { openProjectStorage, listContexts, getContext, listChildSessionUsage, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, renameAgent, readAgent, readAgentRecord, readConversation, readWorkflow, readPlanReview, savePlanReview, archiveOutput, contextExcerpt, handoffPrompt, handoffContinuationPrompt, cronContinuationPrompt, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };

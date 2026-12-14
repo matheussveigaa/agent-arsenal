@@ -196,10 +196,27 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         const args = configuredArgs(driver.getPromptArgs(prompt, driver.id === 'claude' ? randomUUID() : undefined), driver.id, options);
         const adapter = approvalAdapter(driver.id, { args, cwd: effectiveCwd, configuration: options, prompt, images });
         child = startWorker(command, [...prefix, ...adapter.args], effectiveCwd, driver, adapter, commandApprovals, undefined, () => autonomous);
+        const rawOnUsage = child.onUsage;
+        const pendingUsage = [];
+        let usageSubscribed = false;
+        const preUsageSub = rawOnUsage(value => {
+          if (!usageSubscribed) pendingUsage.push(value);
+        });
+        child.onUsage = callback => {
+          usageSubscribed = true;
+          preUsageSub.dispose();
+          const subscription = rawOnUsage(callback);
+          for (const value of pendingUsage.splice(0)) callback(value);
+          return subscription;
+        };
         children.add(child);
         child.onApproval(() => events.emit('state'));
         child.onLimits((windows, replace) => events.emit('limits', windows, replace));
-        done = new Promise(resolve => child.onExit(result => resolve({ step, result, interrupted: closing || interrupted })));
+        done = new Promise(resolve => child.onExit(result => {
+          preUsageSub.dispose();
+          pendingUsage.length = 0;
+          resolve({ step, result, interrupted: closing || interrupted });
+        }));
         return child;
       };
       const launched = launchWorkflowChild ? await launchWorkflowChild({ name: `${run.name} · ${step.name}`, message: run.message,

@@ -6,7 +6,9 @@ const { test } = require('node:test');
 const { AntigravityDriver, ClaudeCodeDriver, CodexDriver, antigravityQuotaArgs, claudeQuotaArgs } = require('../../electron/providers/registry.cjs');
 const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
 const { startWorker } = require('../../electron/services/worker-transport.cjs');
-const { conversationTokenTotals, tokenSnapshot, antigravityLimits, claudeLimits, claudeUsageLimits, codexLimits, createLimitRefresher, mergeLimits, trackWorkerUsage } = require('../../electron/providers/usage.cjs');
+const { createSessionController } = require('../../electron/services/session-controller.cjs');
+const memory = require('../../electron/services/contexts.cjs');
+const { conversationTokenTotals, tokenSnapshot, antigravityLimits, antigravityTurnTokens, claudeLimits, claudeUsageLimits, codexLimits, createLimitRefresher, mergeLimits, trackWorkerUsage, aggregateOrchestratorUsage } = require('../../electron/providers/usage.cjs');
 
 test('limites por janela, atualizações parciais e retirada de limites antigos', () => {
   const claude = claudeLimits({ rateLimitType: 'five_hour', status: 'rejected', resetsAt: 2000000000 });
@@ -286,4 +288,178 @@ test('totais da conversa preservam histórico parcial, zeros e dados após resta
     { totals: { input: 12, output: 1 }, totalsPartial: true });
   assert.deepEqual(conversationTokenTotals({ total: 0 }, 0, { input: 0, output: 0 }),
     { totals: { input: 0, output: 0 }, totalsPartial: undefined });
+});
+
+test('trackWorkerUsage contabiliza subagentes em Claude, Codex e Antigravity sem perda ou regressão', () => {
+  // Claude: assistant sem message.id + fallback modelUsage + sem regressão abaixo da soma de messages
+  const claudeValues = [];
+  const claude = trackWorkerUsage('claude', {}, value => claudeValues.push(value));
+  claude.event({ type: 'assistant', message: { usage: { input_tokens: 10, cache_read_input_tokens: 5, output_tokens: 8 } } });
+  claude.event({ type: 'assistant', message: { usage: { input_tokens: 7, output_tokens: 3 } } });
+  assert.deepEqual(claudeValues.at(-1), {
+    current: 33,
+    nativeTotal: undefined,
+    breakdown: { input: 22, output: 11, cacheRead: 5 },
+  });
+  // result com valor menor não regride
+  claude.event({ type: 'result', usage: { input_tokens: 1, output_tokens: 1 } });
+  assert.equal(claudeValues.at(-1).current, 33);
+
+  const claudeFallback = [];
+  const claudeModelOnly = trackWorkerUsage('claude', {}, value => claudeFallback.push(value));
+  claudeModelOnly.event({
+    type: 'result',
+    modelUsage: {
+      'claude-sonnet': { inputTokens: 12, cacheReadInputTokens: 4, cacheCreationInputTokens: 2, outputTokens: 9 },
+    },
+  });
+  assert.deepEqual(claudeFallback.at(-1), {
+    current: 27,
+    nativeTotal: undefined,
+    breakdown: { input: 18, output: 9, cacheRead: 4, cacheWrite: 2 },
+  });
+
+  // Codex (exec --json): múltiplos turn.completed acumulam em vez de sobrescrever + token_count
+  const codexValues = [];
+  const codex = trackWorkerUsage('codex', {}, value => codexValues.push(value));
+  codex.event({ type: 'turn.completed', usage: { input_tokens: 10, cached_input_tokens: 2, output_tokens: 5 } });
+  codex.event({ type: 'turn.completed', usage: { input_tokens: 20, cached_input_tokens: 4, output_tokens: 10 } });
+  assert.deepEqual(codexValues.at(-1), {
+    current: 45,
+    nativeTotal: undefined,
+    breakdown: { input: 30, output: 15, cacheRead: 6 },
+  });
+
+  const codexTokenCount = [];
+  const codexTc = trackWorkerUsage('codex', {}, value => codexTokenCount.push(value));
+  codexTc.event({
+    type: 'token_count',
+    info: {
+      total_token_usage: { input_tokens: 14, output_tokens: 6, cached_input_tokens: 3 },
+      last_token_usage: { input_tokens: 14, output_tokens: 6, cached_input_tokens: 3 },
+    },
+  });
+  assert.equal(codexTokenCount.at(-1).current, 20);
+  assert.deepEqual(codexTokenCount.at(-1).breakdown, { input: 14, output: 6, cacheRead: 3 });
+
+  // Antigravity: result sem usage não apaga uso acumulado via step_update/usage + camelCase/snake_case
+  const agyValues = [];
+  const agy = trackWorkerUsage('antigravity', {}, value => agyValues.push(value));
+  agy.event({ event: 'step_update', step_update: { step_index: 0, usage: { inputTokens: 12, outputTokens: 8, cache_read_tokens: 3, thinking_tokens: 2 } } });
+  agy.event({ event: 'result', result: { status: 'SUCCESS', response: 'ok' } });
+  assert.equal(agyValues.at(-1).current, 20);
+  assert.deepEqual(agyValues.at(-1).breakdown, { input: 12, output: 8, cacheRead: 3, reasoning: 2 });
+
+  assert.equal(antigravityTurnTokens({ input_tokens: 8, output_tokens: 3, thinking_tokens: 2, cache_read_tokens: 5 }, false), 11);
+  assert.equal(antigravityTurnTokens({ input_tokens: 8, output_tokens: 3, thinking_tokens: 2, cache_read_tokens: 5, cache_write_tokens: 1 }, true), 19);
+  assert.equal(antigravityTurnTokens({ inputTokens: 10, outputTokens: 5 }, false), 15);
+});
+
+test('tokenSnapshot deriva totals quando ausente e aggregateOrchestratorUsage consolida subagentes', () => {
+  assert.deepEqual(tokenSnapshot({ total: 30, current: 30, breakdown: { input: 18, output: 12, cacheRead: 4 } }).totals, { input: 18, output: 12 });
+  assert.equal(tokenSnapshot({ total: 100, current: 40, breakdown: { input: 20, output: 20 } }).totals, undefined);
+
+  const aggregated = aggregateOrchestratorUsage(
+    { total: 61, current: 61, totals: { input: 24, output: 37 } },
+    [
+      {
+        id: 'sub-1',
+        title: 'Subagente 1',
+        driver: 'claude',
+        providerName: 'Claude Code',
+        status: 'completed',
+        usage: { total: 30, current: 30, breakdown: { input: 18, output: 12, cacheRead: 8 } },
+      },
+      {
+        id: 'sub-2',
+        title: 'Subagente 2',
+        driver: 'antigravity',
+        providerName: 'Antigravity',
+        status: 'running',
+        workflowChild: true,
+        usage: { total: 11 },
+      },
+    ],
+  );
+  assert.equal(aggregated.current, 61);
+  assert.equal(aggregated.total, 102);
+  assert.deepEqual(aggregated.totals, { input: 42, output: 49 });
+  assert.equal(aggregated.totalsPartial, true);
+  assert.equal(aggregated.composition.orchestrator.total, 61);
+  assert.equal(aggregated.composition.subagents.count, 2);
+  assert.equal(aggregated.composition.subagents.runningCount, 1);
+  assert.equal(aggregated.composition.subagents.total, 41);
+  assert.deepEqual(aggregated.composition.subagents.totals, { input: 18, output: 12 });
+  assert.equal(aggregated.composition.subagents.items[0].usage.totals.input, 18);
+  assert.equal(aggregated.composition.combined.total, 102);
+});
+
+test('contexts.listChildSessionUsage e sessionController.readConversation consolidam subagentes sem dupla contagem', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'arsenal-usage-ctrl-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const project = path.join(root, 'proj');
+  const profile = path.join(root, 'profile');
+  await Promise.all([project, profile].map(d => fs.mkdir(d, { recursive: true })));
+  const storage = await memory.openProjectStorage(profile, project);
+
+  const orchId = '11111111-1111-1111-1111-111111111111';
+  const archivedChildId = '22222222-2222-2222-2222-222222222222';
+  const liveChildId = '33333333-3333-3333-3333-333333333333';
+
+  const orchRun = await memory.startRun(storage, 'geral', {
+    id: orchId, agent: 'Claude Code', driver: 'claude', mode: 'interactive', integrated: true,
+    task: 'Orquestrador', usage: { total: 61, current: 61, totals: { input: 24, output: 37 } },
+  });
+  await orchRun.finish(0, 'ok', false);
+
+  const childRun = await memory.startRun(storage, 'geral', {
+    id: archivedChildId, parentId: orchId, agent: 'Codex', driver: 'codex', mode: 'background-subagent',
+    task: 'Sub arquivado', model: 'gpt-6.2-sol', effort: 'medium',
+    usage: { total: 30, current: 30, breakdown: { input: 18, output: 12, cacheRead: 4 } },
+  });
+  await childRun.finish(0, 'done', false);
+
+  const listed = await memory.listChildSessionUsage(storage, 'geral', orchId);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, archivedChildId);
+  assert.deepEqual(listed[0].usage.totals, { input: 18, output: 12 });
+
+  const liveChildSession = {
+    contextStorage: storage,
+    contextId: 'geral',
+    parentId: orchId,
+    mode: 'background-subagent',
+    driver: 'antigravity',
+    name: 'Antigravity',
+    title: 'Sub vivo',
+    model: 'gemini-pro',
+    exited: false,
+    startedAt: '2026-12-14T00:00:00.000Z',
+    usage: { total: 20, current: 20, breakdown: { input: 12, output: 8 } },
+    conversation: { page: () => ({ entries: [] }) },
+  };
+  const sessions = new Map([[liveChildId, liveChildSession]]);
+  const controller = createSessionController({
+    sessions,
+    drivers: {},
+    activeMemoryRuns: new Map(),
+    deletingSessions: new Map(),
+    selectedMemory: () => storage,
+    getProject: () => project,
+  });
+
+  const orchConv = await controller.readConversation(project, 'geral', orchId);
+  assert.equal(orchConv.usage.current, 61);
+  assert.equal(orchConv.usage.total, 111);
+  assert.deepEqual(orchConv.usage.totals, { input: 54, output: 57 });
+  assert.equal(orchConv.usage.composition.orchestrator.total, 61);
+  assert.equal(orchConv.usage.composition.subagents.count, 2);
+  assert.equal(orchConv.usage.composition.subagents.runningCount, 1);
+  assert.equal(orchConv.usage.composition.subagents.total, 50);
+
+  // Subagente retorna apenas seu próprio usage com totals derivado
+  const subConv = await controller.readConversation(project, 'geral', liveChildId);
+  assert.equal(subConv.usage.total, 20);
+  assert.deepEqual(subConv.usage.totals, { input: 12, output: 8 });
+  assert.equal(subConv.usage.composition, undefined);
 });

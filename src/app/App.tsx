@@ -1043,6 +1043,8 @@ export function App() {
           {current?.archived && rawVisible && <ArchivedOutput key={current.id} session={current}/>}
           {current && hasConversation && <OrchestratorView key={'conversation-' + (current.terminalKey ?? current.id)} session={current}
             hasComposer={hasComposer}
+            host={host.body.ownerDocument}
+            onOpenSubagent={subagentId => void openFromHistory(subagentId)}
             prepareHandoff={text => setHandoffDraft({ id: current.id, text })}
             conversation={chat?.conversation} error={chat?.error} raw={rawVisible} showRaw={value => {
               if (showCanvas && value && !current.archived) {
