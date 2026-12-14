@@ -13,10 +13,12 @@ export function SessionWorktreeBar({
   project,
   worktree,
   host,
+  onOpenEmbeddedTerminal,
 }: {
   project: string;
   worktree: SessionWorktree;
   host?: Document;
+  onOpenEmbeddedTerminal?(cwd: string): Promise<void> | void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -69,7 +71,15 @@ export function SessionWorktreeBar({
         onClick={() => void runAction(() => window.arsenal.openWorktreeFolder(worktree.path))}>
         <FolderOpen size={13} aria-hidden="true"/> Pasta
       </button>
+      {onOpenEmbeddedTerminal && (
+        <button type="button" className="ui-secondary" disabled={busy}
+          title="Abrir terminal shell embutido nesta worktree"
+          onClick={() => void runAction(async () => { await onOpenEmbeddedTerminal(worktree.path); })}>
+          <TerminalSquare size={13} aria-hidden="true"/> Shell aqui
+        </button>
+      )}
       <button type="button" className="ui-secondary" disabled={busy}
+        title="Abrir terminal externo do sistema"
         onClick={() => void runAction(() => window.arsenal.openWorktreeTerminal(worktree.path))}>
         <TerminalSquare size={13} aria-hidden="true"/> Terminal
       </button>

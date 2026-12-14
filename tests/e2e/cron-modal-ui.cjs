@@ -95,7 +95,7 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
         !document.querySelector(".orchestrator-stop")`));
       await waitFor(() => app.run('Boolean(document.querySelector(".worktree-session-bar"))'));
       assert.deepEqual(await app.run(`Array.from(document.querySelectorAll('.worktree-session-bar button'), button => button.textContent.trim())`),
-        ['Pasta', 'Terminal', 'Remover'], `${provider}: ações de Git disponíveis no chat`);
+        ['Pasta', 'Shell aqui', 'Terminal', 'Remover'], `${provider}: ações de Git disponíveis no chat`);
     }
 
     async function checkModalDesign() {

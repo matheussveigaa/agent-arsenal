@@ -44,6 +44,8 @@ const { registerMcpIpc } = require('./ipc/mcp.ipc.cjs');
 const { createMcpManager } = require('./services/mcp-manager.cjs');
 const { registerUpdaterIpc } = require('./ipc/updater.ipc.cjs');
 const { createUpdaterService } = require('./services/updater.cjs');
+const { createShellTerminalService } = require('./services/shell-terminal.cjs');
+const { registerShellTerminalIpc } = require('./ipc/shell-terminal.ipc.cjs');
 const pkg = require('../package.json');
 const worktrees = require('./services/worktrees.cjs');
 
@@ -64,6 +66,7 @@ const emit = event => {
   if (controller) controller.emit(event);
   else if (window && !window.isDestroyed()) window.webContents.send('arsenal:event', event);
 };
+const shellTerminal = createShellTerminalService({ emit });
 const registry = new SkillRegistry(() => emit({ type: 'workspace-changed' }), path.join(app.getPath('userData'), 'github-skills'));
 const contextChanged = () => emit({ type: 'context-changed' });
 let contextWatcher;
@@ -410,12 +413,13 @@ app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
   updaterService.stopAutoCheck();
   cronScheduler.stopAll();
-  if (quitReady || (!sessions.size && telegramBotService.getStatus().state === 'disconnected')) return;
+  if (quitReady || (!sessions.size && !shellTerminal.list().length && telegramBotService.getStatus().state === 'disconnected')) return;
   event.preventDefault();
   if (shuttingDown) return;
   shuttingDown = true;
   void Promise.allSettled([
     telegramBotService.stop(),
+    shellTerminal.killAll(),
     ...[...sessions.values()].map(async session => {
       if (!session.exited) session.interrupted = true;
       const finished = session.finished;
@@ -629,6 +633,7 @@ registerWorktreesIpc(ipcMain, {
   getProject: () => project,
   contextChanged,
 });
+registerShellTerminalIpc(ipcMain, { shellTerminal, getProject: () => project });
 
 ipcMain.handle('agent:conversation-git', (_, expected, contextId, id, includePulls) => controller.readConversationGit(expected, contextId, id, includePulls));
 ipcMain.handle('agent:conversation', (_, expected, contextId, id, before) => controller.readConversation(expected, contextId, id, before));

@@ -1,11 +1,11 @@
 import { SearchField } from '../../shared/ui/ui';
-import { ChevronRight, CircleAlert, CircleCheck, CircleDot, Clock3, Ellipsis, EyeOff, Folder, LayoutGrid, LocateFixed, PauseCircle, PencilLine, Pin, TerminalSquare, Trash2 } from 'lucide-react';
+import { ChevronRight, CircleAlert, CircleCheck, CircleDot, Clock3, Ellipsis, EyeOff, Folder, LayoutGrid, LocateFixed, PanelBottom, PauseCircle, PencilLine, Pin, TerminalSquare, Trash2, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { AgentCanvas } from './agent-canvas';
 import { sessionTitle, type AgentSession } from './agents';
-import { canvasId, canvasSidebarMenuPosition, type CanvasPoint } from './agent-canvas-model';
+import { canvasId, canvasSidebarMenuPosition, shellCanvasId, type CanvasPoint } from './agent-canvas-model';
 import { sections, sidebarTree } from './canvas-sidebar-model';
 import { CanvasAreaSidebar, canvasSessionDrag } from './canvas-areas';
 
@@ -22,7 +22,8 @@ const clamp = (width: number) => Math.min(420, Math.max(168, width));
 type Tree = ReturnType<typeof sidebarTree>['trees'][number];
 
 export function CanvasSidebar({ project, projectPicker, context, contexts, sessions, groups, activity, hiddenIds,
-  view, visible, selected, closing, navigate, selectView, selectContext, openHidden, rename, onDelete, hide, areaSidebar }:
+  view, visible, selected, closing, navigate, selectView, selectContext, openHidden, rename, onDelete, hide, areaSidebar,
+  pinnedShells = [], onFocusShell, onUnpinShell, onKillShell }:
   ComponentProps<typeof AgentCanvas> & { areaSidebar: Omit<ComponentProps<typeof CanvasAreaSidebar>, 'activity' | 'hidden' | 'query'> }) {
   const pinKey = 'canvas-pins:' + JSON.stringify([project, context]);
   const [pins, setPins] = useState<string[]>(() => {
@@ -201,6 +202,48 @@ export function CanvasSidebar({ project, projectPicker, context, contexts, sessi
                   </details>)}
               </details>;
             })}
+            {(() => {
+              const searchText = query.trim().toLocaleLowerCase();
+              const filteredShells = searchText
+                ? pinnedShells.filter(shell => shell.title.toLocaleLowerCase().includes(searchText) || shell.cwd.toLocaleLowerCase().includes(searchText))
+                : pinnedShells;
+              if (!filteredShells.length) return null;
+              return <details className="canvas-section" open>
+                <summary>Terminais<i data-count={filteredShells.length}/></summary>
+                {filteredShells.map(shell => {
+                  const nodeId = shellCanvasId(shell.id);
+                  const Icon = shell.exited ? Clock3 : CircleDot;
+                  return <div className="canvas-shell-item" key={shell.id}>
+                    <button
+                      type="button"
+                      className="agent-canvas-folder"
+                      title={`${shell.title}\n${shell.cwd}`}
+                      draggable
+                      onDragStart={event => {
+                        event.dataTransfer.setData(canvasSessionDrag, nodeId);
+                        event.dataTransfer.effectAllowed = 'move';
+                      }}
+                      onClick={() => onFocusShell?.(shell.id)}
+                    >
+                      <Icon size={13} aria-hidden="true" />
+                      <span>{shell.title}</span>
+                    </button>
+                    <div className="canvas-shell-item-actions">
+                      {onUnpinShell && (
+                        <button type="button" title="Voltar ao dock" aria-label={`Voltar ${shell.title} ao dock`} onClick={() => onUnpinShell(shell.id)}>
+                          <PanelBottom size={13} aria-hidden="true" />
+                        </button>
+                      )}
+                      {onKillShell && (
+                        <button type="button" title="Encerrar terminal" aria-label={`Encerrar ${shell.title}`} onClick={() => onKillShell(shell.id)}>
+                          <X size={13} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </div>;
+                })}
+              </details>;
+            })()}
           </div>}
         </details>)}
       </div>

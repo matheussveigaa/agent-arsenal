@@ -523,6 +523,37 @@ export interface ArsenalEvent {
   planReview?: PlanReview | null;
   updater?: UpdaterState;
   cronEvent?: CronLifecycleEvent;
+  shell?: ShellSession;
+}
+
+export interface ShellProfile {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  default: boolean;
+}
+
+export interface ShellSession {
+  id: string;
+  title: string;
+  profileId: string;
+  profileName: string;
+  command: string;
+  cwd: string;
+  project: string;
+  createdAt: string;
+  exited: boolean;
+  exitCode?: number;
+}
+
+export interface ShellCreateOptions {
+  project?: string;
+  cwd?: string;
+  profileId?: string;
+  title?: string;
+  cols?: number;
+  rows?: number;
 }
 
 export type UpdaterStatus =
@@ -814,6 +845,18 @@ export interface ArsenalApi {
   detach(id: string): void;
   write(id: string, data: string): void;
   resize(id: string, cols: number, rows: number): void;
+
+  // Terminal Nativo do SO (Shell)
+  listShellProfiles(): Promise<ShellProfile[]>;
+  listShells(): Promise<ShellSession[]>;
+  createShell(options?: ShellCreateOptions): Promise<ShellSession>;
+  renameShell(id: string, title: string): Promise<ShellSession>;
+  killShell(id: string): Promise<void>;
+  attachShell(id: string): void;
+  writtenShell(id: string): void;
+  detachShell(id: string): void;
+  writeShell(id: string, data: string): void;
+  resizeShell(id: string, cols: number, rows: number): void;
 
   // Telegram
   telegramState(): Promise<TelegramState>;
