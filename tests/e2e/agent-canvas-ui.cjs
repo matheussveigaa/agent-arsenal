@@ -820,8 +820,56 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     assert.equal(await app.run('document.querySelectorAll(".canvas-area").length'), launched.length + 2);
     await app.run('document.querySelector(".canvas-area[data-active] .canvas-area-more").click()');
     await click('.canvas-action-menu button', 'Desagrupar');
+
+    // Minimapa: aberto por padrão, hover, clique preservando zoom, arraste, modo foco e toggle (dock + M)
+    assert(await app.run(`Boolean(document.querySelector('.canvas-minimap'))
+      && document.querySelector('.canvas-dock [aria-label="Minimapa"]').getAttribute('aria-pressed') === 'true'
+      && document.querySelectorAll('[data-minimap-area]').length === ${launched.length + 1}
+      && document.querySelectorAll('[data-minimap-card]').length >= ${launched.length * 3}
+      && Boolean(document.querySelector('[data-minimap-viewport]'))`));
+    await tool('Diminuir zoom');
+    const minimapTarget = launched[0];
+    const [cardMapX, cardMapY] = await app.run(`(() => {
+      const rect = document.querySelector('[data-minimap-card="${minimapTarget.member}"]').getBoundingClientRect();
+      return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    })()`);
+    await app.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cardMapX, y: cardMapY });
+    await waitFor(() => app.run(`document.querySelector('.canvas-minimap-label')?.textContent.includes(${JSON.stringify(minimapTarget.title)})`));
+    const beforeMinimapClick = await app.run(`JSON.parse(localStorage.getItem(${JSON.stringify('arsenal-canvas-v1:' + JSON.stringify([project, 'geral', 'all']))}))`);
+    await app.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', buttons: 1, x: cardMapX, y: cardMapY, clickCount: 1 });
+    await app.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', buttons: 0, x: cardMapX, y: cardMapY, clickCount: 1 });
+    await waitFor(() => app.run('!document.querySelector(".agent-canvas-world[data-smooth]")'));
+    const afterMinimapClick = await app.run(`JSON.parse(localStorage.getItem(${JSON.stringify('arsenal-canvas-v1:' + JSON.stringify([project, 'geral', 'all']))}))`);
+    assert.equal(afterMinimapClick.camera.zoom, beforeMinimapClick.camera.zoom);
+    assert(await app.run(`${card(minimapTarget.title)}.hasAttribute('data-selected')`));
+    const [vpMapX, vpMapY] = await app.run(`(() => {
+      const rect = document.querySelector('[data-minimap-viewport]').getBoundingClientRect();
+      return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    })()`);
+    await drag(vpMapX, vpMapY, 18, 12);
+    const afterMinimapDrag = await waitFor(async () => {
+      const next = await app.run(`JSON.parse(localStorage.getItem(${JSON.stringify('arsenal-canvas-v1:' + JSON.stringify([project, 'geral', 'all']))}))`);
+      return next.camera.x !== afterMinimapClick.camera.x || next.camera.y !== afterMinimapClick.camera.y ? next : false;
+    });
+    assert.equal(afterMinimapDrag.camera.zoom, afterMinimapClick.camera.zoom);
+    assert.deepEqual(afterMinimapDrag.nodes, afterMinimapClick.nodes);
+    assert.equal(await app.run('Boolean(document.querySelector(".canvas-area-marquee"))'), false);
+    await tool('Minimapa');
+    assert(await app.run(`!document.querySelector('.canvas-minimap')
+      && document.querySelector('.canvas-dock [aria-label="Minimapa"]').getAttribute('aria-pressed') === 'false'`));
+    await app.run('document.querySelector(".agent-canvas-viewport").focus()');
+    await key('m', 'KeyM', 77);
+    assert(await app.run(`Boolean(document.querySelector('.canvas-minimap'))
+      && document.querySelector('.canvas-dock [aria-label="Minimapa"]').getAttribute('aria-pressed') === 'true'`));
+
     const narrowTitle = 'Mapa de agentes antigravity';
     await app.send('Emulation.setDeviceMetricsOverride', { width: 540, height: 720, deviceScaleFactor: 1, mobile: false });
+    assert(await app.run(`(() => {
+      const map = document.querySelector('.canvas-minimap')?.getBoundingClientRect();
+      const board = document.querySelector('.agent-canvas-viewport').getBoundingClientRect();
+      const dock = document.querySelector('.canvas-dock').getBoundingClientRect();
+      return Boolean(map) && map.left >= board.left && map.right <= board.right && map.bottom <= dock.top + 6;
+    })()`));
     assert(await app.run(`(() => {
       const pane = document.querySelector('.agent-canvas-sidebar');
       const list = pane.querySelector('.canvas-scroll');
@@ -834,8 +882,10 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     const narrowOverview = await geometry(narrowTitle);
     await focusCard(narrowTitle);
     await waitFor(() => app.run('document.activeElement.matches(".canvas-expand")'));
+    assert.equal(await app.run('Boolean(document.querySelector(".canvas-minimap"))'), false);
     await key('Escape', 'Escape', 27);
     await waitFor(() => app.run('!document.querySelector("[data-maximized]")'));
+    assert.equal(await app.run('Boolean(document.querySelector(".canvas-minimap"))'), true);
     assert.deepEqual(await geometry(narrowTitle), narrowOverview);
     for (let i = 0; i < 10 && await app.run('document.querySelector(".agent-canvas-world").dataset.detail !== "full"'); i++) await tool('Aumentar zoom');
     assert.equal(await app.run('document.querySelector(".agent-canvas-world").dataset.detail'), 'full');
@@ -882,6 +932,8 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       }
       localStorage.setItem(key, JSON.stringify(layout));
     })()`);
+    await app.run('document.querySelector(".canvas-minimap-close").click()');
+    assert.equal(await app.run('Boolean(document.querySelector(".canvas-minimap"))'), false);
     await app.run(`${mainToggle}.click()`);
     assert(await app.run(`${mainSidebar}.hidden`));
     const exited = once(child, 'exit', { signal: AbortSignal.timeout(20000) });
@@ -895,6 +947,10 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await app.run(`${mainToggle}.click()`);
     await click('.sidebar nav button', 'Canvas');
     await waitFor(async () => await sessionId(narrowTitle) === savedSession);
+    assert(await app.run(`!document.querySelector('.canvas-minimap')
+      && document.querySelector('.canvas-dock [aria-label="Minimapa"]').getAttribute('aria-pressed') === 'false'`));
+    await tool('Minimapa');
+    assert(await app.run('Boolean(document.querySelector(".canvas-minimap"))'));
     assert(await app.run(`Boolean(document.querySelector('.canvas-area[data-area-id="${emptyAreaId}"]'))`));
     assert.deepEqual(await geometry(narrowTitle), savedGeometry);
     assert.equal(await sessionId(hiddenTerminal), undefined);

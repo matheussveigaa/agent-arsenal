@@ -34,6 +34,11 @@ const shared = { '../../shared/ui/ui': ui, '../../shared/ui/providers': provider
   '../../shared/ui/patterns': load('../../shared/ui/patterns.tsx', {}) };
 const agents = load('agents.tsx', { ...shared, '../../../shared/session-title.mjs': titles });
 const areas = load('canvas-area-model.ts', {});
+const minimapModel = load('canvas-minimap-model.ts', { './canvas-area-model': areas });
+const minimap = load('canvas-minimap.tsx', {
+  './canvas-minimap-model': minimapModel,
+  react: { ...React, useLayoutEffect: React.useEffect },
+});
 const canvasImports = { ...shared, './agents': agents, './canvas-area-model': areas };
 const canvasModel = load('agent-canvas-model.ts', canvasImports);
 const { arrangeCanvas, canvasAreaTokenSummary, canvasAttention, canvasChatActivity, canvasCurve, canvasDetail, canvasHasChat, canvasLinks, canvasTokenSummary, centerCanvas, canDelegateFromCanvas, canvasFolders, canvasSessionInView, canvasSessions, canvasSidebarMenuPosition, canvasSidebarSessions,
@@ -51,6 +56,7 @@ const { areaActivity, CanvasAreaSidebar } = load('canvas-areas.tsx', {
 });
 const { AgentCanvas } = load('agent-canvas.tsx', {
   ...canvasImports, './agent-canvas-model': canvasModel,
+  './canvas-minimap-model': minimapModel, './canvas-minimap': minimap,
   './canvas-sidebar': { CanvasSidebar: () => null }, './canvas-areas': { CanvasAreaFrame: () => null },
   react: { ...React, useLayoutEffect: React.useEffect },
 });
@@ -658,6 +664,102 @@ for (const driver of ['claude', 'codex', 'antigravity', 'future']) {
       centerCanvas(nodes.a, 480, 360, camera, true));
     const grid = arrangeCanvas(layout, team.map(session => ({ ...session, parentId: undefined })), team);
     assert(grid.nodes.root.x > grid.nodes.a.x && grid.nodes.b.y > grid.nodes.a.y);
+  });
+}
+
+test('Minimapa: projeção, navegação preservando zoom e persistência de visibilidade', () => {
+  const storage = new Map();
+  global.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+  try {
+    assert.equal(minimapModel.readMinimapVisible(), true);
+    assert.equal(minimapModel.writeMinimapVisible(false), true);
+    assert.equal(minimapModel.readMinimapVisible(), false);
+    assert.equal(minimapModel.writeMinimapVisible(true), true);
+    assert.equal(minimapModel.readMinimapVisible(), true);
+  } finally { delete global.localStorage; }
+  assert.equal(minimapModel.readMinimapVisible(), true);
+
+  assert.equal(minimapModel.viewportWorldRect({ x: 0, y: 0, zoom: 1 }, { width: 0, height: 600 }), undefined);
+  assert.equal(minimapModel.computeMinimapProjection([]), undefined);
+
+  const camera = { x: -400, y: 200, zoom: 0.5 };
+  const viewport = { width: 1000, height: 600 };
+  const vpWorld = minimapModel.viewportWorldRect(camera, viewport);
+  assert.deepEqual(vpWorld, { x: 800, y: -400, width: 2000, height: 1200 });
+
+  const cards = [
+    { x: -1200, y: -800, width: 420, height: 285 },
+    { x: 3400, y: 1900, width: 420, height: 285 },
+  ];
+  const projection = minimapModel.computeMinimapProjection(cards, vpWorld, { width: 220, height: 140 });
+  assert.ok(projection && projection.scale > 0);
+  const mappedVp = minimapModel.worldRectToMinimap(vpWorld, projection);
+  assert(mappedVp.x >= 0 && mappedVp.y >= 0 && mappedVp.x + mappedVp.width <= 220 && mappedVp.y + mappedVp.height <= 140);
+
+  const tiny = minimapModel.worldRectToMinimap({ x: 0, y: 0, width: 10, height: 10 }, projection, { width: 5, height: 4 });
+  assert(tiny.width >= 5 && tiny.height >= 4);
+
+  const probe = { x: 142, y: 67 };
+  const world = minimapModel.minimapPointToWorld(probe, projection);
+  const roundtrip = minimapModel.worldPointToMinimap(world, projection);
+  assert(Math.abs(roundtrip.x - probe.x) < 1e-6 && Math.abs(roundtrip.y - probe.y) < 1e-6);
+
+  const jumped = minimapModel.cameraForMinimapPoint({ x: 1000, y: 500 }, viewport, camera);
+  assert.equal(jumped.zoom, camera.zoom);
+  assert.equal(jumped.x + 1000 * jumped.zoom, viewport.width / 2);
+  assert.equal(jumped.y + 500 * jumped.zoom, viewport.height / 2);
+
+  const dragged = minimapModel.cameraForMinimapDrag(camera, { x: 20, y: -10 }, projection);
+  assert.equal(dragged.zoom, camera.zoom);
+  assert(Math.abs(dragged.x - (camera.x - (20 / projection.scale) * camera.zoom)) < 1e-6);
+  assert(Math.abs(dragged.y - (camera.y - (-10 / projection.scale) * camera.zoom)) < 1e-6);
+});
+
+for (const driver of Object.keys(registry)) {
+  test(driver + ': minimapa renderiza áreas, cards, vínculos e respeita visibilidade e vista', () => {
+    const parent = { id: 'p1', driver, name: 'Orquestrador ' + driver };
+    const child = { id: 'c1', parentId: 'p1', driver, name: 'Subagente ' + driver };
+    const base = {
+      camera: { x: 24, y: 24, zoom: 0.8 },
+      nodes: {
+        p1: { x: 0, y: 0, width: 420, height: 285 },
+        c1: { x: 520, y: 40, width: 420, height: 285 },
+      },
+    };
+    const grouped = areas.createCanvasArea(base, 'area-1', ['p1'], { x: 0, y: 0 });
+    const storage = new Map();
+    global.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+    try {
+      writeCanvasLayout('repo', 'ctx', 'all', grouped);
+      writeCanvasLayout('repo', 'ctx', 'terminals', { camera: base.camera, nodes: { p1: base.nodes.p1 } });
+      const render = (extra = {}) => renderToStaticMarkup(React.createElement(AgentCanvas, {
+        project: 'repo', context: 'ctx', view: 'all', sessions: [parent, child], visible: [parent, child],
+        hiddenIds: new Set(), groups: [], contexts: [], conversations: new Map(), attentionSessions: [],
+        activity: { c1: { approvals: 1 } }, closing: [], revision: 0, loading: false,
+        ...extra,
+      }));
+
+      const openHtml = render();
+      assert.match(openHtml, /class="canvas-minimap"/);
+      assert.match(openHtml, /aria-label="Minimapa"[^>]*aria-pressed="true"/);
+      assert.match(openHtml, /data-minimap-area="area-1"[^>]*data-color="teal"/);
+      assert.match(openHtml, /data-minimap-card="p1"[^>]*data-tone="running"/);
+      assert.match(openHtml, /data-minimap-card="c1"[^>]*data-tone="approval"/);
+      assert.match(openHtml, /class="canvas-minimap-link"/);
+
+      const filteredHtml = render({ view: 'terminals', visible: [parent] });
+      assert.match(filteredHtml, /class="canvas-minimap"/);
+      assert.doesNotMatch(filteredHtml, /data-minimap-area=/);
+      assert.match(filteredHtml, /data-minimap-card="p1"/);
+
+      const emptyHtml = render({ view: 'terminals', visible: [], sessions: [] });
+      assert.doesNotMatch(emptyHtml, /class="canvas-minimap"/);
+
+      minimapModel.writeMinimapVisible(false);
+      const hiddenHtml = render();
+      assert.doesNotMatch(hiddenHtml, /class="canvas-minimap"/);
+      assert.match(hiddenHtml, /aria-label="Minimapa"[^>]*aria-pressed="false"/);
+    } finally { delete global.localStorage; }
   });
 }
 
