@@ -38,6 +38,15 @@ export function ProviderBadge({ id, displayName = providerName(id), state, class
   return <span className={`ui-provider-badge ${className}`}><ProviderIcon id={id} glyphMode="pseudo"/>{displayName}{state && <> <small>{state}</small></>}</span>;
 }
 
+export function ProviderActivityIcon({ id, state, size = 'md', className = '' }: {
+  id: string; state: 'idle' | 'running' | 'approval' | 'question'; size?: 'sm' | 'md'; className?: string;
+}) {
+  return <span className={`ui-provider-activity-icon ui-provider-activity-icon--${size} ${className}`}
+    data-provider={id} data-activity-state={state} aria-hidden="true">
+    <ProviderIcon id={id} glyphMode="pseudo"/>
+  </span>;
+}
+
 type ModelOption = { id: string; label: string };
 export function ModelFields({ catalog, efforts, effortLabel, model, effort, onModel, onEffort, id, defaultModel,
   defaultEffort = 'Padrão', modelMode = 'select', modelExtras, effortVisible = true, autoFocus, className = 'model-inputs' }: {

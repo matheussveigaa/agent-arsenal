@@ -509,9 +509,11 @@ export function App() {
         const id = canvasId(session);
         const positioned = placeCanvasNode(layout, id, explicitArea && !explicitArea.members.includes(id)
           ? nextAreaPoint(layout, explicitArea) : area ? undefined : origin.point);
+        const saved = origin.point && !explicitArea && !parentArea
+          ? { ...layout.nodes, [id]: positioned.nodes[id] } : layout.nodes;
         const placed = writeCanvasLayout(origin.project, origin.context, destination,
           reconcileCanvasAreaLinks(explicitArea ? transferAreaMembers(positioned, [id], explicitArea.id) : positioned,
-            [...contextSessions.filter(entry => entry.id !== session.id), session], layout.nodes));
+            [...contextSessions.filter(entry => entry.id !== session.id), session], saved));
         if (canvasLocation.current.project === origin.project && canvasLocation.current.context === origin.context
           && (canvasLocation.current.view === destination || destination === 'all')) setCanvasRevision(value => value + 1);
         if (stays) {

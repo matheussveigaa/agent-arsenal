@@ -53,6 +53,10 @@
   --accent:#c5f477;
   --accent-soft:#b9e781;
   --accent-ink:#17210e;
+  --provider-claude: #d19b7e;
+  --provider-codex: #b5d6ba;
+  --provider-antigravity: #a8d5ff;
+  --provider-default: var(--accent);
   --danger-bg:#382525;
   --danger-border:#674240;
   --danger-text:#f1c1bd;

@@ -39,10 +39,21 @@
     justify-content: center;
   }
 }
-.conversation-status {
-  border-left-color: #7ea870;
+.conversation-message.conversation-status {
+  position: relative;
+  border-left-color: var(--provider-activity-accent);
   background: var(--bg-elevated);
-  border-radius: 0 7px 7px 0;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+}
+.conversation-status[data-activity-state="running"]::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 -2px;
+  width: 2px;
+  background: linear-gradient(transparent 38%, color-mix(in srgb, var(--provider-accent) 52%, white) 50%, transparent 62%) center / 100% 300%;
+  filter: drop-shadow(0 0 3px var(--provider-accent));
+  pointer-events: none;
+  animation: conversation-status-beam 3s ease-in-out infinite alternate;
 }
 .conversation-status-body {
   display: flex;
@@ -60,7 +71,6 @@
   flex: 1 1 auto;
   min-width: 0;
 }
-.conversation-status-activity > svg { flex: none; color: var(--text-accent); }
 .conversation-command {
   flex: 1 1 0;
   min-width: 0;
@@ -69,6 +79,25 @@
   white-space: nowrap;
   color: var(--text-primary);
   font: 13px ui-monospace, Consolas, monospace;
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  @supports (background-clip: text) {
+    .conversation-status[data-activity-state="running"] .conversation-status-activity:not([data-paused]) .conversation-command {
+      background: linear-gradient(100deg, var(--text-primary) 43%, color-mix(in srgb, var(--provider-accent) 34%, white) 50%,
+        var(--text-primary) 57%) right / 240% 100%;
+      background-clip: text;
+      color: transparent;
+      animation: conversation-command-shimmer 4.2s ease-in-out infinite;
+    }
+  }
+}
+@keyframes conversation-status-beam {
+  from { background-position: center top; }
+  to { background-position: center bottom; }
+}
+@keyframes conversation-command-shimmer {
+  0%, 20% { background-position: right; }
+  75%, 100% { background-position: left; }
 }
 .conversation-status-badge { border: 1px solid var(--border-muted-strong); border-radius: 9px; padding: 1px 6px; }
 .conversation-views { grid-column: 2; display: flex; align-self: stretch; }
@@ -127,10 +156,6 @@
   justify-content: flex-end;
   margin-top: 12px;
 }
-.conversation-status-activity[data-paused] .conversation-spinner { animation-play-state: paused; color: var(--status-attention); }
-.conversation-spinner { animation: conversation-rotate 1.1s linear infinite; }
-@keyframes conversation-rotate { to { transform: rotate(360deg); } }
-
 .conversation-navigation { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 12px; }
 .conversation-navigation button { display: inline-flex; align-items: center; gap: 4px; }
 .conversation-usage {
@@ -710,7 +735,7 @@
   line-height: 16px;
   pointer-events: none;
 }
-.orchestrator-provider-label > span:not(.orchestrator-provider-icon) {
+.orchestrator-provider-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -985,7 +1010,8 @@
   to { opacity: 1; transform: translateY(0); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .conversation-spinner, .conversation-message { animation: none; }
+  .conversation-message,
+  .conversation-status[data-activity-state="running"]::before { animation: none; }
 }
 .conversation-approvals {
   max-height: 40vh;

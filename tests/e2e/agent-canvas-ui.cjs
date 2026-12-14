@@ -349,8 +349,19 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
       await app.run(`[...document.querySelectorAll('.canvas-inbox button')].find(button =>
         button.textContent.includes(${JSON.stringify(title)})).click()`);
       await waitFor(() => app.run(`Boolean(${card(title)}?.querySelector('.conversation-approval'))`));
+      const anchor = { x: 2000, y: 1200, width: 420, height: 285 };
+      const parentMember = await app.run(`${card(title)}.dataset.logicalId`);
+      const folderLayout = { camera: { x: 24 - anchor.x, y: 24 - anchor.y, zoom: 1 }, nodes: { [parentMember]: anchor } };
+      const folderKey = 'arsenal-canvas-v1:' + JSON.stringify([project, 'geral', parentId]);
+      await app.run(`localStorage.setItem(${JSON.stringify(folderKey)}, ${JSON.stringify(JSON.stringify(folderLayout))})`);
       await click('.agent-canvas-folders button', title);
+      const cardPosition = name => app.run(`(() => {
+        const style = ${card(name)}.style;
+        return [parseFloat(style.left), parseFloat(style.top)];
+      })()`);
+      assert.deepEqual(await cardPosition(title), [anchor.x, anchor.y]);
       await launch('Subagente', driver, task);
+      assert.deepEqual(await cardPosition(task), [anchor.x + anchor.width + 48, anchor.y]);
       assert(await app.run(`Boolean(${card(title)}.querySelector('.agent-canvas-chat'))`));
       await action(title, 'Fechar conversa');
       const childId = await sessionId(task);

@@ -297,15 +297,15 @@ export function prepareCanvasNodes(layout: CanvasLayout, visible: AgentSession[]
 }
 
 export function reconcileCanvasAreaLinks(layout: CanvasLayout, sessions: AgentSession[], saved = layout.nodes): CanvasLayout {
-  if (!layout.areas?.length) return layout;
   const links = canvasLinks(canvasSessions(sessions, [], 'all'), sessions);
-  const owned = new Map(layout.areas.flatMap(area => area.members.map(id => [id, area.id] as const)));
-  const areas = new Map(layout.areas.map(area => [area.id, area]));
+  const existingAreas = layout.areas ?? [];
+  const owned = new Map(existingAreas.flatMap(area => area.members.map(id => [id, area.id] as const)));
+  const areas = new Map(existingAreas.map(area => [area.id, area]));
   const detached = new Set(layout.detached);
   const nodes = { ...layout.nodes };
   const changed = new Set<string>();
   const inherited = new Set<string>();
-  const ordered: typeof links = [];
+  const ordered: ((typeof links)[number] & { areaId?: string })[] = [];
   const byChild = new Map(links.map(link => [link.child, link]));
   const visited = new Set<string>();
 
@@ -317,29 +317,35 @@ export function reconcileCanvasAreaLinks(layout: CanvasLayout, sessions: AgentSe
     if (ancestor) assign(ancestor);
     const area = areas.get(owned.get(parent) ?? '');
     const owner = owned.get(child);
-    if (!area || (owner ? owner !== area.id : detached.has(child))) return;
+    if (!area) {
+      if (!owner && !saved[child] && nodes[parent] && nodes[child]) ordered.push(link);
+      return;
+    }
+    if (owner ? owner !== area.id : detached.has(child)) return;
     if (!owner) {
       areas.set(area.id, { ...area, members: [...area.members, child] });
       owned.set(child, area.id);
       changed.add(child);
       inherited.add(child);
     }
-    ordered.push(link);
+    ordered.push({ ...link, areaId: area.id });
   }
 
   for (const link of links) assign(link);
   const unplaced = new Set(ordered.filter(({ child, parent }) => nodes[parent] && !saved[child]).map(({ child }) => child));
 
-  for (const { child, parent } of ordered) {
-    const area = areas.get(owned.get(parent)!)!;
+  for (const { child, parent, areaId } of ordered) {
+    const area = areaId === undefined ? undefined : areas.get(areaId);
     const anchor = nodes[parent], card = nodes[child];
     if (!anchor || !card) continue;
     unplaced.delete(child);
     const occupied = Object.entries(nodes).filter(([id]) => id !== child && !unplaced.has(id));
-    if (saved[child] && (!inherited.has(child) || areaContainsCard(area, card)) && !occupied.some(([id, rect]) =>
+    if (area && saved[child] && (!inherited.has(child) || areaContainsCard(area, card)) && !occupied.some(([id, rect]) =>
       owned.get(id) === area.id && canvasRectsOverlap(card, rect))) continue;
     const next = { ...card, x: anchor.x + anchor.width + 48, y: anchor.y };
-    const column = occupied.map(([, rect]) => rect)
+    const obstacles = occupied.map(([, rect]) => rect);
+    if (!area) obstacles.push(...existingAreas.map(entry => entry.rect));
+    const column = obstacles
       .filter(rect => next.x < rect.x + rect.width + 24 && next.x + next.width + 24 > rect.x)
       .sort((a, b) => a.y - b.y);
     for (const rect of column) {
@@ -349,7 +355,9 @@ export function reconcileCanvasAreaLinks(layout: CanvasLayout, sessions: AgentSe
     changed.add(child);
   }
 
-  return changed.size ? fitCanvasAreas({ ...layout, nodes, areas: [...areas.values()] }, [...changed]) : layout;
+  if (!changed.size) return layout;
+  return existingAreas.length ? fitCanvasAreas({ ...layout, nodes, areas: [...areas.values()] }, [...changed])
+    : { ...layout, nodes };
 }
 
 export function canvasCurve(a: CanvasRect, b: CanvasRect) {
