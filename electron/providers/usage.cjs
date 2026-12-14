@@ -8,9 +8,13 @@ function breakdown(values) {
 }
 
 function sumBreakdowns(samples) {
+  const list = Array.from(samples);
+  if (!list.length || list.some(sample => !sample)) return undefined;
   return breakdown(Object.fromEntries(tokenFields.flatMap(key => {
-    const values = Array.from(samples, sample => sample?.[key]);
-    return values.length && values.every(value => value !== undefined) ? [[key, values.reduce((sum, value) => sum + value, 0)]] : [];
+    const values = list.map(sample => sample?.[key]);
+    const isCore = key === 'input' || key === 'output';
+    const ready = isCore ? values.every(value => value !== undefined) : values.some(value => value !== undefined);
+    return ready ? [[key, values.reduce((sum, value) => sum + (value ?? 0), 0)]] : [];
   })));
 }
 
@@ -19,8 +23,9 @@ const claudeBreakdown = value => breakdown({ input: wireTokens(value, ['input_to
 const codexBreakdown = value => breakdown({ input: value?.inputTokens ?? value?.input_tokens, output: value?.outputTokens ?? value?.output_tokens,
   cacheRead: value?.cachedInputTokens ?? value?.cached_input_tokens, reasoning: value?.reasoningOutputTokens ?? value?.reasoning_output_tokens });
 const agyBreakdown = value => breakdown({ input: value?.inputTokens ?? value?.input_tokens, output: value?.outputTokens ?? value?.output_tokens,
-  cacheRead: value?.cachedReadTokens ?? value?.cached_read_tokens, cacheWrite: value?.cachedWriteTokens ?? value?.cached_write_tokens,
-  reasoning: value?.thoughtTokens ?? value?.thought_tokens });
+  cacheRead: value?.cachedReadTokens ?? value?.cached_read_tokens ?? value?.cache_read_tokens,
+  cacheWrite: value?.cachedWriteTokens ?? value?.cached_write_tokens ?? value?.cache_write_tokens,
+  reasoning: value?.thoughtTokens ?? value?.thought_tokens ?? value?.thinking_tokens });
 
 function sanitizeByProvider(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -53,13 +58,22 @@ function conversationTokenTotals(previous, current, parts) {
 
 function tokenSnapshot(value) {
   const byProvider = sanitizeByProvider(value?.byProvider);
+  const total = tokenCount(value?.total);
+  const current = tokenCount(value?.current);
+  const bd = breakdown(value?.breakdown);
+  const explicitTotals = breakdown(value?.totals);
+  const derivedTotals = !explicitTotals && bd && (bd.input !== undefined || bd.output !== undefined)
+    && (total === undefined || current === undefined || total === current)
+    ? breakdown({ input: bd.input, output: bd.output })
+    : undefined;
+  const totals = explicitTotals ?? derivedTotals;
   return {
-    total: tokenCount(value?.total),
-    current: tokenCount(value?.current),
+    total,
+    current,
     nativeTotal: tokenCount(value?.nativeTotal),
-    ...(breakdown(value?.breakdown) ? { breakdown: breakdown(value.breakdown) } : {}),
+    ...(bd ? { breakdown: bd } : {}),
     ...(breakdown(value?.nativeBreakdown) ? { nativeBreakdown: breakdown(value.nativeBreakdown) } : {}),
-    ...(breakdown(value?.totals) ? { totals: breakdown(value.totals) } : {}),
+    ...(totals ? { totals } : {}),
     ...(value?.totalsPartial === true ? { totalsPartial: true } : {}),
     ...(byProvider ? { byProvider } : {}),
   };
@@ -201,19 +215,71 @@ function wireTokens(usage, fields) {
 }
 
 function antigravityTurnTokens(usage, acp = false) {
-  const [total, input, output, ...extra] = acp
-    ? ['totalTokens', 'inputTokens', 'outputTokens', 'thoughtTokens', 'cachedReadTokens', 'cachedWriteTokens']
-    : ['total_tokens', 'input_tokens', 'output_tokens'];
-  const reported = tokenCount(usage?.[total]);
+  if (!usage || typeof usage !== 'object') return undefined;
+  const reported = acp
+    ? (tokenCount(usage.totalTokens) ?? tokenCount(usage.total_tokens))
+    : (tokenCount(usage.total_tokens) ?? tokenCount(usage.totalTokens));
   if (reported !== undefined) return reported;
-  if (tokenCount(usage?.[input]) === undefined || tokenCount(usage?.[output]) === undefined) return;
-  return wireTokens(usage, [input, output, ...extra]);
+  const parts = agyBreakdown(usage);
+  if (!parts || parts.input === undefined || parts.output === undefined) return undefined;
+  if (!acp) return tokenCount(parts.input + parts.output);
+  return tokenCount(parts.input + parts.output + (parts.reasoning ?? 0) + (parts.cacheRead ?? 0) + (parts.cacheWrite ?? 0));
+}
+
+function antigravityStepTokens(usage) {
+  const turn = antigravityTurnTokens(usage, false);
+  if (turn !== undefined) return turn;
+  const parts = agyBreakdown(usage);
+  if (!parts) return undefined;
+  return tokenCount((parts.input ?? 0) + (parts.output ?? 0) + (parts.cacheRead ?? 0) + (parts.cacheWrite ?? 0) + (parts.reasoning ?? 0));
+}
+
+function addBreakdowns(base, delta) {
+  if (!base && !delta) return undefined;
+  const merged = {};
+  for (const key of tokenFields) {
+    const a = tokenCount(base?.[key]);
+    const b = tokenCount(delta?.[key]);
+    if (a !== undefined || b !== undefined) merged[key] = (a ?? 0) + (b ?? 0);
+  }
+  return breakdown(merged);
+}
+
+function claudeModelUsageBreakdown(modelUsage) {
+  if (!modelUsage || typeof modelUsage !== 'object' || Array.isArray(modelUsage)) return undefined;
+  const samples = [];
+  let total = 0;
+  let hasAny = false;
+  for (const entry of Object.values(modelUsage)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const inputRaw = tokenCount(entry.inputTokens ?? entry.input_tokens);
+    const output = tokenCount(entry.outputTokens ?? entry.output_tokens);
+    const cacheRead = tokenCount(entry.cacheReadInputTokens ?? entry.cache_read_input_tokens);
+    const cacheWrite = tokenCount(entry.cacheCreationInputTokens ?? entry.cache_creation_input_tokens);
+    const wire = {
+      input_tokens: inputRaw,
+      output_tokens: output,
+      cache_read_input_tokens: cacheRead,
+      cache_creation_input_tokens: cacheWrite,
+    };
+    const entryTotal = wireTokens(wire, claudeFields);
+    if (entryTotal === undefined) continue;
+    total += entryTotal;
+    hasAny = true;
+    const parts = claudeBreakdown(wire);
+    if (parts) samples.push(parts);
+  }
+  if (!hasAny) return undefined;
+  return { total: tokenCount(total), parts: sumBreakdowns(samples) };
 }
 
 function trackWorkerUsage(driver, { nativeTotal = undefined, resumed = false, nativeBreakdown = undefined } = {}, publish) {
   const messages = new Map();
   const streams = new Map();
   const agySteps = new Map();
+  let syntheticClaudeId = 0;
+  let codexExecTotal = 0;
+  let codexExecParts;
   let baseline = nativeTotal ?? (resumed ? undefined : 0);
   let baselineParts = breakdown(nativeBreakdown);
   let previous;
@@ -226,20 +292,40 @@ function trackWorkerUsage(driver, { nativeTotal = undefined, resumed = false, na
   }
   function claude(event) {
     if (event.type === 'result') {
-      const reported = wireTokens(event.usage, claudeFields);
-      if (reported !== undefined) notify(reported, undefined, claudeBreakdown(event.usage));
+      const messagesTotal = messages.size
+        ? [...messages.values()].reduce((sum, counts) => sum + wireTokens(counts, claudeFields), 0)
+        : undefined;
+      const messagesParts = messages.size
+        ? sumBreakdowns([...messages.values()].map(claudeBreakdown))
+        : undefined;
+      let reported = wireTokens(event.usage, claudeFields);
+      let parts = reported !== undefined ? claudeBreakdown(event.usage) : undefined;
+      if (reported === undefined) {
+        const modelFallback = claudeModelUsageBreakdown(event.modelUsage);
+        if (modelFallback) {
+          reported = modelFallback.total;
+          parts = modelFallback.parts;
+        }
+      }
+      if (messagesTotal !== undefined && (reported === undefined || reported < messagesTotal)) {
+        notify(messagesTotal, undefined, messagesParts);
+      } else if (reported !== undefined) {
+        notify(reported, undefined, parts);
+      }
       return;
     }
     let id, usage;
     if (event.type === 'stream_event') {
       const raw = event.event;
       const stream = event.parent_tool_use_id ?? '';
-      if (raw?.type === 'message_start') streams.set(stream, raw.message?.id);
+      if (raw?.type === 'message_start') streams.set(stream, raw.message?.id ?? `stream:${stream}:${++syntheticClaudeId}`);
       id = streams.get(stream);
       usage = raw?.type === 'message_start' ? raw.message?.usage : raw?.type === 'message_delta' ? raw.usage : undefined;
     } else if (event.type === 'assistant') {
-      id = event.message?.id;
       usage = event.message?.usage;
+      id = typeof event.message?.id === 'string' && event.message.id
+        ? event.message.id
+        : (usage ? `assistant:${++syntheticClaudeId}` : undefined);
     }
     if (typeof id !== 'string' || wireTokens(usage, claudeFields) === undefined) return;
     const counts = { ...messages.get(id) };
@@ -254,12 +340,14 @@ function trackWorkerUsage(driver, { nativeTotal = undefined, resumed = false, na
   function antigravity(event) {
     if (event.event === 'result') {
       const total = antigravityTurnTokens(event.result?.usage);
-      if (total !== undefined) notify(total, undefined, agyBreakdown(event.result?.usage));
+      if (total === undefined) return;
+      if (agySteps.size > 0 && previous?.current !== undefined && total < previous.current) return;
+      notify(total, undefined, agyBreakdown(event.result?.usage));
     } else if (event.event === 'usage') {
       const total = antigravityTurnTokens(event.usage);
       if (total !== undefined) notify(total, undefined, agyBreakdown(event.usage));
     } else if (event.event === 'step_update' && event.step_update?.usage) {
-      const total = antigravityTurnTokens(event.step_update.usage);
+      const total = antigravityStepTokens(event.step_update.usage);
       if (total === undefined) return;
       const key = Number.isSafeInteger(event.step_update.step_index) ? event.step_update.step_index : agySteps.size;
       if (total >= (agySteps.get(key)?.total ?? 0)) agySteps.set(key, { total, parts: agyBreakdown(event.step_update.usage) });
@@ -272,8 +360,41 @@ function trackWorkerUsage(driver, { nativeTotal = undefined, resumed = false, na
       if (driver === 'claude') claude(event);
       else if (driver === 'antigravity') antigravity(event);
       else if (event.type === 'turn.completed') {
-        const total = wireTokens(event.usage, ['input_tokens', 'output_tokens']);
-        if (total !== undefined) this.codex(total, false, total, event.usage, event.usage);
+        const parts = codexBreakdown(event.usage);
+        const turnTotal = tokenCount(event.usage?.total_tokens ?? event.usage?.totalTokens)
+          ?? wireTokens(event.usage, ['input_tokens', 'output_tokens', 'inputTokens', 'outputTokens']);
+        if (turnTotal !== undefined) {
+          codexExecTotal += turnTotal;
+          codexExecParts = addBreakdowns(codexExecParts, parts);
+          notify(codexExecTotal, undefined, codexExecParts);
+        }
+      } else if (event.type === 'token_count') {
+        const info = event.info;
+        if (info?.total_token_usage) {
+          const totalWire = info.total_token_usage;
+          const lastWire = info.last_token_usage;
+          const total = tokenCount(totalWire.total_tokens ?? totalWire.totalTokens)
+            ?? wireTokens(totalWire, ['input_tokens', 'output_tokens', 'inputTokens', 'outputTokens']);
+          const last = lastWire
+            ? (tokenCount(lastWire.total_tokens ?? lastWire.totalTokens)
+              ?? wireTokens(lastWire, ['input_tokens', 'output_tokens', 'inputTokens', 'outputTokens']))
+            : undefined;
+          if (total !== undefined) this.codex(total, false, last, totalWire, lastWire);
+        } else if (event.usage) {
+          const parts = codexBreakdown(event.usage);
+          const total = tokenCount(event.usage.total_tokens ?? event.usage.totalTokens)
+            ?? wireTokens(event.usage, ['input_tokens', 'output_tokens', 'inputTokens', 'outputTokens']);
+          if (total !== undefined && total >= (previous?.current ?? 0)) {
+            notify(total, undefined, parts);
+          }
+        }
+      } else if (event.type === 'usage' && event.usage) {
+        const parts = codexBreakdown(event.usage);
+        const total = tokenCount(event.usage.total_tokens ?? event.usage.totalTokens)
+          ?? wireTokens(event.usage, ['input_tokens', 'output_tokens', 'inputTokens', 'outputTokens']);
+        if (total !== undefined && total >= (previous?.current ?? 0)) {
+          notify(total, undefined, parts);
+        }
       }
     },
     codex(total, replay = false, last = undefined, totalWire = undefined, lastWire = undefined) {
@@ -340,4 +461,93 @@ function createLimitRefresher({ getDriver, getInvocation, getLimits, isBlocked, 
   return { refresh, cancel };
 }
 
-module.exports = { conversationTokenTotals, tokenCount, tokenSnapshot, sanitizeByProvider, accumulateProviderUsage, claudeLimits, claudeUsageLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher };
+function summarizeUsageGroup(entries, zeroTotalWhenEmpty = false) {
+  let totalSum = 0;
+  let hasTotal = false;
+  let inputSum = 0;
+  let hasInput = false;
+  let outputSum = 0;
+  let hasOutput = false;
+  let partial = false;
+  for (const entry of entries) {
+    const total = tokenCount(entry?.total);
+    if (total !== undefined) {
+      totalSum += total;
+      hasTotal = true;
+    }
+    const input = tokenCount(entry?.totals?.input);
+    if (input !== undefined) {
+      inputSum += input;
+      hasInput = true;
+    }
+    const output = tokenCount(entry?.totals?.output);
+    if (output !== undefined) {
+      outputSum += output;
+      hasOutput = true;
+    }
+    if (entry?.totalsPartial === true || (total !== undefined && total > 0 && (input === undefined || output === undefined))) {
+      partial = true;
+    }
+  }
+  const totals = breakdown({
+    ...(hasInput ? { input: inputSum } : {}),
+    ...(hasOutput ? { output: outputSum } : {}),
+  });
+  return {
+    total: hasTotal ? totalSum : (zeroTotalWhenEmpty ? 0 : undefined),
+    ...(totals ? { totals } : {}),
+    ...(partial ? { totalsPartial: true } : {}),
+  };
+}
+
+function aggregateOrchestratorUsage(orchestratorUsage, childEntries = []) {
+  const orchestratorSnapshot = tokenSnapshot(orchestratorUsage);
+  const orchestratorTotal = tokenCount(orchestratorSnapshot.total) ?? tokenCount(orchestratorSnapshot.current);
+  const orchestrator = summarizeUsageGroup([{
+    ...orchestratorSnapshot,
+    ...(orchestratorTotal !== undefined ? { total: orchestratorTotal } : {}),
+  }]);
+  const items = (Array.isArray(childEntries) ? childEntries : []).map(entry => {
+    const rawUsage = tokenSnapshot(entry?.usage);
+    const childTotal = tokenCount(rawUsage.total) ?? tokenCount(rawUsage.current) ?? tokenCount(rawUsage.nativeTotal);
+    const usage = childTotal !== undefined && rawUsage.total === undefined ? { ...rawUsage, total: childTotal } : rawUsage;
+    return {
+      id: entry.id,
+      title: typeof entry.title === 'string' && entry.title.trim() ? entry.title : 'Subagente',
+      ...(entry.driver ? { driver: entry.driver } : {}),
+      ...(entry.providerName ? { providerName: entry.providerName } : {}),
+      ...(entry.model ? { model: entry.model } : {}),
+      ...(entry.effort ? { effort: entry.effort } : {}),
+      status: entry.status ?? 'completed',
+      ...(entry.workflowChild ? { workflowChild: true } : {}),
+      ...(entry.cronManaged ? { cronManaged: true } : {}),
+      ...(entry.startedAt ? { startedAt: entry.startedAt } : {}),
+      ...(entry.endedAt ? { endedAt: entry.endedAt } : {}),
+      usage,
+    };
+  });
+  const subagentGroup = summarizeUsageGroup(items.map(item => item.usage), true);
+  const subagents = {
+    count: items.length,
+    runningCount: items.filter(item => item.status === 'running').length,
+    ...subagentGroup,
+    items,
+  };
+  const combined = summarizeUsageGroup([
+    orchestrator,
+    ...items.map(item => item.usage),
+  ]);
+  return {
+    ...orchestratorSnapshot,
+    total: combined.total,
+    ...(combined.totals ? { totals: combined.totals } : {}),
+    ...(combined.totalsPartial ? { totalsPartial: true } : {}),
+    composition: {
+      orchestrator,
+      subagents,
+      combined,
+    },
+  };
+}
+
+module.exports = { conversationTokenTotals, tokenCount, tokenSnapshot, sanitizeByProvider, accumulateProviderUsage, claudeLimits, claudeUsageLimits, codexLimits, antigravityLimits, antigravityTurnTokens, mergeLimits, trackWorkerUsage, createLimitRefresher, aggregateOrchestratorUsage };

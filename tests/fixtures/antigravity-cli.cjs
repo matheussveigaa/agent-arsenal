@@ -74,11 +74,14 @@ if (args.includes('-p')) {
     process.exit(2);
   }
   const scopeHold = prompt.match(/^scope-hold ([a-z-]+)$/m)?.[1];
+  const isSubagentUsage = prompt.includes('Papel: subagente') && !isSubagentEmpty;
+  const subagentUsage = { input_tokens: 18, output_tokens: 12, cache_read_tokens: 4, thinking_tokens: 3 };
   if (scopeHold) {
     const timer = setInterval(() => {
       if (!fs.existsSync(path.join(__dirname, 'release-scope-' + scopeHold))) return;
       clearInterval(timer);
-      send({ event: 'result', result: { conversation_id: conversationId, status: 'SUCCESS', response: 'Subagente de escopo liberado' } });
+      send({ event: 'result', result: { conversation_id: conversationId, status: 'SUCCESS', response: 'Subagente de escopo liberado',
+        ...(isSubagentUsage ? { usage: subagentUsage } : {}) } });
     }, 25);
   } else if (report === 'handoff-steps') {
     send({ event: 'step_update', step_update: { conversation_id: conversationId, step_index: 1, state: 'DONE', usage: { total_tokens: 24 } } });
@@ -86,7 +89,8 @@ if (args.includes('-p')) {
     send({ event: 'result', result: { conversation_id: conversationId, status: 'SUCCESS', response: report, usage: { total_tokens: 61 } } });
   } else {
     const usage = report === 'handoff-breakdown'
-      ? { input_tokens: 8, output_tokens: 3, thinking_tokens: 2, cache_read_tokens: 5 } : { total_tokens: 11 };
+      ? { input_tokens: 8, output_tokens: 3, thinking_tokens: 2, cache_read_tokens: 5 }
+      : isSubagentUsage ? subagentUsage : { total_tokens: 11 };
     send({ event: 'result', result: { conversation_id: conversationId, status: 'SUCCESS', response: report, usage } });
   }
 } else {

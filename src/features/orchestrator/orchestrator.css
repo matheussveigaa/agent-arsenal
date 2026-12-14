@@ -159,8 +159,260 @@
 .conversation-git svg { flex: none; }
 .conversation-git strong { overflow-wrap: anywhere; min-width: 0; }
 .conversation-git a { color: var(--text-secondary); text-decoration: underline; white-space: nowrap; }
-.conversation-token-counts { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.conversation-token-counts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .conversation-token-counts > span { white-space: nowrap; }
+.conversation-token-trigger {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.conversation-token-trigger:hover {
+  background: var(--surface-subtle);
+  border-color: var(--border-muted);
+  color: var(--text-primary);
+}
+.conversation-token-trigger:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.token-usage-modal .ui-modal-body {
+  gap: var(--space-4);
+}
+.token-usage-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-2);
+}
+.token-usage-metric {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  min-width: 0;
+}
+.token-usage-metric-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-muted);
+  background: var(--surface-subtle);
+  color: var(--text-accent);
+}
+.token-usage-metric-body {
+  min-width: 0;
+  flex: 1;
+}
+.token-usage-metric-label {
+  display: block;
+  font-size: var(--font-meta);
+  color: var(--text-muted);
+}
+.token-usage-metric-value {
+  margin-top: 2px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.token-usage-metric-value small {
+  font-size: var(--font-meta);
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.token-usage-section {
+  display: grid;
+  gap: var(--space-2);
+}
+.token-usage-section h3 {
+  margin: 0;
+  font-size: var(--font-control);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.token-usage-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-2);
+}
+.token-usage-compare-card {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  min-width: 0;
+}
+.token-usage-compare-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+}
+.token-usage-compare-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-primary);
+  font-size: var(--font-body);
+}
+.token-usage-share {
+  font-size: var(--font-meta);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.token-usage-dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin: 0;
+}
+.token-usage-dl > div {
+  min-width: 0;
+}
+.token-usage-dl dt {
+  font-size: var(--font-meta);
+  color: var(--text-muted);
+}
+.token-usage-dl dd {
+  margin: 2px 0 0;
+  font-size: var(--font-body);
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.token-usage-subagents {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.token-usage-subagent-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  min-width: 0;
+}
+.token-usage-subagent-main {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.token-usage-subagent-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.token-usage-subagent-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  color: var(--text-primary);
+  font-size: var(--font-body);
+}
+.token-usage-subagent-meta {
+  color: var(--text-muted);
+  font-size: var(--font-meta);
+  overflow-wrap: anywhere;
+}
+.token-usage-subagent-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: var(--font-control);
+  color: var(--text-secondary);
+}
+.token-usage-subagent-counts strong {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.token-usage-open-chat {
+  flex: none;
+}
+.token-usage-empty {
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: var(--font-control);
+}
+.token-usage-subagent-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+.token-usage-provider-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.token-usage-provider-meta strong {
+  display: block;
+  color: var(--text-primary);
+  font-size: var(--font-body);
+}
+.token-usage-provider-meta small {
+  display: block;
+  color: var(--text-muted);
+  font-size: var(--font-meta);
+}
+.token-usage-extras {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-2);
+}
+.token-usage-extra-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  font-size: var(--font-control);
+  color: var(--text-secondary);
+}
+.token-usage-extra-item strong {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
 .conversation-scroll-wrap {
   position: relative;
   display: flex;

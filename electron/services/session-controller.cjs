@@ -10,7 +10,7 @@ const { readProjectInstructions } = require('./project-instructions.cjs');
 const { validateMessageImages } = require('./message-images.cjs');
 const { readGitBranch, listBranchPulls } = require('./conversation-git.cjs');
 const { conversationLog } = require('./conversation-log.cjs');
-const { tokenSnapshot } = require('../providers/usage.cjs');
+const { tokenSnapshot, aggregateOrchestratorUsage } = require('../providers/usage.cjs');
 const { modelCatalog, launchOptions } = require('../providers/models.cjs');
 const { prepareWorkflow, restoreWorkflow, workflowSummary } = require('./workflows.cjs');
 const { findCodexConversation } = require('../providers/codex/history.cjs');
@@ -140,11 +140,82 @@ function createSessionController(deps) {
       : git;
   }
 
+  function childStatus(entry, liveSession) {
+    if (liveSession) {
+      if (liveSession.interrupted || liveSession.stopping) return 'interrupted';
+      if (!liveSession.exited) return 'running';
+      if (liveSession.exitCode === 0) return 'completed';
+      return 'failed';
+    }
+    if (entry?.interrupted) return 'interrupted';
+    if (entry?.exitCode === 0) return 'completed';
+    if (entry?.exitCode !== undefined) return 'failed';
+    return entry?.live ? 'running' : 'interrupted';
+  }
+
+  async function resolveConversationUsage(storage, contextId, id, ownUsage, isSubagent, before) {
+    if (isSubagent || before !== undefined) return tokenSnapshot(ownUsage);
+    const diskChildren = await memory.listChildSessionUsage(storage, contextId, id);
+    const liveChildren = new Map();
+    for (const [childId, runEntry] of activeMemoryRuns.entries()) {
+      const live = runEntry?.session;
+      if (live && live.contextStorage === storage && live.contextId === contextId
+        && live.parentId === id && live.mode === 'background-subagent') {
+        liveChildren.set(childId, live);
+      }
+    }
+    for (const [childId, live] of sessions.entries()) {
+      if (live && live.contextStorage === storage && live.contextId === contextId
+        && live.parentId === id && live.mode === 'background-subagent') {
+        liveChildren.set(childId, live);
+      }
+    }
+    const mergedById = new Map();
+    for (const disk of diskChildren) {
+      const live = liveChildren.get(disk.id);
+      mergedById.set(disk.id, live ? {
+        ...disk,
+        title: live.description?.customTitle || live.title || disk.title || live.task || 'Subagente',
+        driver: live.driver ?? disk.driver,
+        providerName: live.name ?? disk.providerName,
+        model: live.effective?.model ?? live.model ?? disk.model,
+        effort: live.effective?.effort ?? live.effort ?? disk.effort,
+        workflowChild: live.workflowChild ?? disk.workflowChild,
+        cronManaged: live.cronManaged ?? disk.cronManaged,
+        startedAt: live.startedAt ?? disk.startedAt,
+        status: childStatus(disk, live),
+        usage: live.usage ?? disk.usage,
+      } : {
+        ...disk,
+        status: childStatus(disk),
+      });
+    }
+    for (const [childId, live] of liveChildren.entries()) {
+      if (mergedById.has(childId)) continue;
+      mergedById.set(childId, {
+        id: childId,
+        title: live.description?.customTitle || live.title || live.task || 'Subagente',
+        driver: live.driver,
+        providerName: live.name,
+        model: live.effective?.model ?? live.model,
+        effort: live.effective?.effort ?? live.effort,
+        workflowChild: Boolean(live.workflowChild),
+        cronManaged: Boolean(live.cronManaged),
+        startedAt: live.startedAt ?? live.description?.startedAt,
+        status: childStatus(undefined, live),
+        usage: live.usage,
+      });
+    }
+    const merged = [...mergedById.values()].sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
+    return aggregateOrchestratorUsage(ownUsage, merged);
+  }
+
   async function readConversation(expected, contextId, id, before) {
     const storage = selectedMemory(expected);
     const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
     if (session?.conversation && session.contextStorage === storage && session.contextId === contextId) {
-      const page = { ...session.conversation.page(before), usage: session.usage, limits: session.limits };
+      const usage = await resolveConversationUsage(storage, contextId, id, session.usage, session.mode === 'background-subagent', before);
+      const page = { ...session.conversation.page(before), usage, limits: session.limits };
       const planReview = before === undefined ? await memory.readPlanReview(storage, contextId, id) : undefined;
       if (session.mode === 'background-subagent') {
         return { ...page, running: !session.exited, queued: 0, ...(planReview !== undefined ? { planReview } : {}) };
@@ -152,7 +223,8 @@ function createSessionController(deps) {
       return { ...page, ...session.pty.state(), preview: session.pty.preview(), ...(planReview !== undefined ? { planReview } : {}) };
     }
     if (session?.driver === 'antigravity' && session.contextStorage === storage && session.contextId === contextId) {
-      return { ...conversationLog().page(before), usage: session.usage, running: false, queued: 0 };
+      const usage = await resolveConversationUsage(storage, contextId, id, session.usage, session.mode === 'background-subagent', before);
+      return { ...conversationLog().page(before), usage, running: false, queued: 0 };
     }
     const log = conversationLog(await memory.readConversation(storage, contextId, id));
     const agent = await memory.readAgentRecord(storage, contextId, id);
@@ -163,9 +235,10 @@ function createSessionController(deps) {
         log.add({ kind: 'assistant', text: result });
       }
     }
+    const usage = await resolveConversationUsage(storage, contextId, id, agent.usage, agent.mode === 'background-subagent', before);
     const workflow = agent.integrated && before === undefined ? restoreWorkflow(await memory.readWorkflow(storage, contextId, id)) : undefined;
     const planReview = agent.integrated && before === undefined ? await memory.readPlanReview(storage, contextId, id) : undefined;
-    return { ...log.page(before), usage: tokenSnapshot(agent.usage), workflow: workflowSummary(workflow), ...(planReview !== undefined ? { planReview } : {}), running: false, queued: 0 };
+    return { ...log.page(before), usage, workflow: workflowSummary(workflow), ...(planReview !== undefined ? { planReview } : {}), running: false, queued: 0 };
   }
 
   async function launch(options, { announce = false } = {}) {
