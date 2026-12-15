@@ -22,6 +22,7 @@ import {
   type CanvasActivityKind, type CanvasCardEdge, type CanvasLayout, type CanvasPoint, type CanvasRect,
 } from './agent-canvas-model';
 import { ConversationMarkdown, useConversationPreview, type Conversation, type SessionActivity } from './orchestrator';
+import { shortenPathsInText } from './chat-paths';
 import { TokenUsageModal } from './token-usage-modal';
 import type { TokenUsage } from '../../../shared/ipc';
 import './agent-canvas.css';
@@ -1185,9 +1186,16 @@ function CanvasSummary({ session, title, label, queued, conversation, usage, onO
   conversation?: Conversation; usage?: TokenUsage; onOpenTokens(): void;
 }) {
   const preview = useConversationPreview(session.id, conversation?.preview);
-  const activity = canvasChatActivity(conversation, preview);
+  const activity = useMemo(
+    () => canvasChatActivity(conversation, preview, value => shortenPathsInText(value, session.project)),
+    [conversation, preview, session.project],
+  );
   const task = session.task?.startsWith(title + '. ') ? session.task.slice(title.length + 2) : session.task;
-  const taskText = task?.trim();
+  const rawTaskText = task?.trim();
+  const taskText = useMemo(
+    () => (rawTaskText ? shortenPathsInText(rawTaskText, session.project) : undefined),
+    [rawTaskText, session.project],
+  );
   const showTask = Boolean(taskText && taskText !== label);
   const tokens = canvasTokenSummary(usage);
   const flash = useTokenFlash(tokens.total);

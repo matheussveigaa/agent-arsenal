@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo, useState } from 'react';
 import { Braces, ChevronRight, FileCode2, TerminalSquare } from 'lucide-react';
 import type { CodeFileTarget } from '../../../shared/ipc';
+import { formatDisplayPath, shortenPathsInText } from './chat-paths';
 
 type FileChange = {
   path: string;
@@ -152,6 +153,7 @@ const FileActivity = memo(function FileActivity({
   onOpenCodeFile?: (target: CodeFileTarget) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const display = useMemo(() => formatDisplayPath(file.path, project), [file.path, project]);
   const { added, removed } = useMemo(() => parseDiffCode(text.slice(file.path.length + 1), file.format), [text, file.path.length, file.format]);
   const label = file.status === 'failed' ? 'Falhou' : file.status === 'declined' ? 'Negada'
     : operations[file.operation ?? ''] ?? 'Alteração';
@@ -169,12 +171,15 @@ const FileActivity = memo(function FileActivity({
 
   return <details className="conversation-file" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary><ChevronRight size={13} className="activity-chevron" aria-hidden="true"/><FileCode2 size={15} aria-hidden="true"/>
-      <span className="activity-path">{file.path}</span>
+      <span className="activity-path" title={display.full}>
+        <strong className="activity-file-name">{display.name}</strong>
+        {display.dir && <span className="activity-file-dir"> {display.dir}</span>}
+      </span>
       {project && onOpenCodeFile && file.operation !== 'delete' && (
         <button
           type="button"
           className="activity-open-code"
-          title={`Abrir ${file.path} no editor de código`}
+          title={`Abrir ${display.compact} no editor de código`}
           onClick={event => {
             event.preventDefault();
             event.stopPropagation();
@@ -189,7 +194,7 @@ const FileActivity = memo(function FileActivity({
       {removed > 0 && <span className="activity-remove" aria-label={`${removed} linhas removidas`}>−{removed}</span>}
     </summary>
     {open && <>
-      <CodeDiffBlock body={text.slice(file.path.length + 1)} format={file.format} ariaLabel={`Código de ${file.path}`}/>
+      <CodeDiffBlock body={text.slice(file.path.length + 1)} format={file.format} ariaLabel={`Código de ${display.compact}`}/>
       {file.truncated && <p className="activity-empty">Prévia limitada aos primeiros 48.000 caracteres.</p>}
     </>}
   </details>;
@@ -209,21 +214,31 @@ export const ActivityGroup = memo(function ActivityGroup({
   const changes = useMemo(() => items.filter(({ file }) => file), [items]);
   const activity = items.length - changes.length;
   const title = activity ? (activity === 1 ? '1 atividade do CLI' : `${activity} atividades do CLI`) : 'Alterações de arquivos';
-  const preview = changes[0]?.file?.path ?? entries[0]?.summary;
+  const rawPreview = changes[0]?.file?.path ?? entries[0]?.summary;
+  const preview = useMemo(() => {
+    if (!rawPreview) return undefined;
+    return changes[0]?.file?.path
+      ? formatDisplayPath(rawPreview, project).compact
+      : shortenPathsInText(rawPreview, project);
+  }, [rawPreview, changes, project]);
 
   return <details className="conversation-tools" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary><ChevronRight size={14} className="activity-chevron" aria-hidden="true"/><Braces size={15} aria-hidden="true"/>
       <strong>{title}</strong>
-      {preview && <span className="activity-path">{preview}</span>}
+      {preview && <span className="activity-path" title={rawPreview}>{preview}</span>}
       {changes.length > 0 && <span className="activity-meta activity-total">{changes.length === 1 ? '1 alteração' : `${changes.length} alterações`}</span>}
     </summary>
-    {open && <ul>{items.map(({ entry, file, text }, index) => <li key={`${entry.seq}:${index}`}>
-      {file ? <FileActivity file={file} text={text} project={project} onOpenCodeFile={onOpenCodeFile}/> : <details className="conversation-tool">
-        <summary><ChevronRight size={13} className="activity-chevron" aria-hidden="true"/><TerminalSquare size={14} aria-hidden="true"/>
-          <span className="activity-path">{entry.summary ?? entry.text.split('\n', 1)[0]?.slice(0, 120)}</span>
-        </summary>
-        <pre tabIndex={0}>{entry.text}</pre>
-      </details>}
-    </li>)}</ul>}
+    {open && <ul>{items.map(({ entry, file, text }, index) => {
+      const rawToolSummary = !file ? (entry.summary ?? entry.text.split('\n', 1)[0]?.slice(0, 120)) : undefined;
+      const toolSummary = rawToolSummary ? shortenPathsInText(rawToolSummary, project) : undefined;
+      return <li key={`${entry.seq}:${index}`}>
+        {file ? <FileActivity file={file} text={text} project={project} onOpenCodeFile={onOpenCodeFile}/> : <details className="conversation-tool">
+          <summary><ChevronRight size={13} className="activity-chevron" aria-hidden="true"/><TerminalSquare size={14} aria-hidden="true"/>
+            <span className="activity-path" title={rawToolSummary}>{toolSummary}</span>
+          </summary>
+          <pre tabIndex={0}>{entry.text}</pre>
+        </details>}
+      </li>;
+    })}</ul>}
   </details>;
 });
