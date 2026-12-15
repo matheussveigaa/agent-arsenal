@@ -110,6 +110,58 @@ function run(prompt, resumed, images = []) {
     }, 25);
     return;
   }
+  if (/^chat-rich-stream$/m.test(prompt)) {
+    const absAgents = path.resolve('AGENTS.md');
+    const absFeature = path.resolve('src', 'feature.ts');
+    const agentsUrl = pathToFileURL(absAgents).href;
+    const featureUrl = pathToFileURL(absFeature).href;
+    const externalWorktree = 'C:/Users/dev/AppData/Roaming/agent-arsenal/worktrees/ab12/feat-x/tests/e2e/workflow-generator-ui.cjs:15';
+    const externalPosix = '/home/dev/worktrees/ab12/feat-x/src/helper.ts';
+    const streamText = `**Analisando** [${agentsUrl}#L1](${agentsUrl}#L1) e \`${absFeature}\``;
+    const finalText = [
+      `Resumo com [${agentsUrl}#L2](${agentsUrl}#L2) e [Abrir feature](${featureUrl}#L2).`,
+      `Veja ${externalWorktree} e \`${externalPosix}\`.`,
+      '```ts\nexport const richCheck = true;\n```',
+    ].join('\n\n');
+
+    if (rpc) {
+      send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'rich-1', delta: streamText } });
+      send({ method: 'item/started', params: { threadId, turnId, item: {
+        id: 'rich-edit', type: 'fileChange',
+        changes: [{ path: absFeature, kind: 'update', diff: '-export const v = 1;\n+export const v = 2;' }],
+      } } });
+    } else if (codex) {
+      send({ type: 'item.started', item: { id: 'rich-1', type: 'agent_message', text: streamText } });
+    } else {
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'rich-1' } } });
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: streamText } } });
+    }
+    const releaseFile = path.join(__dirname, 'release-rich-stream-' + name);
+    const timer = setInterval(() => {
+      if (!fs.existsSync(releaseFile)) return;
+      clearInterval(timer);
+      if (rpc) {
+        send({ method: 'item/completed', params: { threadId, turnId, item: {
+          id: 'rich-edit', type: 'fileChange', status: 'completed',
+          changes: [{ path: absFeature, kind: 'update', diff: '-export const v = 1;\n+export const v = 2;' }],
+        } } });
+        send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'rich-1', type: 'agentMessage', text: finalText } } });
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      } else if (codex) {
+        send({ type: 'item.completed', item: { type: 'agent_message', text: finalText } });
+      } else {
+        send({ type: 'assistant', message: { content: [
+          { type: 'tool_use', id: 'rich-edit', name: 'Edit', input: { file_path: absFeature, old_string: 'v = 1;', new_string: 'v = 2;' } },
+        ] } });
+        send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'rich-edit', content: 'Editado' }] } });
+        send({ type: 'assistant', message: { content: [{ type: 'text', text: finalText }] } });
+        send({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+        send({ type: 'result', result: finalText });
+      }
+    }, 25);
+    return;
+  }
   if (/^force-slow-turn$/m.test(prompt)) {
     if (rpc) {
       send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'slow-1', delta: 'slow-turn-started' } });

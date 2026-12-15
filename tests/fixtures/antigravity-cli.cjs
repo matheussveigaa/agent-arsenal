@@ -210,6 +210,31 @@ if (args.includes('-p')) {
         } else {
           complete(rpcId, 'Workflow stage: ' + workflowAction);
         }
+      } else if (/^chat-rich-stream$/m.test(text)) {
+        const { pathToFileURL } = require('node:url');
+        const absAgents = path.resolve('AGENTS.md');
+        const absFeature = path.resolve('src', 'feature.ts');
+        const agentsUrl = pathToFileURL(absAgents).href;
+        const featureUrl = pathToFileURL(absFeature).href;
+        const externalWorktree = 'C:/Users/dev/AppData/Roaming/agent-arsenal/worktrees/ab12/feat-x/tests/e2e/workflow-generator-ui.cjs:15';
+        const externalPosix = '/home/dev/worktrees/ab12/feat-x/src/helper.ts';
+        const streamText = `**Analisando** [${agentsUrl}#L1](${agentsUrl}#L1) e \`${absFeature}\``;
+        const finalText = [
+          `Resumo com [${agentsUrl}#L2](${agentsUrl}#L2) e [Abrir feature](${featureUrl}#L2).`,
+          `Veja ${externalWorktree} e \`${externalPosix}\`.`,
+          '```ts\nexport const richCheck = true;\n```',
+        ].join('\n\n');
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: streamText } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'rich-edit', title: `Editar ${absFeature}`, kind: 'edit', status: 'in_progress' });
+        const releaseFile = path.join(__dirname, 'release-rich-stream-antigravity');
+        const timer = setInterval(() => {
+          if (!fs.existsSync(releaseFile)) return;
+          clearInterval(timer);
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'rich-edit', title: `Editar ${absFeature}`, kind: 'edit', status: 'completed',
+            content: [{ type: 'diff', path: absFeature, oldText: 'export const v = 1;', newText: 'export const v = 2;' }] });
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n\n' + finalText } });
+          send({ jsonrpc: '2.0', id: rpcId, result: { stopReason: 'end_turn', usage: { totalTokens: 20 } } });
+        }, 25);
       } else if (/^force-slow-turn$/m.test(text)) {
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'slow-turn-started' } });
         setTimeout(() => complete(rpcId, 'slow-turn-finished-too-late'), 10000);

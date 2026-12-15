@@ -21,14 +21,19 @@ export function canvasHasChat(session: Pick<AgentSession, 'integrated' | 'mode'>
 export type CanvasActivityKind = 'tool' | 'draft' | 'assistant' | 'user' | 'handoff' | 'notice' | 'error';
 export type CanvasChatActivity = { kind: CanvasActivityKind; key: string; label: string; text: string };
 
-export function canvasChatActivity(conversation?: Conversation, live?: ConversationPreview): CanvasChatActivity | undefined {
+export function canvasChatActivity(
+  conversation?: Conversation,
+  live?: ConversationPreview,
+  formatText?: (text: string) => string,
+): CanvasChatActivity | undefined {
+  const format = (value: string) => (formatText ? formatText(value) : value);
   const preview = live ?? conversation?.preview;
   const lastTool = preview?.tools.at(-1);
   const tool = lastTool?.title.trim();
-  if (lastTool && tool) return { kind: 'tool', key: `tool:${lastTool.id}`, label: 'Em andamento', text: tool };
+  if (lastTool && tool) return { kind: 'tool', key: `tool:${lastTool.id}`, label: 'Em andamento', text: format(tool) };
   const lastDraft = preview?.drafts.at(-1);
   const draft = lastDraft?.text.trim();
-  if (lastDraft && draft) return { kind: 'draft', key: `draft:${lastDraft.id}`, label: 'Respondendo', text: draft };
+  if (lastDraft && draft) return { kind: 'draft', key: `draft:${lastDraft.id}`, label: 'Respondendo', text: format(draft) };
   const entries = conversation?.entries ?? [];
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index];
@@ -38,7 +43,7 @@ export function canvasChatActivity(conversation?: Conversation, live?: Conversat
     }[entry.kind];
     const text = (entry.summary || entry.text).trim();
     if (label && text && entry.kind !== 'log') {
-      return { kind: entry.kind, key: `entry:${entry.seq ?? index}`, label, text };
+      return { kind: entry.kind, key: `entry:${entry.seq ?? index}`, label, text: format(text) };
     }
   }
 }

@@ -1,8 +1,8 @@
 import { DisclosureSection, StatusBadge } from '../../shared/ui/patterns';
 import { ModelFields, ProviderActivityIcon, ProviderIcon } from '../../shared/ui/providers';
 import { EmptyState, ErrorAlert, LoadingState, TextInput } from '../../shared/ui/ui';
-import { Children, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, ClipboardCheck, Clock, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, RotateCcw, Terminal, X, Zap } from 'lucide-react';
+import { Children, isValidElement, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, ClipboardCheck, Clock, Copy, ExternalLink, FileCode2, GitBranch, GitFork, LoaderCircle, MessageSquare, RotateCcw, Terminal, User, X, Zap } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
@@ -10,6 +10,7 @@ import { sessionTitle, subagentModelLabel, type AgentSession } from './agents';
 import { ActivityGroup, type ActivityEntry } from './conversation-activity';
 import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
 import { applyFileMention, extractFileMentionCandidates, findFileMention, formatCodeFileTarget, segmentFileMentions } from './file-mentions';
+import { findRawPathMatches, formatDisplayPath, formatFileMentionDisplay, isFileLikeHref, isRawPathLabel, shortenPathsInText } from './chat-paths';
 import { useResolvedFileMentions } from './use-resolved-file-mentions';
 import { levelLabels, type HarnessModel, type SessionModel } from './session-models';
 import type { WorkspaceEntry } from '../code-viewer/code-viewer';
@@ -120,31 +121,175 @@ const markdownUrlTransform = (url: string, key: string) => {
   return /^[a-z][a-z\d+.-]*:/i.test(url.replace(/:\d+(?::\d+)?$/, '')) ? '' : url;
 };
 
+function extractNodeText(node: React.ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join('');
+  if (isValidElement<{ children?: React.ReactNode }>(node)) return extractNodeText(node.props.children);
+  return '';
+}
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (typeof window !== 'undefined' && typeof window.arsenal?.copyTerminal === 'function') {
+    try {
+      await window.arsenal.copyTerminal(text);
+      return true;
+    } catch {
+      // Fallback to browser Clipboard API
+    }
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback when Clipboard API rejects (e.g. unfocused document)
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function useCopyFeedback() {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current);
+  }, []);
+
+  const copy = useCallback(async (text: string) => {
+    await copyToClipboard(text);
+    setCopied(true);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(false), 1800);
+  }, []);
+
+  return { copied, copy };
+}
+
+function ConversationCodeBlock({ language, code, children }: { language: string; code: string; children?: React.ReactNode }) {
+  const { copied, copy } = useCopyFeedback();
+  return (
+    <div className="conversation-code-block">
+      <div className="conversation-code-header">
+        <span className="conversation-code-lang">{language || 'código'}</span>
+        <button
+          type="button"
+          className="conversation-code-copy"
+          aria-label={copied ? 'Código copiado' : 'Copiar código'}
+          onClick={() => void copy(code)}
+        >
+          {copied ? <Check size={12} aria-hidden="true"/> : <Copy size={12} aria-hidden="true"/>}
+          <span>{copied ? 'Copiado' : 'Copiar'}</span>
+        </button>
+      </div>
+      <pre>{children}</pre>
+    </div>
+  );
+}
+
+function MarkdownPre({ children }: { children?: React.ReactNode }) {
+  const firstChild = Children.toArray(children).find(isValidElement) as ReactElement<{ className?: string; children?: React.ReactNode }> | undefined;
+  const className = typeof firstChild?.props?.className === 'string' ? firstChild.props.className : '';
+  const language = className.match(/language-([^\s]+)/)?.[1] ?? '';
+  const codeText = extractNodeText(firstChild?.props?.children ?? children).replace(/\n$/, '');
+  return <ConversationCodeBlock language={language} code={codeText}>{children}</ConversationCodeBlock>;
+}
+
+function renderRawPathSegments(
+  text: string,
+  keyPrefix: string,
+  project: string,
+  compact: boolean,
+  onOpenLink?: (href: string) => void | Promise<void>,
+): React.ReactNode {
+  const rawMatches = findRawPathMatches(text, project);
+  if (!rawMatches.length) return text;
+
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  rawMatches.forEach((match, index) => {
+    if (match.start > cursor) {
+      nodes.push(text.slice(cursor, match.start));
+    }
+    const display = formatDisplayPath(match.raw, project);
+    if (!compact && onOpenLink) {
+      nodes.push(
+        <button
+          key={`${keyPrefix}-raw-${index}`}
+          type="button"
+          className="conversation-file-mention is-external-path"
+          title={`Abrir ${display.full}`}
+          onClick={() => void onOpenLink(match.raw)}
+        >
+          <FileCode2 size={12} aria-hidden="true"/>
+          <span>{display.compact}</span>
+        </button>,
+      );
+    } else {
+      nodes.push(
+        <span key={`${keyPrefix}-raw-${index}`} className="conversation-compact-path" title={display.full}>
+          {display.compact}
+        </span>,
+      );
+    }
+    cursor = match.end;
+  });
+  if (cursor < text.length) {
+    nodes.push(text.slice(cursor));
+  }
+  return nodes;
+}
+
 function renderTextWithFileMentions(
   children: React.ReactNode,
   resolved: Record<string, CodeFileTarget>,
+  project: string,
+  compact: boolean,
   onOpenCodeFile?: (target: CodeFileTarget) => void,
+  onOpenLink?: (href: string) => void | Promise<void>,
 ): React.ReactNode {
-  if (!onOpenCodeFile || !Object.keys(resolved).length) return children;
-  return Children.map(children, child => {
+  const hasResolved = Object.keys(resolved).length > 0;
+  return Children.map(children, (child, childIndex) => {
     if (typeof child !== 'string') return child;
+    if (!hasResolved || !onOpenCodeFile || compact) {
+      return renderRawPathSegments(child, `c${childIndex}`, project, compact, onOpenLink);
+    }
     const segments = segmentFileMentions(child, resolved);
-    if (segments.length === 1 && segments[0].kind === 'text') return child;
-    return segments.map((segment, index) =>
-      segment.kind === 'file' ? (
-        <button
-          key={index}
-          type="button"
-          className="conversation-file-mention"
-          title={`Abrir ${formatCodeFileTarget(segment.target)} no editor de código`}
-          onClick={() => onOpenCodeFile(segment.target)}
-        >
-          {segment.value}
-        </button>
-      ) : (
-        segment.value
-      ),
-    );
+    if (segments.length === 1 && segments[0].kind === 'text') {
+      return renderRawPathSegments(child, `c${childIndex}`, project, compact, onOpenLink);
+    }
+    return segments.map((segment, index) => {
+      if (segment.kind === 'file') {
+        const display = formatFileMentionDisplay(segment.value, segment.target, project);
+        return (
+          <button
+            key={`f-${childIndex}-${index}`}
+            type="button"
+            className="conversation-file-mention"
+            title={`Abrir ${display.title} no editor de código`}
+            onClick={() => onOpenCodeFile(segment.target)}
+          >
+            <FileCode2 size={12} aria-hidden="true"/>
+            <span>{display.compact}</span>
+          </button>
+        );
+      }
+      return renderRawPathSegments(segment.value, `t${childIndex}-${index}`, project, compact, onOpenLink);
+    });
   });
 }
 
@@ -153,15 +298,17 @@ export const ConversationMarkdown = memo(function ConversationMarkdown({
   project,
   onOpenCodeFile,
   compact = false,
+  streaming = false,
 }: {
   text: string;
   project: string;
   onOpenCodeFile?: (target: CodeFileTarget) => void;
   compact?: boolean;
+  streaming?: boolean;
 }) {
   const [linkError, setLinkError] = useState(false);
   const candidates = useMemo(() => (compact ? [] : extractFileMentionCandidates(text)), [compact, text]);
-  const resolved = useResolvedFileMentions(project, candidates);
+  const resolved = useResolvedFileMentions(project, candidates, streaming ? 220 : undefined);
 
   const openLink = useCallback(async (href: string) => {
     setLinkError(false);
@@ -176,8 +323,50 @@ export const ConversationMarkdown = memo(function ConversationMarkdown({
   }, [project, onOpenCodeFile]);
 
   const components = useMemo(() => ({
-    a: ({ href, children, title }: { href?: string; children?: React.ReactNode; title?: string }) => href
-      ? <a href={href} title={title} target="_blank" rel="noreferrer"
+    a: ({ href, children, title }: { href?: string; children?: React.ReactNode; title?: string }) => {
+      if (!href) return <span>{children}</span>;
+      if (isFileLikeHref(href)) {
+        const display = formatDisplayPath(href, project);
+        const labelText = extractNodeText(children);
+        const rawLabel = isRawPathLabel(labelText);
+        const displayed = rawLabel ? display.compact : children;
+        const alreadyHasLine = rawLabel
+          ? Boolean(display.lineLabel && display.compact.endsWith(display.lineLabel))
+          : /#L\d+|:\d+/.test(labelText);
+        const dataLine = display.lineLabel && !alreadyHasLine ? display.lineLabel : undefined;
+        const resolvedTitle = title || (display.full ? (compact ? display.full : `Abrir ${display.full} no editor de código`) : undefined);
+        return (
+          <a
+            className="conversation-file-link"
+            href={href}
+            title={resolvedTitle}
+            data-line={dataLine}
+            target="_blank"
+            rel="noreferrer"
+            onPointerDown={compact ? event => event.stopPropagation() : undefined}
+            onClick={event => {
+              event.preventDefault();
+              if (compact) event.stopPropagation();
+              void openLink(href);
+            }}
+            onAuxClick={event => {
+              event.preventDefault();
+              if (compact) event.stopPropagation();
+              if (event.button === 1) void openLink(href);
+            }}
+          >
+            <FileCode2 size={13} aria-hidden="true"/>
+            {displayed}
+          </a>
+        );
+      }
+      return (
+        <a
+          className="conversation-external-link"
+          href={href}
+          title={title || href}
+          target="_blank"
+          rel="noreferrer"
           onPointerDown={compact ? event => event.stopPropagation() : undefined}
           onClick={event => {
             event.preventDefault();
@@ -188,41 +377,68 @@ export const ConversationMarkdown = memo(function ConversationMarkdown({
             event.preventDefault();
             if (compact) event.stopPropagation();
             if (event.button === 1) void openLink(href);
-          }}>{children}</a>
-      : <span>{children}</span>,
+          }}
+        >
+          {children}
+          <ExternalLink size={12} aria-hidden="true"/>
+        </a>
+      );
+    },
+    ...(compact ? {} : { pre: MarkdownPre }),
     code: ({ className, children }: { className?: string; children?: React.ReactNode }) => {
-      const rawText = typeof children === 'string'
-        ? children
-        : Array.isArray(children) && children.every(item => typeof item === 'string')
-          ? children.join('')
-          : '';
+      const rawText = extractNodeText(children);
       const trimmed = rawText.trim();
-      const target = !className && trimmed && !rawText.includes('\n') && onOpenCodeFile
-        ? (resolved[trimmed] ?? resolved[trimmed.replace(/^@/, '')])
-        : undefined;
-      if (target && onOpenCodeFile) {
-        return (
-          <button
-            type="button"
-            className="conversation-file-mention code-mention"
-            title={`Abrir ${formatCodeFileTarget(target)} no editor de código`}
-            onClick={event => {
-              if (compact) event.stopPropagation();
-              onOpenCodeFile(target);
-            }}
-          >
-            <code>{children}</code>
-          </button>
-        );
+      const isInline = !className && trimmed && !rawText.includes('\n');
+      if (isInline) {
+        const target = onOpenCodeFile
+          ? (resolved[trimmed] ?? resolved[trimmed.replace(/^@/, '')])
+          : undefined;
+        if (target && onOpenCodeFile && !compact) {
+          const display = formatFileMentionDisplay(trimmed, target, project);
+          return (
+            <button
+              type="button"
+              className="conversation-file-mention code-mention"
+              title={`Abrir ${display.title} no editor de código`}
+              onClick={event => {
+                event.stopPropagation();
+                onOpenCodeFile(target);
+              }}
+            >
+              <FileCode2 size={12} aria-hidden="true"/>
+              <code>{display.compact}</code>
+            </button>
+          );
+        }
+        if (isRawPathLabel(trimmed)) {
+          const display = formatDisplayPath(trimmed, project);
+          if (!compact) {
+            return (
+              <button
+                type="button"
+                className="conversation-file-mention code-mention is-external-path"
+                title={`Abrir ${display.full}`}
+                onClick={event => {
+                  event.stopPropagation();
+                  void openLink(trimmed);
+                }}
+              >
+                <FileCode2 size={12} aria-hidden="true"/>
+                <code>{display.compact}</code>
+              </button>
+            );
+          }
+          return <code className="conversation-compact-path" title={display.full}>{display.compact}</code>;
+        }
       }
       return <code className={className}>{children}</code>;
     },
-    p: ({ children }: { children?: React.ReactNode }) => <p>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</p>,
-    li: ({ children }: { children?: React.ReactNode }) => <li>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</li>,
-    td: ({ children }: { children?: React.ReactNode }) => <td>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</td>,
-    th: ({ children }: { children?: React.ReactNode }) => <th>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</th>,
-    blockquote: ({ children }: { children?: React.ReactNode }) => <blockquote>{renderTextWithFileMentions(children, resolved, onOpenCodeFile)}</blockquote>,
-  }), [compact, openLink, resolved, onOpenCodeFile]);
+    p: ({ children }: { children?: React.ReactNode }) => <p>{renderTextWithFileMentions(children, resolved, project, compact, onOpenCodeFile, openLink)}</p>,
+    li: ({ children }: { children?: React.ReactNode }) => <li>{renderTextWithFileMentions(children, resolved, project, compact, onOpenCodeFile, openLink)}</li>,
+    td: ({ children }: { children?: React.ReactNode }) => <td>{renderTextWithFileMentions(children, resolved, project, compact, onOpenCodeFile, openLink)}</td>,
+    th: ({ children }: { children?: React.ReactNode }) => <th>{renderTextWithFileMentions(children, resolved, project, compact, onOpenCodeFile, openLink)}</th>,
+    blockquote: ({ children }: { children?: React.ReactNode }) => <blockquote>{renderTextWithFileMentions(children, resolved, project, compact, onOpenCodeFile, openLink)}</blockquote>,
+  }), [compact, openLink, project, resolved, onOpenCodeFile]);
 
   return <div className={compact ? 'conversation-markdown compact' : 'conversation-markdown'}>
     <ReactMarkdown skipHtml disallowedElements={['img']} remarkPlugins={markdownPlugins}
@@ -244,33 +460,48 @@ const UserMessageText = memo(function UserMessageText({
   const candidates = useMemo(() => extractFileMentionCandidates(text), [text]);
   const resolved = useResolvedFileMentions(project, candidates);
   const segments = useMemo(() => segmentFileMentions(text, resolved), [text, resolved]);
+  const openRawPath = useCallback(async (raw: string) => {
+    try {
+      const result = await window.arsenal.openConversationLink(project, raw);
+      if (result?.kind === 'code' && onOpenCodeFile) {
+        onOpenCodeFile({ path: result.path, line: result.line, column: result.column, endLine: result.endLine });
+      }
+    } catch {
+      // Ignore unopenable path
+    }
+  }, [project, onOpenCodeFile]);
+
   return (
     <p>
-      {segments.map((segment, index) =>
-        segment.kind === 'file' && onOpenCodeFile ? (
-          <button
-            key={index}
-            type="button"
-            className="conversation-file-mention"
-            title={`Abrir ${formatCodeFileTarget(segment.target)} no editor de código`}
-            onClick={() => onOpenCodeFile(segment.target)}
-          >
-            <FileCode2 size={12} aria-hidden="true"/>
-            <span>{segment.value}</span>
-          </button>
-        ) : (
-          <span key={index}>{segment.value}</span>
-        ),
-      )}
+      {segments.map((segment, index) => {
+        if (segment.kind === 'file' && onOpenCodeFile) {
+          const display = formatFileMentionDisplay(segment.value, segment.target, project);
+          return (
+            <button
+              key={index}
+              type="button"
+              className="conversation-file-mention"
+              title={`Abrir ${display.title} no editor de código`}
+              onClick={() => onOpenCodeFile(segment.target)}
+            >
+              <FileCode2 size={12} aria-hidden="true"/>
+              <span>{display.compact}</span>
+            </button>
+          );
+        }
+        return <span key={index}>{renderRawPathSegments(segment.value, `u${index}`, project, false, openRawPath)}</span>;
+      })}
     </p>
   );
 });
 
-const Message = memo(function Message({ entry, agent, project, prepareHandoff, onOpenCodeFile, onReviewMessage, canRestore, restoreDisabled, onRestoreCheckpoint }: {
-  entry: Entry; agent: string; project: string; prepareHandoff(text: string): void;
+const Message = memo(function Message({ entry, agent, driver, project, prepareHandoff, onOpenCodeFile, onReviewMessage, canRestore, restoreDisabled, onRestoreCheckpoint }: {
+  entry: Entry; agent: string; driver?: string; project: string; prepareHandoff(text: string): void;
   onOpenCodeFile?: (target: CodeFileTarget) => void; onReviewMessage?: (text: string) => void;
   canRestore?: boolean; restoreDisabled?: boolean; onRestoreCheckpoint?: (entry: Entry) => void;
 }) {
+  const { copied, copy } = useCopyFeedback();
+
   if (entry.kind === 'error' || entry.kind === 'notice') {
     if (entry.kind === 'notice' && canRestore && entry.checkpointId && onRestoreCheckpoint) {
       return <div className="conversation-notice-row">
@@ -295,8 +526,15 @@ const Message = memo(function Message({ entry, agent, project, prepareHandoff, o
     </div>;
   }
   const isPlanLike = entry.kind === 'assistant' && looksLikePlanMarkdown(entry.text);
-  return <article className={'conversation-message ' + entry.kind}>
-    <span className="conversation-author">{entry.kind === 'user' ? 'Você' : agent}</span>
+  return <article className={'conversation-message ' + entry.kind} data-provider={entry.kind === 'assistant' ? driver : undefined}>
+    <div className="conversation-message-head">
+      {entry.kind === 'user'
+        ? <User size={13} className="conversation-author-icon user" aria-hidden="true"/>
+        : driver
+          ? <ProviderIcon id={driver} glyphMode="pseudo" className="conversation-author-icon"/>
+          : <Bot size={13} className="conversation-author-icon" aria-hidden="true"/>}
+      <span className="conversation-author">{entry.kind === 'user' ? 'Você' : agent}</span>
+    </div>
     {entry.kind === 'user' ? <>
       {entry.text && <UserMessageText text={entry.text} project={project} onOpenCodeFile={onOpenCodeFile}/>}
       {entry.images?.length ? <div className="conversation-images">
@@ -318,6 +556,15 @@ const Message = memo(function Message({ entry, agent, project, prepareHandoff, o
     {entry.kind === 'assistant' && <div className="ui-actions conversation-message-actions">
       <button className="context-action" type="button" onClick={() => prepareHandoff(entry.text)}>
         Usar como repasse
+      </button>
+      <button
+        className="context-action conversation-copy-btn"
+        type="button"
+        aria-label={copied ? 'Mensagem copiada' : 'Copiar mensagem'}
+        onClick={() => void copy(entry.text)}
+      >
+        {copied ? <Check size={13} aria-hidden="true"/> : <Copy size={13} aria-hidden="true"/>}
+        <span>{copied ? 'Copiado' : 'Copiar'}</span>
       </button>
       {canRestore && entry.checkpointId && entry.checkpointPhase === 'after' && onRestoreCheckpoint && <button
         className="context-action conversation-restore-btn"
@@ -592,7 +839,8 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   const entries = visiblePage?.entries ?? [];
   const activity = useMemo(() => groupActivity(entries), [entries]);
   const waiting = conversation?.running;
-  const commandTitle = live?.tools.map(tool => tool.title).join(' · ') || 'Em execução';
+  const rawCommandTitle = live?.tools.map(tool => tool.title).join(' · ') || 'Em execução';
+  const commandTitle = useMemo(() => shortenPathsInText(rawCommandTitle, session.project), [rawCommandTitle, session.project]);
   const queued = conversation?.queued ?? 0;
   const approvals = conversation?.approvals?.filter(item => item.id !== answered) ?? [];
   const questions = conversation?.questions ?? [];
@@ -713,7 +961,7 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
         </EmptyState>}
         {activity.map(group => group.tools
           ? <ActivityGroup key={group.key} entries={group.items} project={session.project} onOpenCodeFile={onOpenCodeFile}/>
-          : <Message key={group.key} entry={group.items[0]} agent={session.name} project={session.project}
+          : <Message key={group.key} entry={group.items[0]} agent={session.name} driver={session.driver} project={session.project}
             prepareHandoff={prepareHandoff} onOpenCodeFile={onOpenCodeFile} onReviewMessage={!background && !session.archived ? onReviewMessage : undefined}
             canRestore={Boolean(!background && group.items[0].checkpointId && (!conversation?.checkpoints || availableCheckpoints.has(group.items[0].checkpointId)))}
             restoreDisabled={Boolean(conversation?.running)}
@@ -726,15 +974,24 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
               });
             }}/>)}
         {!historyPage && live?.drafts.map(({ id, text }) => <article className="conversation-message assistant streaming" key={id}
-          aria-label="Resposta em andamento"><span className="conversation-author">{session.name}</span>
-          <p>{text}</p></article>)}
+          data-provider={session.driver} aria-label="Resposta em andamento">
+          <div className="conversation-message-head">
+            <ProviderIcon id={session.driver} glyphMode="pseudo" className="conversation-author-icon"/>
+            <span className="conversation-author">{session.name}</span>
+            <span className="conversation-streaming-indicator" aria-hidden="true"><i/><i/><i/></span>
+          </div>
+          <ConversationMarkdown text={text} project={session.project} onOpenCodeFile={onOpenCodeFile} streaming/>
+        </article>)}
         {!historyPage && hasStatus && <article className="conversation-message assistant conversation-status" role="status" aria-live="polite"
           data-provider={session.driver} data-activity-state={activityState}>
-          {!live?.drafts.length && <span className="conversation-author">{session.name}</span>}
+          {!live?.drafts.length && <div className="conversation-message-head">
+            <ProviderIcon id={session.driver} glyphMode="pseudo" className="conversation-author-icon"/>
+            <span className="conversation-author">{session.name}</span>
+          </div>}
           <div className="conversation-status-body">
             {activityState !== 'idle' && <div className="conversation-status-activity" data-paused={!executing || undefined}>
               <ProviderActivityIcon id={session.driver} state={activityState} size="md" className="conversation-spinner"/>
-              {waiting && <div className="conversation-command" title={commandTitle}>{commandTitle}</div>}
+              {waiting && <div className="conversation-command" title={rawCommandTitle}>{commandTitle}</div>}
             </div>}
             {approvals.length > 0 && <StatusBadge className="conversation-status-badge" tone="warning">Aguardando permissão ({approvals.length})</StatusBadge>}
             {questions.length > 0 && <StatusBadge className="conversation-status-badge" tone="info">Aguardando resposta ({questions.length})</StatusBadge>}
