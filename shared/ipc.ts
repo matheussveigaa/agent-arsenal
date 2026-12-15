@@ -814,6 +814,43 @@ export interface WorkflowRunOptions {
   replaceUnfinished?: boolean;
 }
 
+export type WorkflowGenerationSource = 'request' | 'openspec' | 'plan';
+
+export interface WorkflowGenerationPlanInput {
+  title?: string;
+  source?: string;
+  openspecChange?: { changeName: string; relativePath?: string };
+  documents?: { id?: string; name: string; relativePath?: string; content: string }[];
+  approvedTasks?: string[];
+  pendingTasks?: string[];
+  rejectedTasks?: string[];
+  generalNote?: string;
+  markdown?: string;
+}
+
+export interface WorkflowGenerateInput {
+  requestId: string;
+  source: WorkflowGenerationSource;
+  project?: string | null;
+  request?: string;
+  changeName?: string;
+  instructions?: string;
+  plan?: WorkflowGenerationPlanInput;
+  providerId: ProviderId;
+  model?: string;
+  effort?: string;
+  previousDraft?: Workflow;
+  adjustmentNote?: string;
+}
+
+export interface WorkflowGenerateResult {
+  workflow: Workflow;
+  warnings: string[];
+  summary: string;
+  provider: ProviderId;
+  model: string | null;
+}
+
 export interface CodeFileTarget {
   path: string;
   line?: number;
@@ -866,6 +903,8 @@ export interface ArsenalApi {
   saveWorkflow(workflow: Workflow): Promise<Workflow[]>;
   removeWorkflow(id: string): Promise<Workflow[]>;
   exportWorkflow(workflow: Workflow): Promise<{ canceled: true } | { canceled: false; filePath: string }>;
+  generateWorkflow(input: WorkflowGenerateInput): Promise<WorkflowGenerateResult>;
+  cancelWorkflowGeneration(requestId: string): Promise<{ canceled: boolean }>;
   controlWorkflow(id: string, run: string, action: 'resume' | 'cancel' | 'stop-loop', confirmed: boolean): Promise<void>;
 
   // Revisão de Planos e OpenSpec

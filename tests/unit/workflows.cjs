@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 const { ClaudeCodeDriver, CodexDriver } = require('../../electron/providers/registry.cjs');
 const { startOrchestrator } = require('../../electron/services/orchestrator-transport.cjs');
-const { createWorkflowStore, extractOrchestratorContext, prepareWorkflow, restoreWorkflow, workflowInput } = require('../../electron/services/workflows.cjs');
+const { createWorkflowStore, buildWorkflowExportPayload, extractOrchestratorContext, prepareWorkflow, restoreWorkflow, workflowInput, workflowBatch, nextWorkflowBatch, workflowSummary } = require('../../electron/services/workflows.cjs');
 const memory = require('../../electron/services/contexts.cjs');
 
 const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zb1sAAAAASUVORK5CYII=';
@@ -433,4 +433,195 @@ test('prepareWorkflow e workflowSummary suportam etapa isolada, prompt editado, 
   assert.deepEqual(resumedFrom.traversedEdges, ['planejar:implementar']);
   const reviewInput = workflowInput(resumedFrom, resumedFrom.steps.find(s => s.id === 'revisar'));
   assert.match(reviewInput.prompt, /Plano finalizado/);
+});
+
+test('valida e preserva preferredProvider, completionCriteria, deadlocks de barreira e exportação', async t => {
+  const directory = await temp(t);
+  const store = createWorkflowStore(directory);
+
+  assert.throws(
+    () => store.save(definition({ ...stage('a', 'a'), preferredProvider: 'unknown' })),
+    /Provedor preferido inválido/,
+  );
+  assert.throws(
+    () => store.save(definition({ ...stage('a', 'a'), completionCriteria: [] })),
+    /1 a 10 critérios/,
+  );
+  assert.throws(
+    () => store.save(definition({ ...stage('a', 'a'), completionCriteria: ['   '] })),
+    /1 a 300 caracteres/,
+  );
+  assert.throws(
+    () => store.save(definition({ ...stage('a', 'a'), completionCriteria: ['x'.repeat(301)] })),
+    /1 a 300 caracteres/,
+  );
+  assert.throws(
+    () => store.save(definition({ ...stage('a', 'a'), completionCriteria: Array.from({ length: 11 }, (_, i) => `Criterio ${i}`) })),
+    /1 a 10 critérios/,
+  );
+  assert.throws(
+    () => store.save(definition({ ...stage('a', 'a'), completionCriteria: ['ok\0bad'] })),
+    /Critério de conclusão inválido/,
+  );
+
+  // Deadlock de waitForSubagents: target é ancestral do subagente paralelo em arestas non-loop
+  assert.throws(
+    () => store.save(definition(
+      stage('start', 'start', [{ event: 'completed', target: 'antes', parallel: ['sub'], waitForSubagents: true }]),
+      stage('antes', 'antes', [link('completed', 'sub')]),
+      { ...stage('sub', 'sub'), execution: 'subagent' },
+    )),
+    /deadlock/i,
+  );
+
+  // Deadlock de waitForSubagents: target === step.id sem loop
+  assert.throws(
+    () => store.save(definition(
+      stage('start', 'start', [{ event: 'completed', target: 'start', waitForSubagents: true }]),
+    )),
+    /ciclo|deadlock/i,
+  );
+
+  const flow = {
+    id: 'multi-provider-flow',
+    name: 'Fluxo Multi-Provedor',
+    start: 'planejar',
+    steps: [
+      {
+        ...stage('planejar', 'plan', [{ event: 'completed', target: 'consolidar', parallel: ['backend'], waitForSubagents: true }]),
+        preferredProvider: 'claude',
+        completionCriteria: ['  Listar arquivos afetados  ', 'Listar arquivos afetados', 'Definir testes'],
+      },
+      {
+        ...stage('backend', 'backend', [link('completed', 'consolidar')]),
+        execution: 'subagent',
+        preferredProvider: 'codex',
+        completionCriteria: ['Implementar endpoint'],
+      },
+      {
+        ...stage('consolidar', 'merge'),
+        preferredProvider: 'antigravity',
+        completionCriteria: ['Validar integração'],
+      },
+    ],
+  };
+  const [saved] = await store.save(flow);
+  assert.equal(saved.steps[0].preferredProvider, 'claude');
+  assert.deepEqual(saved.steps[0].completionCriteria, ['Listar arquivos afetados', 'Definir testes']);
+
+  const exported = buildWorkflowExportPayload(saved);
+  assert.equal(exported.workflow.steps[0].preferredProvider, 'claude');
+  assert.deepEqual(exported.workflow.steps[1].completionCriteria, ['Implementar endpoint']);
+
+  const run = prepareWorkflow(saved, [], {
+    request: 'Construir módulo',
+    message: 'Construir módulo',
+    images: [],
+    buildPrompt: text => text,
+    mode: 'single-step',
+    startStepId: 'planejar',
+  });
+  assert.ok(Array.isArray(run.pending), 'preferredProvider deve ativar modo concurrent mesmo em single-step');
+  assert.equal(run.graph.steps[0].preferredProvider, 'claude');
+  assert.deepEqual(run.graph.steps[0].completionCriteria, ['Listar arquivos afetados', 'Definir testes']);
+  assert.match(run.steps[0].prompt, /Critérios de conclusão obrigatórios desta etapa:/);
+  assert.match(run.steps[0].prompt, /1\. Listar arquivos afetados/);
+  assert.match(run.steps[0].prompt, /2\. Definir testes/);
+
+  // Respeita limite de 16000 chars quando completionCriteria estoura o orçamento
+  const oversizedFlow = definition({
+    ...stage('a', 'x'.repeat(15900)),
+    completionCriteria: ['Critério adicional longo'],
+  });
+  assert.throws(
+    () => prepareWorkflow(oversizedFlow, [], { request: '', message: '', images: [], buildPrompt: text => text }),
+    /16000|Reduza/,
+  );
+});
+
+test('garante convergência única em barreiras, DAGs simétrico/assimétrico, falha parcial e deduplicação de reports', () => {
+  // 1. Barreira com subagentes que também têm transição apontando para barrier.target
+  const barrierFlow = definition(
+    stage('start', 'start', [{ event: 'completed', target: 'join', parallel: ['subA', 'subB'], waitForSubagents: true }]),
+    { ...stage('subA', 'subA', [link('completed', 'join')]), execution: 'subagent' },
+    { ...stage('subB', 'subB', [link('completed', 'join')]), execution: 'subagent' },
+    stage('join', 'join'),
+  );
+  let run = prepareWorkflow(barrierFlow, [], { request: 'R', message: 'R', images: [], buildPrompt: t => t });
+  run = nextWorkflowBatch(run, [{ step: run.steps[0], result: { exitCode: 0, report: 'Start OK' }, provider: 'claude' }]);
+  assert.deepEqual(new Set(run.pending), new Set(['subA', 'subB']));
+  assert.equal(run.barriers.length, 1);
+
+  // subA conclui apontando para join enquanto subB ainda está na barreira: join NÃO entra em pending antes da barreira drenar
+  const subA = run.steps.find(s => s.id === 'subA');
+  run = nextWorkflowBatch(run, [{ step: subA, result: { exitCode: 0, report: 'SubA OK' }, provider: 'codex' }]);
+  assert.equal(run.pending.includes('join'), false, 'barrier.target não deve entrar em pending enquanto subB está ativo');
+  assert.equal(run.barriers[0].pending.join(','), 'subB');
+
+  // subB conclui: barreira drena e join entra em pending uma única vez
+  const subB = run.steps.find(s => s.id === 'subB');
+  run = nextWorkflowBatch(run, [{ step: subB, result: { exitCode: 0, report: 'SubB OK' }, provider: 'antigravity', fallbackFrom: 'codex' }]);
+  assert.deepEqual(run.pending, ['join']);
+  assert.equal(run.barriers.length, 0);
+  assert.equal(run.stepStates.subB.provider, 'antigravity');
+  assert.equal(run.stepStates.subB.fallbackFrom, 'codex');
+
+  const joinStep = run.steps.find(s => s.id === 'join');
+  const joinInput = workflowInput(run, joinStep);
+  assert.match(joinInput.prompt, /Start OK/);
+  assert.match(joinInput.prompt, /SubA OK/);
+  assert.match(joinInput.prompt, /SubB OK/);
+
+  // 2. DAG assimétrico + falha parcial e retomada
+  const asymFlow = definition(
+    stage('root', 'root', [{ event: 'completed', target: 'fast', parallel: ['slow1'] }]),
+    stage('fast', 'fast', [link('completed', 'merge')]),
+    { ...stage('slow1', 'slow1', [link('completed', 'slow2')]), execution: 'subagent' },
+    { ...stage('slow2', 'slow2', [link('completed', 'merge')]), execution: 'subagent' },
+    stage('merge', 'merge'),
+  );
+  let asymRun = prepareWorkflow(asymFlow, [], { request: 'Asym', message: 'Asym', images: [], buildPrompt: t => t });
+  asymRun = nextWorkflowBatch(asymRun, [{ step: asymRun.steps[0], result: { exitCode: 0, report: 'Root OK' } }]);
+  const fastStep = asymRun.steps.find(s => s.id === 'fast');
+  const slow1Step = asymRun.steps.find(s => s.id === 'slow1');
+  // fast conclui, slow1 falha parcialmente
+  asymRun = nextWorkflowBatch(asymRun, [
+    { step: fastStep, result: { exitCode: 0, report: 'Fast OK' } },
+    { step: slow1Step, result: { exitCode: 1, report: '' } },
+  ]);
+  assert.equal(asymRun.status, 'failed');
+  assert.deepEqual(workflowBatch(asymRun).map(s => s.id), ['slow1'], 'merge deve aguardar slow1/slow2');
+  // Retoma slow1 com sucesso -> slow2 roda -> merge roda exatamente 1 vez
+  asymRun = nextWorkflowBatch(asymRun, [{ step: slow1Step, result: { exitCode: 0, report: 'Slow1 OK' } }]);
+  assert.deepEqual(workflowBatch(asymRun).map(s => s.id), ['slow2']);
+  const slow2Step = asymRun.steps.find(s => s.id === 'slow2');
+  asymRun = nextWorkflowBatch(asymRun, [{ step: slow2Step, result: { exitCode: 0, report: 'Slow2 OK' } }]);
+  assert.deepEqual(workflowBatch(asymRun).map(s => s.id), ['merge']);
+  const mergeStep = asymRun.steps.find(s => s.id === 'merge');
+  asymRun = nextWorkflowBatch(asymRun, [{ step: mergeStep, result: { exitCode: 0, report: 'Merged' } }]);
+  assert.equal(asymRun.status, 'completed');
+  assert.equal(asymRun.stepStates.merge.status, 'completed');
+
+  // 3. workflowInput deduplica reports por (id, iteration)
+  const dupRun = {
+    ...asymRun,
+    iteration: 1,
+    completed: [
+      { id: 'fast', name: 'fast', execution: 'orchestrator', event: 'Turno concluído', targets: ['merge'], report: 'Primeira', iteration: 1 },
+      { id: 'fast', name: 'fast', execution: 'orchestrator', event: 'Turno concluído', targets: ['merge'], report: 'Segunda', iteration: 1 },
+    ],
+  };
+  const dedupedPrompt = workflowInput(dupRun, mergeStep).prompt;
+  assert.equal(dedupedPrompt.match(/"etapa":"fast"/g)?.length, 1);
+
+  // 4. pending.size > 0 com workflowBatch(next).length === 0 pausa com diagnóstico em vez de lançar TypeError
+  const stuckRun = prepareWorkflow(definition(
+    stage('a', 'a', [link('completed', 'b')]),
+    stage('b', 'b'),
+  ), [], { request: '', message: '', images: [], buildPrompt: t => t });
+  stuckRun.pending = ['a', 'b'];
+  stuckRun.barriers = [{ from: 'a', target: 'a', pending: ['b'], sources: ['b'] }];
+  const pausedDiag = nextWorkflowBatch(stuckRun, []);
+  assert.equal(pausedDiag.status, 'paused');
+  assert.match(pausedDiag.event, /Nenhuma etapa executável/);
 });

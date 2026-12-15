@@ -1,15 +1,23 @@
-import { Button, ConfirmDialog, EmptyState, ErrorAlert, Modal, SearchField, TextArea, TextInput } from '../../shared/ui/ui';
-import { ModelFields, ProviderBadge } from '../../shared/ui/providers';
+import { Button, ConfirmDialog, EmptyState, ErrorAlert, Modal, SearchField, SelectField, TextArea, TextInput } from '../../shared/ui/ui';
+import { ModelFields, ProviderBadge, providerName } from '../../shared/ui/providers';
 import { StatusBadge } from '../../shared/ui/patterns';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowRight, Blocks, Bot, CheckCircle2, ClipboardCheck, Clock, Copy, Download,
-  FileText, Flag, GitBranch, GitFork, LoaderCircle, PauseCircle, Play, Plus, Repeat, Save, SkipForward, Trash2, User, X,
+  FileText, Flag, GitBranch, GitFork, LoaderCircle, PauseCircle, Play, Plus, Repeat, Save, SkipForward, Sparkles, Trash2, User, X,
 } from 'lucide-react';
+import providersMetadata from '../../../shared/providers.json';
 import { levelLabels, useHarnessModelCatalog, type SessionModel } from '../orchestrator/session-models';
 import './workflows.css';
 import { SubagentScopeFields } from '../../shared/ui/subagent-scope';
-import type { SubagentScope } from '../../../shared/ipc';
+import type {
+  ProviderId,
+  SubagentScope,
+  WorkflowGenerateResult,
+  WorkflowGenerationPlanInput,
+  WorkflowGenerationSource,
+} from '../../../shared/ipc';
+import { WorkflowGenerateModal } from './workflow-generate-modal';
 import {
   computeSurfacePadding,
   computeWorkflowEdges,
@@ -25,8 +33,23 @@ type Provider = string;
 type WorkflowHarness = { id: string; name: string; path: string | null };
 type LoopConfig = { maxIterations: number; onLimit: string | null; delaySeconds?: number };
 type Transition = { event: string; target: string | null; parallel?: string[]; waitForSubagents?: boolean; loop?: LoopConfig };
-type Step = { id: string; name: string; kind: 'skill' | 'text' | 'plan-review'; skill?: SkillRef; planSource?: 'openspec' | 'markdown'; reviewSkill?: SkillRef; autoRunReviewSkill?: boolean; text?: string; transitions: Transition[];
-  execution?: 'orchestrator' | 'subagent'; isolateWorktree?: boolean; subagentScope?: SubagentScope; models?: Partial<Record<Provider, SessionModel>> };
+type Step = {
+  id: string;
+  name: string;
+  kind: 'skill' | 'text' | 'plan-review';
+  skill?: SkillRef;
+  planSource?: 'openspec' | 'markdown';
+  reviewSkill?: SkillRef;
+  autoRunReviewSkill?: boolean;
+  text?: string;
+  transitions: Transition[];
+  execution?: 'orchestrator' | 'subagent';
+  isolateWorktree?: boolean;
+  subagentScope?: SubagentScope;
+  preferredProvider?: ProviderId;
+  completionCriteria?: string[];
+  models?: Partial<Record<Provider, SessionModel>>;
+};
 export type Workflow = { id: string; name: string; start: string; steps: Step[] };
 export type WorkflowStepRunStatus = 'pending' | 'running' | 'waiting' | 'awaiting-review' | 'completed' | 'failed' | 'paused' | 'interrupted' | 'skipped';
 export type WorkflowStepRunState = {
@@ -34,6 +57,15 @@ export type WorkflowStepRunState = {
   event?: string;
   iteration?: number;
   report?: string;
+  provider?: ProviderId;
+  fallbackFrom?: ProviderId;
+};
+export type WorkflowGenerateTrigger = {
+  key: number;
+  source: WorkflowGenerationSource;
+  request?: string;
+  changeName?: string;
+  plan?: WorkflowGenerationPlanInput;
 };
 export type WorkflowGraphSnapshot = {
   start: string;
@@ -238,9 +270,10 @@ const stepRunStatusLabels: Record<WorkflowStepRunStatus, string> = {
   skipped: 'Ignorada',
 };
 
-function WorkflowGraph({ workflow, skills, selected, select, onQuickAdd, canAdd, mode = 'edit', run }: {
+function WorkflowGraph({ workflow, skills, harnesses, selected, select, onQuickAdd, canAdd, mode = 'edit', run }: {
   workflow: Workflow;
   skills: Skill[];
+  harnesses?: WorkflowHarness[];
   selected: string;
   select(id: string): void;
   onQuickAdd?(fromStepId: string): void;
@@ -347,6 +380,15 @@ function WorkflowGraph({ workflow, skills, selected, select, onQuickAdd, canAdd,
       ? (runState?.status ?? (run ? 'pending' : undefined))
       : undefined;
     const isEntryOverride = mode === 'monitor' && run?.entryStepId === step.id && run.runMode && run.runMode !== 'full';
+    const effectiveProvider = mode === 'monitor' ? (runState?.provider ?? step.preferredProvider) : step.preferredProvider;
+    const fallbackFrom = mode === 'monitor' ? runState?.fallbackFrom : undefined;
+    const preferredUnavailable = Boolean(
+      !fallbackFrom
+      && effectiveProvider
+      && harnesses?.length
+      && !harnesses.some(item => item.id === effectiveProvider && item.path),
+    );
+    const criteriaCount = step.completionCriteria?.length ?? 0;
 
     return <div
       className={`workflow-node ${isSelected ? 'selected' : ''} ${isStart ? 'start' : ''} ${mode === 'monitor' ? 'workflow-node-monitor' : ''}`}
@@ -369,6 +411,21 @@ function WorkflowGraph({ workflow, skills, selected, select, onQuickAdd, canAdd,
           <span className={`wf-badge ${isSubagent ? 'wf-badge-subagent' : 'wf-badge-orch'}`}>
             {isSubagent ? <><Bot size={10}/> Subagente</> : <><User size={10}/> Orquestrador</>}
           </span>
+          {effectiveProvider && <span
+            className={`wf-badge ${fallbackFrom || preferredUnavailable ? 'wf-badge-warn' : 'wf-badge-provider'}`}
+            title={fallbackFrom
+              ? `Fallback automático de ${providerName(fallbackFrom)}`
+              : preferredUnavailable
+                ? `${providerName(effectiveProvider)} indisponível neste ambiente`
+                : `Provedor: ${providerName(effectiveProvider)}`}>
+            <ProviderBadge
+              id={effectiveProvider}
+              state={fallbackFrom ? `fallback de ${providerName(fallbackFrom)}` : preferredUnavailable ? 'indisponível' : undefined}
+            />
+          </span>}
+          {criteriaCount > 0 && <span className="wf-badge wf-badge-criteria" title={step.completionCriteria!.join('\n')}>
+            <CheckCircle2 size={10}/> {criteriaCount} {criteriaCount === 1 ? 'critério' : 'critérios'}
+          </span>}
           {(isExternalSkill || isUnavailableSkill) && <span className="wf-badge wf-badge-warn"
             title={isUnavailableSkill ? 'Skill indisponível neste projeto' : `Skill externa (${scopeLabel(step.skill!.scope)})`}>
             <AlertTriangle size={10}/> {isUnavailableSkill ? 'Indisponível' : 'Externa'}
@@ -438,13 +495,15 @@ function WorkflowGraph({ workflow, skills, selected, select, onQuickAdd, canAdd,
   </div>;
 }
 
-function WorkflowModelFields({ workspace, harnesses, settings, onChange }: {
+function WorkflowModelFields({ workspace, harnesses, settings, preferredProvider, label = 'Modelo e esforço', onChange }: {
   workspace: string | null; harnesses: WorkflowHarness[]; settings: Step['models'];
+  preferredProvider?: ProviderId; label?: string;
   onChange(settings: Step['models']): void;
 }) {
   const [selectedProvider, setSelectedProvider] = useState('');
   const available = harnesses.filter(harness => Boolean(harness.path));
   const active = available.find(item => item.id === selectedProvider)
+    ?? (preferredProvider ? available.find(item => item.id === preferredProvider) : undefined)
     ?? available.find(item => settings?.[item.id]) ?? available[0];
   const { models } = useHarnessModelCatalog(workspace, active?.id ?? '', active?.path, Boolean(active));
   if (!active) return <p className="hint">Nenhum provedor disponível. Instale um CLI compatível para configurar modelo e esforço.</p>;
@@ -458,7 +517,7 @@ function WorkflowModelFields({ workspace, harnesses, settings, onChange }: {
 
   return <div className="workflow-model-box">
     <div className="workflow-model-header">
-      <span>Modelo e esforço do subagente</span>
+      <span>{label}</span>
       <div className="workflow-provider-pills">
         {available.map(item => {
           const configured = Boolean(settings?.[item.id]?.model || settings?.[item.id]?.effort);
@@ -481,9 +540,30 @@ function WorkflowModelFields({ workspace, harnesses, settings, onChange }: {
   </div>;
 }
 
-export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, workspace, harnesses }: {
-  workflows: Workflow[]; skills: Skill[]; setWorkflows(workflows: Workflow[]): void; loadError: string;
-  workspace: string | null; harnesses: WorkflowHarness[];
+const generationSourceLabels: Record<WorkflowGenerationSource, string> = {
+  request: 'Pedido',
+  openspec: 'OpenSpec',
+  plan: 'Plano',
+};
+
+export function WorkflowEditor({
+  workflows,
+  skills,
+  setWorkflows,
+  loadError,
+  workspace,
+  harnesses,
+  pendingGenerateTrigger,
+  onConsumeGenerateTrigger,
+}: {
+  workflows: Workflow[];
+  skills: Skill[];
+  setWorkflows(workflows: Workflow[]): void;
+  loadError: string;
+  workspace: string | null;
+  harnesses: WorkflowHarness[];
+  pendingGenerateTrigger?: WorkflowGenerateTrigger | null;
+  onConsumeGenerateTrigger?: () => void;
 }) {
   const [draft, setDraft] = useState<Workflow>();
   const [baseline, setBaseline] = useState('');
@@ -496,6 +576,22 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [removing, setRemoving] = useState(false);
+  const [generateModal, setGenerateModal] = useState<{
+    key: number;
+    source: WorkflowGenerationSource;
+    request?: string;
+    changeName?: string;
+    plan?: WorkflowGenerationPlanInput;
+    previousDraft?: Workflow;
+  } | null>(null);
+  const [generatedReview, setGeneratedReview] = useState<{
+    source: WorkflowGenerationSource;
+    provider: ProviderId;
+    model: string | null;
+    warnings: string[];
+    summary: string;
+    context?: { request?: string; changeName?: string; plan?: WorkflowGenerationPlanInput };
+  } | null>(null);
   const autoOpened = useRef(false);
   const graphRegion = useRef<HTMLDivElement>(null);
   const stepName = useRef<HTMLInputElement>(null);
@@ -538,11 +634,23 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
   }, [draft]);
 
   useEffect(() => {
-    if (!autoOpened.current && !draft && workflows.length > 0) {
+    if (!pendingGenerateTrigger) return;
+    setGenerateModal({
+      key: pendingGenerateTrigger.key,
+      source: pendingGenerateTrigger.source,
+      request: pendingGenerateTrigger.request,
+      changeName: pendingGenerateTrigger.changeName,
+      plan: pendingGenerateTrigger.plan,
+    });
+    onConsumeGenerateTrigger?.();
+  }, [pendingGenerateTrigger, onConsumeGenerateTrigger]);
+
+  useEffect(() => {
+    if (!autoOpened.current && !draft && !generateModal && workflows.length > 0) {
       autoOpened.current = true;
       applyOpen(workflows[0]);
     }
-  }, [workflows, draft]);
+  }, [workflows, draft, generateModal]);
 
   useEffect(() => {
     if (!notice) return;
@@ -557,6 +665,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
     }
     setDraft(workflow);
     setBaseline(JSON.stringify(workflow));
+    setGeneratedReview(null);
     const query = search.trim().toLocaleLowerCase('pt-BR');
     const matchingStep = query && !workflow.name.toLocaleLowerCase('pt-BR').includes(query)
       ? workflow.steps.find(item => item.name.toLocaleLowerCase('pt-BR').includes(query)) : undefined;
@@ -599,10 +708,21 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
       id: crypto.randomUUID(),
       name: copyName,
       kind: step.kind,
-      ...(step.kind === 'skill' ? { skill: step.skill ? { ...step.skill } : undefined } : { text: step.text ?? '' }),
+      ...(step.kind === 'skill'
+        ? { skill: step.skill ? { ...step.skill } : undefined }
+        : step.kind === 'plan-review'
+          ? {
+              planSource: step.planSource ?? 'openspec',
+              ...(step.reviewSkill ? { reviewSkill: { ...step.reviewSkill } } : {}),
+              ...(step.autoRunReviewSkill ? { autoRunReviewSkill: true } : {}),
+              ...(step.text !== undefined ? { text: step.text } : {}),
+            }
+          : { text: step.text ?? '' }),
       ...(step.execution ? { execution: step.execution } : {}),
       ...(step.execution === 'subagent' && step.isolateWorktree ? { isolateWorktree: true } : {}),
       ...(step.subagentScope ? { subagentScope: { ...step.subagentScope } } : {}),
+      ...(step.preferredProvider ? { preferredProvider: step.preferredProvider } : {}),
+      ...(step.completionCriteria?.length ? { completionCriteria: [...step.completionCriteria] } : {}),
       ...(clonedModels ? { models: clonedModels } : {}),
       transitions: [],
     };
@@ -642,10 +762,12 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
       if (saved) {
         setDraft(saved);
         setBaseline(JSON.stringify(saved));
+        setGeneratedReview(null);
         if (remove) select(saved.start);
       } else {
         setDraft(undefined);
         setBaseline('');
+        setGeneratedReview(null);
         select('');
       }
       setNotice(remove ? 'Workflow excluído.' : 'Workflow salvo.');
@@ -687,14 +809,80 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
     void runExport();
   }
 
-  const newWorkflowButton = <button type="button" className="primary ui-compact" disabled={saving || exporting || Boolean(loadError)}
-    onClick={() => open()}><Plus size={15}/> Novo workflow</button>;
+  const hasInstalledHarness = harnesses.some(item => Boolean(item.path));
+  const openGenerateModal = (previousDraft?: Workflow) => {
+    setError('');
+    setGenerateModal({
+      key: Date.now(),
+      source: previousDraft && generatedReview ? generatedReview.source : 'request',
+      request: previousDraft && generatedReview ? generatedReview.context?.request : undefined,
+      changeName: previousDraft && generatedReview ? generatedReview.context?.changeName : undefined,
+      plan: previousDraft && generatedReview ? generatedReview.context?.plan : undefined,
+      previousDraft,
+    });
+  };
+  const handleGeneratedWorkflow = (result: WorkflowGenerateResult & { source: WorkflowGenerationSource }) => {
+    const context = generateModal
+      ? {
+          request: generateModal.request,
+          changeName: generateModal.changeName,
+          plan: generateModal.plan,
+        }
+      : undefined;
+    setDraft(result.workflow);
+    setBaseline('');
+    select(result.workflow.start);
+    setError('');
+    setNotice('Rascunho gerado para revisão. Revise etapas, provedores e critérios antes de salvar.');
+    setGeneratedReview({
+      source: result.source,
+      provider: result.provider,
+      model: result.model,
+      warnings: result.warnings,
+      summary: result.summary,
+      context,
+    });
+    setGenerateModal(null);
+  };
+  const discardGeneratedDraft = () => {
+    setGeneratedReview(null);
+    if (workflows.length > 0) applyOpen(workflows[0]);
+    else {
+      setDraft(undefined);
+      setBaseline('');
+      select('');
+      setNotice('');
+      setError('');
+    }
+  };
+
+  const generateModalElement = generateModal && <WorkflowGenerateModal
+    key={generateModal.key}
+    workspace={workspace}
+    harnesses={harnesses}
+    initialSource={generateModal.source}
+    initialRequest={generateModal.request}
+    initialChangeName={generateModal.changeName}
+    initialPlan={generateModal.plan}
+    previousDraft={generateModal.previousDraft}
+    onClose={() => setGenerateModal(null)}
+    onGenerated={handleGeneratedWorkflow}
+  />;
+
+  const newWorkflowButton = <div className="ui-actions">
+    <button type="button" className="context-action" disabled={saving || exporting || Boolean(loadError) || !hasInstalledHarness}
+      title={hasInstalledHarness ? 'Gerar um rascunho de workflow com IA' : 'Instale ao menos um CLI compatível para gerar workflows'}
+      onClick={() => openGenerateModal()}><Sparkles size={15}/> Gerar com IA</button>
+    <button type="button" className="primary ui-compact" disabled={saving || exporting || Boolean(loadError)}
+      onClick={() => open()}><Plus size={15}/> Novo workflow</button>
+  </div>;
 
   if (!workflows.length && !draft && !loadError) {
     return <section className="workflow-editor">
       <EmptyState title="Nenhum workflow salvo" action={newWorkflowButton}>
         Exemplo: ao enviar uma mensagem no chat, execute uma etapa de revisão e encaminhe o resultado à próxima etapa.
       </EmptyState>
+      {generateModalElement}
     </section>;
   }
 
@@ -713,8 +901,14 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
             <h2>Workflows</h2>
             <span className="wf-count-pill">{workflows.length}</span>
           </div>
-          <button type="button" className="primary ui-compact workflow-new-btn" disabled={busy || Boolean(loadError)}
-            onClick={() => open()}><Plus size={14}/> Novo</button>
+          <div className="workflow-sidebar-head-actions">
+            <button type="button" className="context-action workflow-ai-btn"
+              disabled={busy || Boolean(loadError) || !hasInstalledHarness}
+              title={hasInstalledHarness ? 'Gerar workflow com IA' : 'Instale ao menos um CLI compatível'}
+              onClick={() => openGenerateModal()}><Sparkles size={13}/> IA</button>
+            <button type="button" className="primary ui-compact workflow-new-btn" disabled={busy || Boolean(loadError)}
+              onClick={() => open()}><Plus size={14}/> Novo</button>
+          </div>
         </div>
         <SearchField className="workflow-search" clearClassName="workflow-search-clear"
           placeholder="Buscar workflow ou etapa…" label="Buscar workflow" value={search} onChange={setSearch}/>
@@ -769,6 +963,9 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
               </span>
             </div>
             <div className="workflow-command-actions">
+              <button type="button" className="context-action" disabled={busy || Boolean(loadError) || !hasInstalledHarness}
+                title={hasInstalledHarness ? 'Gerar um rascunho de workflow com IA' : 'Instale ao menos um CLI compatível'}
+                onClick={() => openGenerateModal()}><Sparkles size={14}/> Gerar com IA</button>
               <button type="button" className="context-action" disabled={draft.steps.length >= 24}
                 onClick={() => addStep()}><Plus size={14}/> Nova etapa</button>
               <button type="button" className="context-action" disabled={busy}
@@ -780,6 +977,42 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                 onClick={() => { setError(''); setRemoving(true); }}><Trash2 size={14}/></button>}
             </div>
           </div>
+
+          {generatedReview && !isSavedWorkflow && (
+            <div className="panel workflow-generated-banner" role="region" aria-label="Revisão de rascunho gerado por IA">
+              <div className="workflow-generated-banner-info">
+                <div className="workflow-generated-banner-head">
+                  <strong><Sparkles size={14}/> Rascunho gerado para revisão</strong>
+                  <span className="wf-meta-tag draft">Origem: {generationSourceLabels[generatedReview.source]}</span>
+                  <span className="wf-meta-tag">
+                    <ProviderBadge id={generatedReview.provider} state={generatedReview.model || undefined}/>
+                  </span>
+                </div>
+                {generatedReview.summary && <p className="workflow-generated-summary">{generatedReview.summary}</p>}
+                {generatedReview.warnings.length > 0 && (
+                  <ul className="workflow-generated-warnings">
+                    {generatedReview.warnings.map((warning, idx) => (
+                      <li key={idx}><AlertTriangle size={12}/> <span>{warning}</span></li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <div className="workflow-generated-banner-actions">
+                <button type="button" className="context-action" disabled={busy || !hasInstalledHarness}
+                  onClick={() => openGenerateModal(draft)}>
+                  <Sparkles size={13}/> Ajustar com IA
+                </button>
+                <button type="button" className="context-action workflow-danger-btn" disabled={busy}
+                  onClick={discardGeneratedDraft}>
+                  <Trash2 size={13}/> Descartar
+                </button>
+                <button type="button" className="primary ui-compact" disabled={busy || Boolean(loadError)}
+                  onClick={() => void persist(false)}>
+                  <Save size={13}/> Salvar workflow
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="workflow-studio">
             <div ref={graphRegion} className="panel workflow-canvas-panel">
@@ -801,7 +1034,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                   </span>}
                 </div>
               </div>
-              <WorkflowGraph workflow={draft} skills={skills} selected={selected} select={id => { select(id); stepName.current?.focus(); }}
+              <WorkflowGraph workflow={draft} skills={skills} harnesses={harnesses} selected={selected} select={id => { select(id); stepName.current?.focus(); }}
                 onQuickAdd={addStep} canAdd={draft.steps.length < 24}/>
             </div>
 
@@ -886,6 +1119,32 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                   </div>
                 </div>
 
+                <SelectField
+                  label="Provedor preferido"
+                  value={step.preferredProvider ?? ''}
+                  onChange={event => {
+                    const value = event.target.value;
+                    updateStep({ preferredProvider: value ? (value as ProviderId) : undefined });
+                  }}
+                >
+                  <option value="">Herdar do chat</option>
+                  {Object.values(providersMetadata).map(provider => {
+                    const installed = harnesses.some(item => item.id === provider.id && item.path);
+                    return (
+                      <option key={provider.id} value={provider.id}>
+                        {provider.displayName}{installed ? '' : ' (indisponível neste ambiente)'}
+                      </option>
+                    );
+                  })}
+                </SelectField>
+
+                {step.preferredProvider && !harnesses.some(item => item.id === step.preferredProvider && item.path) && (
+                  <div className="workflow-inline-warn" role="note">
+                    <AlertTriangle size={14}/>
+                    <span>O provedor preferido "{providerName(step.preferredProvider)}" não está instalado neste ambiente. Se mantido, a etapa fará fallback para o provedor do chat.</span>
+                  </div>
+                )}
+
                 {step.execution === 'subagent' && <>
                   <label className="orchestrator-mode" style={{ marginTop: 8 }}>
                     <span className="orchestrator-mode-label">Isolar subagente em Git worktree</span>
@@ -896,9 +1155,70 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
                     <summary>Escopo do subagente</summary>
                     <SubagentScopeFields value={step.subagentScope} onChange={subagentScope => updateStep({ subagentScope })}/>
                   </details>
-                  <WorkflowModelFields key={`${draft.id}/${step.id}`}
-                    workspace={workspace} harnesses={harnesses} settings={step.models} onChange={models => updateStep({ models })}/>
                 </>}
+
+                {(step.execution === 'subagent' || Boolean(step.preferredProvider)) && (
+                  <WorkflowModelFields
+                    key={`${draft.id}/${step.id}`}
+                    workspace={workspace}
+                    harnesses={harnesses}
+                    settings={step.models}
+                    preferredProvider={step.preferredProvider}
+                    label={step.execution === 'subagent' ? 'Modelo e esforço do subagente' : 'Modelo e esforço do provedor preferido'}
+                    onChange={models => updateStep({ models })}
+                  />
+                )}
+
+                <div className="workflow-criteria-editor">
+                  <div className="workflow-section-head">
+                    <span className="workflow-field-label">
+                      Critérios de conclusão <span className="wf-count-pill">{step.completionCriteria?.length ?? 0}/10</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="context-action"
+                      disabled={(step.completionCriteria?.length ?? 0) >= 10}
+                      onClick={() => updateStep({
+                        completionCriteria: [...(step.completionCriteria ?? []), ''],
+                      })}
+                    >
+                      <Plus size={13}/> Adicionar critério
+                    </button>
+                  </div>
+                  {!step.completionCriteria?.length ? (
+                    <p className="hint">Opcional: adicione de 1 a 10 critérios verificáveis que serão injetados no prompt desta etapa.</p>
+                  ) : (
+                    <div className="workflow-criteria-list">
+                      {step.completionCriteria.map((criterion, idx) => (
+                        <div className="workflow-criteria-row" key={idx}>
+                          <input
+                            type="text"
+                            maxLength={300}
+                            aria-label={`Critério de conclusão ${idx + 1}`}
+                            placeholder="Ex.: Testes unitários do módulo passando sem erros"
+                            value={criterion}
+                            onChange={event => {
+                              const next = [...(step.completionCriteria ?? [])];
+                              next[idx] = event.target.value;
+                              updateStep({ completionCriteria: next });
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="context-action workflow-danger-btn"
+                            aria-label={`Remover critério ${idx + 1}`}
+                            onClick={() => {
+                              const next = (step.completionCriteria ?? []).filter((_, itemIdx) => itemIdx !== idx);
+                              updateStep({ completionCriteria: next.length ? next : undefined });
+                            }}
+                          >
+                            <Trash2 size={13}/>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
                 {step.kind === 'plan-review' ? <div className="workflow-skill-picker">
                   <label>Formato do planejamento
@@ -1128,6 +1448,7 @@ export function WorkflowEditor({ workflows, skills, setWorkflows, loadError, wor
       busy={saving} error={error} onCancel={() => { setRemoving(false); setError(''); }} onConfirm={() => void persist(true)}>
       O workflow “{workflows.find(item => item.id === draft.id)?.name}” será apagado e deixará de estar disponível para novas execuções.
     </ConfirmDialog>}
+    {generateModalElement}
   </section>;
 }
 
@@ -1148,6 +1469,7 @@ export function WorkflowRunModal({
   workflow,
   run,
   skills,
+  harnesses,
   initialPrompt = '',
   host,
   canRun,
@@ -1159,6 +1481,7 @@ export function WorkflowRunModal({
   workflow: Workflow;
   run?: WorkflowRun;
   skills: Skill[];
+  harnesses?: WorkflowHarness[];
   initialPrompt?: string;
   host?: Document;
   canRun: boolean;
@@ -1315,6 +1638,7 @@ export function WorkflowRunModal({
           <WorkflowGraph
             workflow={workflow}
             skills={skills}
+            harnesses={harnesses}
             selected={selectedStep.id}
             select={setSelectedStepId}
             mode="monitor"
@@ -1330,6 +1654,14 @@ export function WorkflowRunModal({
                 <span className={`wf-badge ${selectedStep.execution === 'subagent' ? 'wf-badge-subagent' : 'wf-badge-orch'}`}>
                   {selectedStep.execution === 'subagent' ? <><Bot size={10}/> Subagente</> : <><User size={10}/> Orquestrador</>}
                 </span>
+                {(selectedStepState?.provider ?? selectedStep.preferredProvider) && (
+                  <span className={`wf-badge ${selectedStepState?.fallbackFrom ? 'wf-badge-warn' : 'wf-badge-provider'}`}>
+                    <ProviderBadge
+                      id={(selectedStepState?.provider ?? selectedStep.preferredProvider)!}
+                      state={selectedStepState?.fallbackFrom ? `fallback de ${providerName(selectedStepState.fallbackFrom)}` : undefined}
+                    />
+                  </span>
+                )}
                 {selectedStep.kind === 'skill' && skillLabel && <span className="wf-badge wf-badge-start"><Blocks size={10}/> {skillLabel}</span>}
                 {selectedStepState && <span className={`wf-badge wf-badge-run wf-badge-run-${selectedStepState.status}`}>
                   {stepRunStatusLabels[selectedStepState.status]}
@@ -1337,6 +1669,22 @@ export function WorkflowRunModal({
               </div>
             </div>
           </div>
+
+          {selectedStepState?.fallbackFrom && (
+            <div className="workflow-inline-warn" role="note">
+              <AlertTriangle size={14}/>
+              <span>Provedor preferido ({providerName(selectedStepState.fallbackFrom)}) indisponível; etapa executada via fallback em {providerName(selectedStepState.provider || '')}.</span>
+            </div>
+          )}
+
+          {selectedStep.completionCriteria && selectedStep.completionCriteria.length > 0 && (
+            <div className="workflow-run-panel-criteria">
+              <strong>Critérios de conclusão</strong>
+              <ul>
+                {selectedStep.completionCriteria.map((criterion, idx) => <li key={idx}>{criterion}</li>)}
+              </ul>
+            </div>
+          )}
 
           {selectedStepState?.event && <p className="workflow-run-panel-event">
             <strong>Último evento:</strong> {selectedStepState.event}

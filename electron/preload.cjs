@@ -42,6 +42,8 @@ contextBridge.exposeInMainWorld('arsenal', {
   saveWorkflow: workflow => ipcRenderer.invoke('workflows:save', workflow),
   removeWorkflow: id => ipcRenderer.invoke('workflows:remove', id),
   exportWorkflow: workflow => ipcRenderer.invoke('workflows:export', workflow),
+  generateWorkflow: input => ipcRenderer.invoke('workflows:generate', input),
+  cancelWorkflowGeneration: requestId => ipcRenderer.invoke('workflows:generate-cancel', requestId),
   sendPrompt: (id, text, images, workflow, skills, options) => ipcRenderer.invoke('session:prompt', id, text, images, workflow, skills, options),
   controlWorkflow: (id, run, action, confirmed) => ipcRenderer.invoke('session:workflow', id, run, action, confirmed),
   getPlanReview: (project, context, id) => ipcRenderer.invoke('plan-review:get', project, context, id),

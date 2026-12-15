@@ -25,7 +25,7 @@ import { CronModal, useSessionCrons } from '../features/orchestrator/cron-modal'
 import { CliDiagnostics, type CliDiagnostic } from '../features/orchestrator/cli-diagnostics';
 import { useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from '../features/orchestrator/session-models';
 import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from '../features/contexts/contexts';
-import { WorkflowEditor, WorkflowRunModal, workflowFromRun, type Workflow, type WorkflowModalRunRequest } from '../features/workflows/workflows';
+import { WorkflowEditor, WorkflowRunModal, workflowFromRun, type Workflow, type WorkflowGenerateTrigger, type WorkflowModalRunRequest } from '../features/workflows/workflows';
 import { TelegramSettings } from '../features/telegram/telegram-settings';
 import { TelemetryView } from '../features/telemetry/telemetry';
 import { McpManager } from '../features/mcp/mcp-manager';
@@ -35,7 +35,7 @@ import { PlanReviewModal } from '../features/plan-review/plan-review';
 import { SidebarUpdateFooter, UpdateBanner, useUpdater } from '../features/updater/update-banner';
 import { Button, ConfirmDialog, EmptyState, ErrorAlert, Modal, ProjectRequired, SearchField } from '../shared/ui/ui';
 import { SubagentScopeFields } from '../shared/ui/subagent-scope';
-import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, LaunchOptions, PlanReview, ShellProfile, ShellSession, Skill, Snapshot, SubagentScope, WorktreeInspection } from '../../shared/ipc';
+import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, LaunchOptions, PlanReview, ShellProfile, ShellSession, Skill, Snapshot, SubagentScope, WorkflowGenerationPlanInput, WorktreeInspection } from '../../shared/ipc';
 import { isWorkspaceSidebarShortcut, readWorkspaceSidebarHidden, writeWorkspaceSidebarHidden } from './workspace-navigation';
 
 declare global {
@@ -83,6 +83,7 @@ export function App() {
   const [workflowLoadError, setWorkflowLoadError] = useState('');
   const [workflowSelections, setWorkflowSelections] = useState<Record<string, string | undefined>>({});
   const [workflowModal, setWorkflowModal] = useState<{ sessionId: string; workflowId?: string } | null>(null);
+  const [workflowGenerateTrigger, setWorkflowGenerateTrigger] = useState<WorkflowGenerateTrigger | null>(null);
   const [cronModalSessionId, setCronModalSessionId] = useState<string | null>(null);
   const [planReviewModal, setPlanReviewModal] = useState<{ sessionId: string; project: string; contextId: string; review: PlanReview; host?: Document } | null>(null);
   const autoOpenedReviewIds = useRef<Set<string>>(new Set());
@@ -1315,6 +1316,7 @@ export function App() {
             workflow={modalWorkflow}
             run={activeRun}
             skills={snapshot.skills}
+            harnesses={snapshot.harnesses}
             initialPrompt={draft.message}
             canRun={canRunFromModal}
             editable={editableRun}
@@ -1364,9 +1366,15 @@ export function App() {
   {page === 'telegram' && <TelegramSettings harnesses={snapshot.harnesses}/>}
   {page === 'telemetry' && <TelemetryView/>}
   {page === 'workflows' && <WorkflowEditor workflows={workflows} skills={snapshot.skills} setWorkflows={setWorkflows}
-    loadError={workflowLoadError} workspace={snapshot.project} harnesses={snapshot.harnesses}/>}
+    loadError={workflowLoadError} workspace={snapshot.project} harnesses={snapshot.harnesses}
+    pendingGenerateTrigger={workflowGenerateTrigger} onConsumeGenerateTrigger={() => setWorkflowGenerateTrigger(null)}/>}
   {page === 'specs' && <Specifications key={snapshot.project ?? ''} workspace={snapshot.project}
     hasActiveSession={Boolean((current?.integrated && !current.archived && current.exitCode === undefined) ? current : orchestrators.find(s => s.integrated && !s.archived && s.exitCode === undefined))}
+    canGenerateWorkflow={availableHarnesses.length > 0}
+    onGenerateWorkflow={changeName => {
+      setWorkflowGenerateTrigger({ key: Date.now(), source: 'openspec', changeName });
+      setPage('workflows');
+    }}
     onReviewChange={changeName => {
       const targetSession = (current?.integrated && !current.archived && current.exitCode === undefined)
         ? current
@@ -1583,6 +1591,42 @@ export function App() {
       contextId={planReviewModal.contextId}
       sessionId={planReviewModal.sessionId}
       skills={snapshot.skills}
+      canGenerateWorkflow={availableHarnesses.length > 0}
+      onGenerateWorkflow={review => {
+        const approvedTasks: string[] = [];
+        const pendingTasks: string[] = [];
+        const rejectedTasks: string[] = [];
+        for (const doc of review.documents) {
+          for (const task of doc.tasks) {
+            const status = review.taskApprovals?.[task.id] ?? 'pending';
+            const label = `[${doc.relativePath ?? doc.name} · ${task.section}] ${task.title}`;
+            if (status === 'approved') approvedTasks.push(label);
+            else if (status === 'rejected') rejectedTasks.push(label);
+            else pendingTasks.push(label);
+          }
+        }
+        const plan: WorkflowGenerationPlanInput = {
+          title: review.title,
+          source: review.source,
+          openspecChange: review.openspecChange ? {
+            changeName: review.openspecChange.changeName,
+            relativePath: review.openspecChange.relativePath,
+          } : undefined,
+          documents: review.documents.map(doc => ({
+            id: doc.id,
+            name: doc.name,
+            relativePath: doc.relativePath,
+            content: doc.content,
+          })),
+          approvedTasks,
+          pendingTasks,
+          rejectedTasks,
+          generalNote: review.generalNote || undefined,
+        };
+        setPlanReviewModal(null);
+        setWorkflowGenerateTrigger({ key: Date.now(), source: 'plan', plan });
+        setPage('workflows');
+      }}
       onClose={() => setPlanReviewModal(null)}
       onUpdated={next => setPlanReviewModal(previous =>
         previous?.sessionId === planReviewModal.sessionId && previous.review.id === next.id

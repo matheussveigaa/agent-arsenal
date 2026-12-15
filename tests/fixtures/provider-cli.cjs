@@ -10,7 +10,7 @@ let threadId = codex ? '12345678-1234-1234-1234-123456789abc' : '87654321-1234-1
 const switchedId = '23456789-1234-1234-1234-123456789abc';
 const flag = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
 let model = flag('--model');
-let effort = flag('--effort');
+let effort = flag('--effort') ?? args.find(arg => arg.startsWith('model_reasoning_effort='))?.split('=')[1]?.replace(/^"|"$/g, '');
 const switchedModel = codex ? 'gpt-6-luna' : 'claude-haiku-test';
 const resolvedModel = () => model ?? (codex ? 'gpt-6.2-sol' : 'claude-sonnet-test');
 const turnId = 'test-turn';
@@ -71,24 +71,191 @@ if (!rpc && !stream && !args.includes('-p') && !args.includes('exec')) {
   return;
 }
 
+function buildFixtureWorkflowJson(prompt, providerName) {
+  if (prompt.includes('wfgen-mode:invalid-json')) {
+    return 'Resposta sem bloco JSON de workflow.';
+  }
+  if (prompt.includes('wfgen-mode:always-invalid')) {
+    return [
+      '<workflow-json>',
+      JSON.stringify({
+        summary: 'Workflow propositalmente inválido',
+        workflow: {
+          name: 'Inválido',
+          start: 'etapa-1',
+          steps: [
+            {
+              id: 'etapa-1',
+              name: 'Etapa 1',
+              kind: 'skill',
+              skill: { id: 'skill-que-nao-existe', scope: 'project' },
+              completionCriteria: ['Critério 1'],
+              transitions: [{ event: 'completed', target: 'etapa-2' }],
+            },
+            {
+              id: 'etapa-2',
+              name: 'Etapa 2',
+              kind: 'text',
+              text: 'Executar etapa 2',
+              completionCriteria: ['Critério 2'],
+              transitions: [{ event: 'completed', target: 'etapa-1' }],
+            },
+          ],
+        },
+      }),
+      '</workflow-json>',
+    ].join('\n');
+  }
+  if (prompt.includes('wfgen-mode:invalid-then-fix') && !prompt.includes('A tentativa anterior falhou')) {
+    return [
+      '<workflow-json>',
+      JSON.stringify({
+        summary: 'Primeira tentativa inválida',
+        workflow: {
+          name: 'Fluxo Retry',
+          start: 'planejar',
+          steps: [
+            {
+              id: 'planejar',
+              name: 'Planejar',
+              kind: 'text',
+              execution: 'orchestrator',
+              subagentScope: { read: ['src'] },
+              text: 'Analisar código',
+              transitions: [{ event: 'completed', target: 'planejar' }],
+            },
+          ],
+        },
+      }),
+      '</workflow-json>',
+    ].join('\n');
+  }
+  if (prompt.includes('wfgen-mode:invalid-then-fix')) {
+    return [
+      '<workflow-json>',
+      JSON.stringify({
+        summary: 'Workflow corrigido após validação',
+        workflow: {
+          name: 'Fluxo Corrigido',
+          start: 'planejar',
+          steps: [
+            {
+              id: 'planejar',
+              name: 'Planejar',
+              kind: 'text',
+              execution: 'orchestrator',
+              text: 'Analisar requisitos com segurança',
+              completionCriteria: ['Requisitos verificados'],
+              transitions: [{ event: 'completed', target: ':finish' }],
+            },
+          ],
+        },
+      }),
+      '</workflow-json>',
+    ].join('\n');
+  }
+  const isOpenSpec = prompt.includes('### Origem (openspec)');
+  const isPlan = prompt.includes('### Origem (plan)');
+  const isRefinement = prompt.includes('### Ajustes solicitados pelo usuário');
+  const namePrefix = isOpenSpec ? 'OpenSpec Flow' : isPlan ? 'Plano Flow' : 'Workflow Gerado';
+  const workflowName = `${namePrefix}${isRefinement ? ' (Ajustado)' : ''} · ${providerName}`;
+  const stepProvider = prompt.includes('wfgen-cross-provider') ? 'codex' : undefined;
+  return [
+    '<workflow-json>',
+    JSON.stringify({
+      summary: `Fluxo gerado por ${providerName}`,
+      workflow: {
+        name: workflowName,
+        start: 'analisar',
+        steps: [
+          {
+            id: 'analisar',
+            name: 'Analisar escopo',
+            kind: 'text',
+            execution: 'orchestrator',
+            text: 'Mapear impacto e dependências.',
+            completionCriteria: ['Impacto mapeado', 'Riscos listados'],
+            transitions: [{ event: 'completed', target: 'implementar', parallel: ['validar'], waitForSubagents: true }],
+          },
+          {
+            id: 'implementar',
+            name: 'Implementar solução',
+            kind: 'text',
+            execution: 'subagent',
+            ...(stepProvider ? { preferredProvider: stepProvider } : {}),
+            subagentScope: { read: ['src'], write: ['src'] },
+            text: 'Implementar alterações solicitadas.',
+            completionCriteria: ['Código implementado conforme escopo'],
+            transitions: [{ event: 'completed', target: 'consolidar' }],
+          },
+          {
+            id: 'validar',
+            name: 'Validar testes',
+            kind: 'text',
+            execution: 'subagent',
+            subagentScope: { read: ['src', 'tests'], write: ['tests'] },
+            text: 'Escrever e rodar testes.',
+            completionCriteria: ['Cobertura adicionada'],
+            transitions: [{ event: 'completed', target: 'consolidar' }],
+          },
+          {
+            id: 'consolidar',
+            name: 'Consolidar entrega',
+            kind: 'text',
+            execution: 'orchestrator',
+            text: isRefinement ? 'Revisar entrega após ajustes.' : 'Revisar resultados dos subagentes.',
+            completionCriteria: ['Entrega revisada e íntegra'],
+            transitions: [],
+          },
+        ],
+      },
+    }),
+    '</workflow-json>',
+  ].join('\n');
+}
+
 function run(prompt, resumed, images = []) {
+  const workflowActionMatch = prompt.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
+  const isCrossUsage = Boolean(workflowActionMatch && workflowActionMatch.startsWith('cross-'));
   function issue(text) {
     if (rpc) {
+      if (isCrossUsage) {
+        send({
+          method: 'thread/tokenUsage/updated',
+          params: {
+            threadId,
+            turnId,
+            tokenUsage: {
+              total: { totalTokens: 17, inputTokens: 10, outputTokens: 5, cachedInputTokens: 2 },
+              last: { totalTokens: 17, inputTokens: 10, outputTokens: 5, cachedInputTokens: 2 },
+            },
+          },
+        });
+      }
       send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', text } } });
       send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
     } else if (codex) {
       send({ type: 'item.completed', item: { type: 'agent_message', text } });
-      if (prompt.includes('Papel: subagente') && text) {
+      if ((prompt.includes('Papel: subagente') || isCrossUsage) && text) {
         send({ type: 'turn.completed', usage: { input_tokens: 18, cached_input_tokens: 4, output_tokens: 12 } });
       }
     } else {
-      const subagentUsage = prompt.includes('Papel: subagente') && text
+      const subagentUsage = (prompt.includes('Papel: subagente') || isCrossUsage) && text
         ? { usage: { input_tokens: 10, cache_read_input_tokens: 8, output_tokens: 12 } }
         : {};
       send({ type: 'result', result: text, ...subagentUsage });
     }
   }
   if (!rpc) send(codex ? { type: 'thread.started', thread_id: threadId } : { type: 'system', subtype: 'init', session_id: threadId, model: resolvedModel() });
+  if (!rpc && !stream && prompt.includes('Instruções obrigatórias de geração de workflow:')) {
+    append({ wfGen: true, provider: name, model, effort, retry: prompt.includes('A tentativa anterior falhou') });
+    if (prompt.includes('wfgen-mode:slow')) {
+      setTimeout(() => issue(buildFixtureWorkflowJson(prompt, name)), 10000);
+      return;
+    }
+    issue(buildFixtureWorkflowJson(prompt, name));
+    return;
+  }
   if (!rpc && !stream && prompt.includes('Instruções obrigatórias do 2º review:')) {
     if (!prompt.includes('A tentativa anterior não entregou')) {
       issue('Mensagem inicial da revisão');

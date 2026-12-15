@@ -126,6 +126,8 @@ export function PlanReviewModal({
   onClose,
   host,
   onUpdated,
+  onGenerateWorkflow,
+  canGenerateWorkflow = false,
 }: {
   review: PlanReview;
   project: string;
@@ -135,6 +137,8 @@ export function PlanReviewModal({
   onClose(): void;
   host?: Document;
   onUpdated(next: PlanReview): void;
+  onGenerateWorkflow?(review: PlanReview): void;
+  canGenerateWorkflow?: boolean;
 }) {
   const draftKey = JSON.stringify([project, contextId, sessionId, review.id]);
   const previousDraft = reviewDrafts.get(draftKey);
@@ -361,6 +365,17 @@ export function PlanReviewModal({
                 {counts.commentCount} anotação(ões)
               </span>
       </span>} actions={<div className="ui-actions plan-review-header-actions">
+            {onGenerateWorkflow && (
+              <button
+                type="button"
+                className="context-action"
+                disabled={busy || !canGenerateWorkflow}
+                onClick={() => onGenerateWorkflow(review)}
+                title={canGenerateWorkflow ? 'Gerar um rascunho de workflow editável a partir deste plano' : 'Instale ao menos um CLI compatível para gerar workflows'}
+              >
+                <GitFork size={14} /> Gerar workflow
+              </button>
+            )}
             {(review.openspecChange || hasMultipleSpecs) && (
               <button
                 type="button"

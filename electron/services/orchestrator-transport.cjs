@@ -14,6 +14,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
   cronActions, onPlanReviewReady, loadModels = undefined, chatProviders = { [driver.id]: driver },
   listChatChildren = undefined, getLimits = () => [], saveTaskUsage = undefined, prepareWorkflowPrompt = undefined,
+  resolveProviderInvocation = undefined,
   persistHandoff = async () => {}, checkpoints = undefined,
   cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
   const events = new EventEmitter();
@@ -188,8 +189,33 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     });
   }
 
+  async function resolveStepProvider(step) {
+    const preferred = step?.preferredProvider;
+    if (!preferred || preferred === driver.id) {
+      return { driver, command, prefix, crossProvider: false };
+    }
+    const resolved = typeof resolveProviderInvocation === 'function'
+      ? await resolveProviderInvocation(preferred).catch(() => null)
+      : null;
+    if (resolved?.driver && resolved?.command) {
+      return {
+        driver: resolved.driver,
+        command: resolved.command,
+        prefix: resolved.prefix ?? [],
+        crossProvider: resolved.driver.id !== driver.id,
+      };
+    }
+    const preferredName = chatProviders?.[preferred]?.displayName || preferred;
+    activity('notice', `Provedor preferido "${preferredName}" indisponível para "${step.name}". Executando com ${driver.displayName} (fallback).`);
+    return { driver, command, prefix, crossProvider: false, fallbackFrom: preferred };
+  }
+
   async function runWorkflowChild(run, step, settings, signal) {
-    const options = await childSettings(driver, settings, step.models?.[driver.id], lightweightRole(step.routingTask ?? step.name));
+    const stepProvider = await resolveStepProvider(step);
+    const { driver: stepDriver, command: stepCommand, prefix: stepPrefix, crossProvider, fallbackFrom } = stepProvider;
+    const inherited = crossProvider ? {} : settings;
+    const limits = crossProvider ? [] : getLimits();
+    const options = await childSettings(stepDriver, inherited, step.models?.[stepDriver.id], lightweightRole(step.routingTask ?? step.name), limits);
     const input = workflowInput(run, step);
     const { images } = input;
     const prompt = [subagentScopePrompt(step.subagentScope), input.prompt].filter(Boolean).join('\n\n');
@@ -200,9 +226,9 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       const start = (cwdOverride) => {
         if (closing || interrupted) throw new Error('Execução interrompida.');
         const effectiveCwd = cwdOverride || cwd;
-        const args = configuredArgs(driver.getPromptArgs(prompt, driver.id === 'claude' ? randomUUID() : undefined), driver.id, options);
-        const adapter = approvalAdapter(driver.id, { args, cwd: effectiveCwd, configuration: options, prompt, images });
-        child = startWorker(command, [...prefix, ...adapter.args], effectiveCwd, driver, adapter, commandApprovals, undefined, () => autonomous);
+        const args = configuredArgs(stepDriver.getPromptArgs(prompt, stepDriver.id === 'claude' ? randomUUID() : undefined), stepDriver.id, options);
+        const adapter = approvalAdapter(stepDriver.id, { args, cwd: effectiveCwd, configuration: options, prompt, images });
+        child = startWorker(stepCommand, [...stepPrefix, ...(adapter?.args ?? args)], effectiveCwd, stepDriver, adapter, commandApprovals, undefined, () => autonomous);
         const rawOnUsage = child.onUsage;
         const pendingUsage = [];
         let usageSubscribed = false;
@@ -222,12 +248,18 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         done = new Promise(resolve => child.onExit(result => {
           preUsageSub.dispose();
           pendingUsage.length = 0;
-          resolve({ step, result, interrupted: closing || interrupted });
+          resolve({
+            step,
+            result,
+            interrupted: closing || interrupted,
+            provider: stepDriver.id,
+            ...(fallbackFrom ? { fallbackFrom } : {}),
+          });
         }));
         return child;
       };
       const launched = launchWorkflowChild ? await launchWorkflowChild({ name: `${run.name} · ${step.name}`, message: run.message,
-        driver: driver.id, options, taskId: run.id, step: step.id, iteration: run.iteration, role: lightweightRole(step.routingTask ?? step.name),
+        driver: stepDriver.id, options, taskId: run.id, step: step.id, iteration: run.iteration, role: lightweightRole(step.routingTask ?? step.name),
         scope: step.subagentScope, signal, onWait: () => workflowNotice(run, `${step.name} aguarda vaga ou liberação do escopo`),
         isolateWorktree: Boolean(step.isolateWorktree), start }) : undefined;
       if (!launchWorkflowChild) start();
@@ -240,7 +272,13 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       return outcome;
     } catch (error) {
       activity('error', `${run.name} · ${step.name} · ${error.message}`);
-      return { step, result: { exitCode: 125, report: '' }, interrupted: closing || interrupted };
+      return {
+        step,
+        result: { exitCode: 125, report: '' },
+        interrupted: closing || interrupted,
+        provider: stepDriver.id,
+        ...(fallbackFrom ? { fallbackFrom } : {}),
+      };
     } finally {
       children.delete(child);
       events.emit('state');
@@ -296,6 +334,8 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           });
         }
       };
+      /** @type {{ driver: any, command: string, prefix: string[], crossProvider: boolean, fallbackFrom?: string }} */
+      let stepProvider = { driver, command, prefix, crossProvider: false };
       try {
         if (workflowControl === 'cancel') {
           workflowCancelRequested = false;
@@ -332,9 +372,19 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           }
           continue;
         }
-        const settings = change?.configuration ?? configuration;
         const target = change?.target;
-        const turnDriver = target?.driver ?? driver;
+        const workflowStepForProvider = !change && activeWorkflow && (!batch || mainStep)
+          ? (mainStep ?? activeWorkflow.steps.find(step => step.id === activeWorkflow.stepId))
+          : undefined;
+        stepProvider = workflowStepForProvider
+          ? await resolveStepProvider(workflowStepForProvider)
+          : { driver, command, prefix, crossProvider: false };
+        const isCrossProviderTurn = Boolean(!change && workflowStepForProvider && stepProvider.crossProvider);
+        const settings = change?.configuration
+          ?? (isCrossProviderTurn ? (workflowStepForProvider.models?.[stepProvider.driver.id] ?? {}) : configuration);
+        const turnDriver = change ? (target?.driver ?? driver) : stepProvider.driver;
+        const turnCommand = change ? (target?.command ?? command) : stepProvider.command;
+        const turnPrefix = change ? (target?.prefix ?? prefix) : stepProvider.prefix;
         if (change && !target && (settings.model === configuration.model || (driver.id === 'antigravity' && !nativeId))) {
           if (settings.model !== configuration.model || settings.effort !== configuration.effort) {
             await change.save(settings, nativeId);
@@ -364,7 +414,10 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         const workflowStep = mainStep || activeWorkflow?.steps.find(step => step.id === activeWorkflow.stepId);
         const canRefresh = workflowStep?.contextTask && !activeWorkflow.pendingRevisionPrompt && prepareWorkflowPrompt;
         const prepared = preparePrompt ? await preparePrompt() : canRefresh
-          ? await prepareWorkflowPrompt(workflowInput(activeWorkflow, { ...workflowStep, prompt: workflowStep.contextTask }).prompt)
+          ? await prepareWorkflowPrompt(
+              workflowInput(activeWorkflow, { ...workflowStep, prompt: workflowStep.contextTask }).prompt,
+              { isolated: isCrossProviderTurn },
+            )
           : undefined;
         const { prompt: queuedPrompt, images } = change && (target || turnDriver.id !== 'antigravity') ? await change.prepare()
           : mainStep ? workflowInput(activeWorkflow, mainStep) : input;
@@ -373,7 +426,24 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           throw new Error('Reduza o tamanho da mensagem, das skills ou do AGENTS.md para continuar.');
         }
         if (activeWorkflow) {
-          await checkpoint({ ...activeWorkflow, status: 'running', uncertain: true, pendingRevisionPrompt: undefined });
+          const runningStepStates = workflowStepForProvider
+            ? {
+                ...(activeWorkflow.stepStates ?? {}),
+                [workflowStepForProvider.id]: {
+                  ...(activeWorkflow.stepStates?.[workflowStepForProvider.id] ?? {}),
+                  provider: stepProvider.driver.id,
+                  ...(stepProvider.fallbackFrom ? { fallbackFrom: stepProvider.fallbackFrom } : {}),
+                },
+              }
+            : activeWorkflow.stepStates;
+          activeWorkflow = {
+            ...activeWorkflow,
+            ...(runningStepStates ? { stepStates: runningStepStates } : {}),
+            status: 'running',
+            uncertain: true,
+            pendingRevisionPrompt: undefined,
+          };
+          await checkpoint(activeWorkflow);
         }
         if (closing || interrupted) {
           if (activeWorkflow) await checkpoint({ ...activeWorkflow, status: 'interrupted' });
@@ -409,8 +479,8 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           childResults = batch.filter(step => step.execution === 'subagent').map(step => runWorkflowChild(activeWorkflow, step, settings, turnAbort.signal));
         }
         if (!batch || mainStep) {
-          const resumeId = change ? undefined : nativeId;
-          const freshId = change && turnDriver.id === 'claude' ? randomUUID() : newIdentity;
+          const resumeId = change || isCrossProviderTurn ? undefined : nativeId;
+          const freshId = (change || isCrossProviderTurn) && turnDriver.id === 'claude' ? randomUUID() : newIdentity;
           const args = resumeId
             ? turnDriver.getResumeArgs({ nativeId: resumeId, background: true, prompt })
             : turnDriver.getPromptArgs(prompt, freshId);
@@ -564,30 +634,42 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           const recorded = usage.total;
           const recordedUsage = usage;
           const baseByProvider = usage.byProvider ?? (recorded !== undefined ? { [driver.id]: recorded } : undefined);
-          const previousNativeTotal = change ? undefined : usage.nativeTotal;
-          const previousNativeBreakdown = change ? undefined : usage.nativeBreakdown;
+          const previousNativeTotal = change || isCrossProviderTurn ? undefined : usage.nativeTotal;
+          const previousNativeBreakdown = change || isCrossProviderTurn ? undefined : usage.nativeBreakdown;
           const providerArgs = adapter?.args ?? configured;
           const workerArgs = chatMcp && !antigravity ? chatMcp.args(turnDriver.id, providerArgs) : providerArgs;
-          worker = startWorker(target?.command ?? command, [...(target?.prefix ?? prefix), ...workerArgs],
+          worker = startWorker(turnCommand, [...turnPrefix, ...workerArgs],
             cwd, turnDriver, adapter, commandApprovals,
             { resumed: Boolean(resumeId), nativeTotal: previousNativeTotal, nativeBreakdown: previousNativeBreakdown }, () => !target && autonomous);
           dispatched = true;
           if (!change) {
-            usage = { ...conversationTokenTotals(recordedUsage, undefined, undefined), total: recorded, nativeTotal: previousNativeTotal, nativeBreakdown: previousNativeBreakdown,
-              ...(baseByProvider ? { byProvider: baseByProvider } : {}) };
+            usage = {
+              ...conversationTokenTotals(recordedUsage, undefined, undefined),
+              total: recorded,
+              nativeTotal: isCrossProviderTurn ? recordedUsage.nativeTotal : previousNativeTotal,
+              nativeBreakdown: isCrossProviderTurn ? recordedUsage.nativeBreakdown : previousNativeBreakdown,
+              ...(baseByProvider ? { byProvider: baseByProvider } : {}),
+            };
             events.emit('usage', usage);
           }
           let measured = /** @type {any} */ (undefined);
           worker.onUsage(({ current, nativeTotal, breakdown, nativeBreakdown }) => {
             const byProvider = current === undefined ? baseByProvider : accumulateProviderUsage(baseByProvider, turnDriver.id, current);
-            measured = { ...conversationTokenTotals(recordedUsage, current, breakdown), current, nativeTotal, breakdown, nativeBreakdown, total: current === undefined ? recorded : (recorded ?? 0) + current,
-              ...(byProvider ? { byProvider } : {}) };
+            measured = {
+              ...conversationTokenTotals(recordedUsage, current, breakdown),
+              current,
+              nativeTotal: isCrossProviderTurn ? recordedUsage.nativeTotal : nativeTotal,
+              breakdown,
+              nativeBreakdown: isCrossProviderTurn ? recordedUsage.nativeBreakdown : nativeBreakdown,
+              total: current === undefined ? recorded : (recorded ?? 0) + current,
+              ...(byProvider ? { byProvider } : {}),
+            };
             if (!change) {
               usage = measured;
               events.emit('usage', usage);
             }
           });
-          worker.onLimits((windows, replace) => { if (!target) events.emit('limits', windows, replace); });
+          worker.onLimits((windows, replace) => { if (!target && !isCrossProviderTurn) events.emit('limits', windows, replace); });
           events.emit('data', '\r\n' + (change ? '[Transferindo contexto para a nova sessão]' : (label || '[Repasse]')) + '\r\n');
           if (activeWorkflow && !batch) {
             if (turn.initial && (message || images?.length)) {
@@ -617,13 +699,14 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           worker.onIdentity(id => {
             if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return;
             if (change) { candidateId = id; return; }
+            if (isCrossProviderTurn) return;
             nativeId = id;
             events.emit('identity', id);
           });
           worker.onModel((model, effort) => {
             const observed = reportedModel(model, effort);
             if (change) candidateModel = observed;
-            else {
+            else if (!isCrossProviderTurn) {
               effective = { model: observed.model ?? effective.model, effort: observed.effort ?? effective.effort };
               events.emit('state');
             }
@@ -637,10 +720,11 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             clearTimeout(timeout);
           }
           if (saveTaskUsage) await recordTask({ id: activeWorkflow?.id ?? turn.id, kind: 'turn', role: handoff ? 'handoff' : change ? 'transfer' : 'orchestrator',
-            provider: turnDriver.id, step: mainStep?.id ?? activeWorkflow?.stepId, iteration: activeWorkflow?.iteration, model: effective.model ?? settings.model,
-            effort: effective.effort ?? settings.effort, total: measured?.current, tokens: measured?.breakdown,
+            provider: turnDriver.id, step: mainStep?.id ?? activeWorkflow?.stepId, iteration: activeWorkflow?.iteration,
+            model: isCrossProviderTurn ? settings.model : (effective.model ?? settings.model),
+            effort: isCrossProviderTurn ? settings.effort : (effective.effort ?? settings.effort), total: measured?.current, tokens: measured?.breakdown,
             exitCode: result.exitCode, interrupted: mainInterrupted });
-          if (prepared && nativeId && result.exitCode === 0 && !mainInterrupted) prepared.commit?.();
+          if (prepared && nativeId && !isCrossProviderTurn && result.exitCode === 0 && !mainInterrupted) prepared.commit?.();
           if (mainStep && result.exitCode === 0 && !mainInterrupted) activity('notice', `${activeWorkflow.name} · ${mainStep.name} · Turno concluído`);
           if (change) {
             if (interrupted || closing) throw new Error('Transferência de contexto interrompida.');
@@ -734,7 +818,17 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
               }
             }
           }
-          if (mainStep) results.unshift({ step: mainStep, result, interrupted: mainInterrupted || (!dispatched && (interrupted || closing)), subagentReports, subagentHold });
+          if (mainStep) {
+            results.unshift({
+              step: mainStep,
+              result,
+              interrupted: mainInterrupted || (!dispatched && (interrupted || closing)),
+              subagentReports,
+              subagentHold,
+              provider: stepProvider.driver.id,
+              ...(stepProvider.fallbackFrom ? { fallbackFrom: stepProvider.fallbackFrom } : {}),
+            });
+          }
           if (workflowCancelRequested) {
             workflowCancelRequested = false;
             workflowStopLoopRequested = false;
@@ -742,7 +836,12 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
             workflowNotice(activeWorkflow, 'Workflow cancelado');
           } else {
             const runForNext = workflowStopLoopRequested ? { ...activeWorkflow, loopStopRequested: true } : activeWorkflow;
-            const next = batch ? nextWorkflowBatch(runForNext, results) : nextWorkflowStep(runForNext, result, interrupted || closing, nativeId);
+            const next = batch
+              ? nextWorkflowBatch(runForNext, results)
+              : nextWorkflowStep(runForNext, result, interrupted || closing, nativeId, {
+                  provider: stepProvider.driver.id,
+                  ...(stepProvider.fallbackFrom ? { fallbackFrom: stepProvider.fallbackFrom } : {}),
+                });
             workflowStopLoopRequested = Boolean(next.loopStopRequested);
             await checkpoint(next);
             if (['completed', 'failed', 'interrupted', 'cancelled'].includes(next.status)) {
