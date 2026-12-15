@@ -48,6 +48,81 @@ if (args.includes('-p')) {
   const report = delegated ? 'Documentação conferida por antigravity'
     : isSubagentEmpty ? ''
     : isMcpHandoff ? 'Repasse de documentação recebido por antigravity' : prompt;
+  if (prompt.includes('Instruções obrigatórias de geração de workflow:')) {
+    fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value: {
+      wfGen: true,
+      provider: 'antigravity',
+      model: args.includes('--model') ? args[args.indexOf('--model') + 1] : undefined,
+      effort: args.includes('--effort') ? args[args.indexOf('--effort') + 1] : undefined,
+      retry: prompt.includes('A tentativa anterior falhou'),
+    } }) + '\n');
+    const completeGen = response => send({ event: 'result', result: { status: 'SUCCESS', response } });
+    const buildResponse = () => {
+      if (prompt.includes('wfgen-mode:invalid-json')) return 'Resposta sem bloco JSON de workflow.';
+      if (prompt.includes('wfgen-mode:always-invalid')) {
+        return '<workflow-json>\n' + JSON.stringify({
+          summary: 'Workflow inválido',
+          workflow: {
+            name: 'Inválido',
+            start: 'etapa-1',
+            steps: [
+              { id: 'etapa-1', name: 'Etapa 1', kind: 'skill', skill: { id: 'skill-que-nao-existe', scope: 'project' }, completionCriteria: ['Critério'], transitions: [{ event: 'completed', target: 'etapa-2' }] },
+              { id: 'etapa-2', name: 'Etapa 2', kind: 'text', text: 'Executar 2', completionCriteria: ['Critério'], transitions: [{ event: 'completed', target: 'etapa-1' }] },
+            ],
+          },
+        }) + '\n</workflow-json>';
+      }
+      if (prompt.includes('wfgen-mode:invalid-then-fix') && !prompt.includes('A tentativa anterior falhou')) {
+        return '<workflow-json>\n' + JSON.stringify({
+          summary: 'Primeira tentativa inválida',
+          workflow: {
+            name: 'Fluxo Retry',
+            start: 'planejar',
+            steps: [
+              { id: 'planejar', name: 'Planejar', kind: 'text', execution: 'orchestrator', subagentScope: { read: ['src'] }, text: 'Analisar', transitions: [{ event: 'completed', target: 'planejar' }] },
+            ],
+          },
+        }) + '\n</workflow-json>';
+      }
+      if (prompt.includes('wfgen-mode:invalid-then-fix')) {
+        return '<workflow-json>\n' + JSON.stringify({
+          summary: 'Workflow corrigido após validação',
+          workflow: {
+            name: 'Fluxo Corrigido',
+            start: 'planejar',
+            steps: [
+              { id: 'planejar', name: 'Planejar', kind: 'text', execution: 'orchestrator', text: 'Analisar requisitos com segurança', completionCriteria: ['Requisitos verificados'], transitions: [{ event: 'completed', target: ':finish' }] },
+            ],
+          },
+        }) + '\n</workflow-json>';
+      }
+      const isOpenSpec = prompt.includes('### Origem (openspec)');
+      const isPlan = prompt.includes('### Origem (plan)');
+      const isRefinement = prompt.includes('### Ajustes solicitados pelo usuário');
+      const namePrefix = isOpenSpec ? 'OpenSpec Flow' : isPlan ? 'Plano Flow' : 'Workflow Gerado';
+      const workflowName = `${namePrefix}${isRefinement ? ' (Ajustado)' : ''} · antigravity`;
+      const stepProvider = prompt.includes('wfgen-cross-provider') ? 'claude' : undefined;
+      return '<workflow-json>\n' + JSON.stringify({
+        summary: 'Fluxo gerado por antigravity',
+        workflow: {
+          name: workflowName,
+          start: 'analisar',
+          steps: [
+            { id: 'analisar', name: 'Analisar escopo', kind: 'text', execution: 'orchestrator', text: 'Mapear impacto.', completionCriteria: ['Impacto mapeado'], transitions: [{ event: 'completed', target: 'implementar', parallel: ['validar'], waitForSubagents: true }] },
+            { id: 'implementar', name: 'Implementar solução', kind: 'text', execution: 'subagent', ...(stepProvider ? { preferredProvider: stepProvider } : {}), subagentScope: { read: ['src'], write: ['src'] }, text: 'Implementar.', completionCriteria: ['Código implementado'], transitions: [{ event: 'completed', target: 'consolidar' }] },
+            { id: 'validar', name: 'Validar testes', kind: 'text', execution: 'subagent', subagentScope: { read: ['tests'], write: ['tests'] }, text: 'Rodar testes.', completionCriteria: ['Testes passando'], transitions: [{ event: 'completed', target: 'consolidar' }] },
+            { id: 'consolidar', name: 'Consolidar entrega', kind: 'text', execution: 'orchestrator', text: isRefinement ? 'Revisar após ajustes.' : 'Revisar entrega.', completionCriteria: ['Entrega revisada'], transitions: [] },
+          ],
+        },
+      }) + '\n</workflow-json>';
+    };
+    if (prompt.includes('wfgen-mode:slow')) {
+      setTimeout(() => completeGen(buildResponse()), 10000);
+      return;
+    }
+    completeGen(buildResponse());
+    return;
+  }
   if (prompt.includes('Instruções obrigatórias do 2º review:')) {
     const complete = response => send({ event: 'result', result: { status: 'SUCCESS', response } });
     if (!prompt.includes('A tentativa anterior não entregou')) {
@@ -165,7 +240,7 @@ if (args.includes('-p')) {
       const workflowAction = text.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
       if (workflowAction) {
         const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
-        record({ workflowAction, resumed, prompt: text, model, effort });
+        record({ workflowAction, resumed, prompt: text, model, effort, isSubagent: text.includes('Papel: subagente') });
         if (workflowAction === 'create-specs') {
           for (const [change, task] of [['api-base', 'Implementar API'], ['novo-painel', 'Implementar painel']]) {
             const directory = path.join(process.cwd(), 'openspec', 'changes', change);

@@ -1,7 +1,7 @@
 import { DisclosureSection, SegmentedControl } from '../../shared/ui/patterns';
 import { LoadingState, ErrorAlert, ProjectRequired } from '../../shared/ui/ui';
 import { useEffect, useState, type ReactNode } from 'react';
-import { ClipboardCheck, FileText, RefreshCw } from 'lucide-react';
+import { ClipboardCheck, FileText, GitFork, RefreshCw } from 'lucide-react';
 
 
 type SpecFile = { name: string; content: string; truncated: boolean };
@@ -32,11 +32,15 @@ export function Specifications({
   emptyContent,
   onReviewChange,
   hasActiveSession,
+  onGenerateWorkflow,
+  canGenerateWorkflow = false,
 }: {
   workspace: string | null;
   emptyContent: ReactNode;
   onReviewChange?: (changeName: string) => void;
   hasActiveSession?: boolean;
+  onGenerateWorkflow?: (changeName: string) => void;
+  canGenerateWorkflow?: boolean;
 }) {
   const [groups, setGroups] = useState<SpecProject[]>();
   const [error, setError] = useState('');
@@ -85,8 +89,8 @@ export function Specifications({
           <summary>
             <span>{change.name}</span>
           </summary>
-          {onReviewChange && <div className="ui-actions" style={{ margin: '8px 0' }}>
-            <button
+          {(onReviewChange || onGenerateWorkflow) && <div className="ui-actions" style={{ margin: '8px 0' }}>
+            {onReviewChange && <button
               type="button"
               className="approval-allow"
               disabled={!hasActiveSession}
@@ -94,7 +98,16 @@ export function Specifications({
               onClick={() => onReviewChange(change.name)}
             >
               <ClipboardCheck size={14}/> Revisar e aprovar cards
-            </button>
+            </button>}
+            {onGenerateWorkflow && <button
+              type="button"
+              className="context-action"
+              disabled={!canGenerateWorkflow}
+              title={canGenerateWorkflow ? 'Gerar um rascunho de workflow editável a partir desta especificação' : 'Instale ao menos um CLI compatível para gerar workflows'}
+              onClick={() => onGenerateWorkflow(change.name)}
+            >
+              <GitFork size={14}/> Gerar workflow
+            </button>}
           </div>}
           <Documents files={change.files}/>
         </details>)}

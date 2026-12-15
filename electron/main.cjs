@@ -26,6 +26,7 @@ const { validateMessageImages } = require('./services/message-images.cjs');
 const { conversationLog } = require('./services/conversation-log.cjs');
 const { tokenSnapshot, conversationTokenTotals, accumulateProviderUsage, claudeUsageLimits, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./services/workflows.cjs');
+const { generateWorkflow } = require('./services/workflow-generator.cjs');
 const { createSessionController } = require('./services/session-controller.cjs');
 const { createCanvasLaunchJournal } = require('./services/canvas-launch.cjs');
 const { createCronScheduler } = require('./services/cron-scheduler.cjs');
@@ -477,13 +478,19 @@ registerContextsIpc(ipcMain, {
   telemetryHistory,
 });
 
-registerWorkflowsIpc(ipcMain, { workflowStore, dialog, getWindow: () => window });
+registerWorkflowsIpc(ipcMain, {
+  workflowStore,
+  dialog,
+  getWindow: () => window,
+  getProject: () => project,
+  generateWorkflow: input => generateWorkflow(input, { registry, resolveProviderInvocation }),
+});
 
-async function runSkillReviewWorker({ driverId, cwd, prompt, configuration = /** @type {any} */ ({}) }) {
+async function resolveProviderInvocation(driverId) {
   const driver = Object.hasOwn(drivers, driverId) ? drivers[driverId] : null;
-  if (!driver) throw new Error('Provedor não encontrado para o 2º review.');
+  if (!driver) return null;
   const binary = await driver.detectBinaryPath().catch(() => null);
-  if (!binary) throw new Error(`${driver.displayName} não está instalado neste ambiente.`);
+  if (!binary) return null;
   let command = binary;
   let prefix = [];
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
@@ -491,7 +498,22 @@ async function runSkillReviewWorker({ driverId, cwd, prompt, configuration = /**
     command = shim.command;
     prefix = shim.commandArgs;
   }
-  return startSkillReviewWorker({ command, prefix, driver, cwd, prompt, configuration });
+  return { driver, command, prefix };
+}
+
+async function runSkillReviewWorker({ driverId, cwd, prompt, configuration = /** @type {any} */ ({}) }) {
+  const driver = Object.hasOwn(drivers, driverId) ? drivers[driverId] : null;
+  if (!driver) throw new Error('Provedor não encontrado para o 2º review.');
+  const resolved = await resolveProviderInvocation(driverId);
+  if (!resolved) throw new Error(`${driver.displayName} não está instalado neste ambiente.`);
+  return startSkillReviewWorker({
+    command: resolved.command,
+    prefix: resolved.prefix,
+    driver: resolved.driver,
+    cwd,
+    prompt,
+    configuration,
+  });
 }
 
 controller = createSessionController({
@@ -991,10 +1013,11 @@ async function startSession(options, directory, contextStorage, restore, workflo
             return executable ? modelCatalog(provider, executable, workingDirectory) : [];
           },
           getLimits: () => record?.limits ?? [],
-          prepareWorkflowPrompt: async task => memory.buildContextPromptWithMeta(
+          resolveProviderInvocation,
+          prepareWorkflowPrompt: async (task, { isolated = false } = {}) => memory.buildContextPromptWithMeta(
             await memory.getContext(contextStorage, contextId, { sessionId: id }), id, task, {
               instructions: await readProjectInstructions(workingDirectory), limit: 16000, chatTools: true,
-              cavemanMode: terminal.state().cavemanMode, syncState: promptSync, handoffs: record.conversation.history(),
+              cavemanMode: terminal.state().cavemanMode, syncState: isolated ? undefined : promptSync, handoffs: record.conversation.history(),
             }),
           workflow, saveWorkflow: run.workflow, saveTaskUsage: run.taskUsage, cavemanMode,
           onPlanReviewReady: ({ run: wfRun, step, report }) => controller.openPlanReview(directory, contextId, id, {

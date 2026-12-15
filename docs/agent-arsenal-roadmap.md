@@ -82,7 +82,7 @@ Os números preservam a prioridade de produto da análise inicial. Impacto e com
 ### Onda 2 — planejar e acompanhar
 
 - [ ] **R03 · Kanban.** Vincular cartões a projeto, contexto, sessão, branch e PR quando houver. Estados sugeridos — backlog, em execução, bloqueado, em revisão e concluído. Aceite — criar e iniciar tarefa, refletir bloqueio por aprovação, reabrir sessão pelo cartão e recuperar o quadro após reinício. Mover cartão não deve iniciar trabalho duplicado.
-- [ ] **R04 · Workflow gerado.** Transformar pedido ou tarefas OpenSpec em etapas editáveis com dependências, skills, escopos, provedor preferido e critérios de conclusão. Aceite — revisar antes de executar, rejeitar referências inválidas e ciclos sem limite, salvar e reabrir no editor atual. Validar execução com um único CLI e com provedores diferentes por etapa. Convergência deve ocorrer uma vez.
+- [x] **R04 · Workflow gerado.** Transformar pedido ou tarefas OpenSpec em etapas editáveis com dependências, skills, escopos, provedor preferido e critérios de conclusão. Aceite — revisar antes de executar, rejeitar referências inválidas e ciclos sem limite, salvar e reabrir no editor atual. Validar execução com um único CLI e com provedores diferentes por etapa. Convergência deve ocorrer uma vez.
 
 ### Onda 3 — isolar, comparar e integrar
 
