@@ -289,7 +289,8 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     await waitFor(() => app.run('Boolean(document.querySelector(".worktree-modal[open] .worktree-card button"))'));
     assert.deepEqual(await app.run(`Array.from(document.querySelectorAll('.worktree-modal .worktree-card .worktree-session-actions'))
       .map(group => Array.from(group.querySelectorAll('button'), button => button.textContent.trim()))
-      .find(actions => actions.includes('Merge'))`), ['Pasta', 'Terminal', 'Merge', 'Rebase', 'PR', 'Remover']);
+      .find(actions => actions.includes('Merge'))`), ['Pasta', 'Terminal', 'Merge', 'Rebase', 'Remover']);
+    assert.equal(await app.run('Boolean(document.querySelector(".worktree-modal .worktree-card .worktree-pr-trigger"))'), true);
     await app.run(`Array.from(document.querySelectorAll('.worktree-modal .worktree-card button'))
       .find(button => button.textContent.trim() === 'Remover').click()`);
     await waitFor(() => app.run('Boolean(document.querySelector(".ui-confirm[open]"))'));

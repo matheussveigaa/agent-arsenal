@@ -670,8 +670,54 @@ export interface TurnCheckpointRestoreResult {
 export type ConversationGit = {
   branch?: string;
   detached?: string;
+  headSha?: string;
+  upstream?: string;
+  ahead?: number;
+  behind?: number;
   pullRequests?: { number: number; url: string }[];
+} & Partial<GithubPrSummary>;
+
+export type GithubAccessState = 'ok' | 'gh_missing' | 'unauthenticated' | 'forbidden' |
+  'not_found_or_private' | 'rate_limited' | 'network_error' | 'not_github_repo' | 'detached_head';
+export type GithubCiState = 'passing' | 'pending' | 'failing' | 'neutral' | 'none' | 'access_error' | 'unavailable';
+export type GithubPull = { repository: string; number: number; title: string; url: string;
+  headSha?: string; headBranch: string; headRepository?: string; baseBranch: string };
+export type GithubPrSummary = {
+  accessState: GithubAccessState;
+  accessMessage?: string;
+  repository?: string;
+  source?: string;
+  baseBranch?: string;
+  headBranch?: string;
+  permissions?: { pull: boolean; push: boolean; archived: boolean };
+  pull?: GithubPull;
+  creationBlock?: string;
+  pushBlock?: string;
+  remoteHeadSha?: string;
+  remoteAhead?: number;
+  remoteBehind?: number;
+  remoteDiverged?: boolean;
+  unpublished?: boolean;
+  needsPush?: boolean;
+  outdated?: boolean;
+  ciState: GithubCiState;
+  checksState: 'ok' | 'access_denied' | 'unavailable';
+  checksAccessError?: string;
+  externalPrAvailable?: boolean;
 };
+export type GithubCheck = { id: string; name: string; status: string;
+  state: 'passing' | 'pending' | 'failing' | 'neutral'; summary?: string; detail?: string; url?: string };
+export type GithubComment = { id: string; kind: 'inline' | 'review' | 'issue'; author: string;
+  body: string; createdAt?: string; url?: string; path?: string; line?: number | null;
+  originalLine?: number | null; threadId?: string; diffHunk?: string; resolved?: boolean };
+export type GithubPrDetails = ConversationGit & GithubPrSummary & {
+  checks: GithubCheck[]; comments: GithubComment[]; commentsAccessError?: string;
+};
+export type GithubPrCreate = {
+  headSha?: string; branch?: string; repository?: string; source?: string; headBranch?: string; baseBranch?: string;
+  title: string; body: string; push: boolean;
+};
+export type GithubPrCreated = { created: boolean; existing: boolean; pull: GithubPull };
 
 export interface TokenBreakdown {
   input?: number;
@@ -882,6 +928,8 @@ export interface ArsenalApi {
   renameAgent(project: string, context: string, id: string, title: string): Promise<void>;
   readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>;
   readConversationGit(project: string, context: string, id: string, includePulls: boolean): Promise<ConversationGit>;
+  readConversationPrDetails(project: string, context: string, id: string): Promise<GithubPrDetails>;
+  createConversationPr(project: string, context: string, id: string, input: GithubPrCreate): Promise<GithubPrCreated>;
   readConversation(project: string, context: string, id: string, before?: number): Promise<Conversation>;
   listCheckpoints(project: string, context: string, id: string): Promise<TurnCheckpointListResult>;
   previewCheckpoint(project: string, context: string, id: string, checkpointId: string): Promise<TurnCheckpointPreview>;
@@ -944,11 +992,14 @@ export interface ArsenalApi {
   // Git Worktrees
   inspectWorktrees(project: string): Promise<WorktreeInspection>;
   listWorktrees(project: string): Promise<WorktreeInfo[]>;
+  readWorktreePrSummary(project: string, path: string): Promise<ConversationGit & GithubPrSummary>;
+  readWorktreePrDetails(project: string, path: string): Promise<GithubPrDetails>;
+  createWorktreePr(project: string, path: string, input: GithubPrCreate): Promise<GithubPrCreated>;
+  openWorktreePr(project: string, path: string, branch: string, baseBranch?: string, push?: boolean): Promise<{ url: string; pushed: boolean }>;
   saveWorktreeConfig(project: string, config: WorktreeHooksConfig): Promise<WorktreeHooksConfig>;
   openWorktreeFolder(targetPath: string): Promise<void>;
   openWorktreeTerminal(targetPath: string): Promise<void>;
   mergeWorktree(project: string, worktreePath: string, branch: string, targetBranch?: string, mode?: 'merge' | 'rebase'): Promise<{ ok: boolean; mode: string; message: string }>;
-  openWorktreePr(project: string, worktreePath: string, branch: string, baseBranch?: string, push?: boolean): Promise<{ url: string; pushed: boolean }>;
   removeWorktree(project: string, worktreePath: string, branch?: string | null, force?: boolean, deleteBranch?: boolean): Promise<{ ok: boolean }>;
 
   // MCP Visual Manager

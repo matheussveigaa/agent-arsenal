@@ -9,6 +9,7 @@ import TextareaAutosize from 'react-textarea-autosize';
 import { sessionTitle, subagentModelLabel, type AgentSession } from './agents';
 import { ActivityGroup, type ActivityEntry } from './conversation-activity';
 import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
+import { GitHubPrModal } from './github-pr-modal';
 import { applyFileMention, extractFileMentionCandidates, findFileMention, formatCodeFileTarget, segmentFileMentions } from './file-mentions';
 import { useResolvedFileMentions } from './use-resolved-file-mentions';
 import { levelLabels, type HarnessModel, type SessionModel } from './session-models';
@@ -49,6 +50,7 @@ const commands = [
   { name: 'model', label: 'Alterar modelo e esforço' },
   { name: 'status', label: 'Ver o estado da sessão' },
   { name: 'resume', label: 'Retomar uma conversa' },
+  { name: 'pr', label: 'Abrir pull request e verificações do GitHub' },
   { name: 'subagente', label: 'Configurar um subagente' },
   { name: 'cron', label: 'Abrir modal de crons agendadas deste chat' },
   { name: 'skills', label: 'Selecionar skills para a próxima mensagem' },
@@ -61,7 +63,7 @@ const cavemanOptions: { value: CavemanMode; label: string }[] = [
   { value: 'lite', label: 'Caveman: Lite' },
   { value: 'off', label: 'Caveman: Off' },
 ];
-export type ChatPanel = 'model' | 'status' | 'resume';
+export type ChatPanel = 'model' | 'status' | 'resume' | 'pr';
 const sameSkill = (left: ChatSkillRef, right: ChatSkillRef) => left.id === right.id && left.scope === right.scope;
 
 function McpHelp({ provider, project, onOpenMcpManager }: { provider: string; project: string; onOpenMcpManager?: () => void }) {
@@ -549,7 +551,7 @@ function ResumePicker({ sessions, resume, close }: {
   </div>;
 }
 
-export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, host, onOpenSubagent, onOpenWorkflowVisual, onOpenCodeFile, onReviewMessage, onOpenPlanReview, onQuickApprovePlanReview }: {
+export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, host, onOpenSubagent, onOpenWorkflowVisual, onOpenCodeFile, onReviewMessage, onOpenPlanReview, onQuickApprovePlanReview, openPr, onInsertPrDraft, onSendPrFeedback }: {
   session: AgentSession; conversation?: Conversation; error?: string; raw: boolean; showRaw(value: boolean): void;
   panel?: ChatPanel; closePanel(): void; resumable: AgentSession[]; resume(id: string): void;
   recover(id: string): Promise<void>; canRecover: boolean;
@@ -558,6 +560,9 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   onReviewMessage?: (text: string) => void;
   onOpenPlanReview?: () => void;
   onQuickApprovePlanReview?: () => void;
+  openPr(): void;
+  onInsertPrDraft?(text: string): void;
+  onSendPrFeedback?(text: string): Promise<void>;
 }) {
   const [following, setFollowing] = useState(true);
   const [responding, setResponding] = useState<string>();
@@ -679,7 +684,9 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       />
     )}
     {!raw && <ConversationUsage session={session} usage={conversation?.usage} limits={conversation?.limits}
-      running={conversation?.running ?? false} host={host} onOpenSubagent={onOpenSubagent}/>}
+      running={conversation?.running ?? false} host={host} onOpenSubagent={onOpenSubagent}
+      prOpen={panel === 'pr'} openPr={openPr} closePr={closePanel}
+      onInsertPrDraft={onInsertPrDraft} onSendPrFeedback={onSendPrFeedback}/>}
     {raw && requests}
     {!raw && (olderCursor !== undefined || historyPage) && <nav className="conversation-navigation" aria-label="Navegar pelo histórico">
       {olderCursor !== undefined && <button type="button" className="context-action" disabled={loadingHistory}
@@ -771,6 +778,17 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       </div>
       {!hasComposer && <ConversationModel key={session.driver} session={session} conversation={conversation} openPanel={panel === 'model'} closePanel={closePanel}/>}
     </div>
+    {raw && panel === 'pr' && (
+      <GitHubPrModal
+        key={session.id}
+        target={{ project: session.project, contextId: session.contextId, id: session.id }}
+        host={host}
+        onClose={closePanel}
+        onRefreshSummary={() => {}}
+        onInsertDraft={onInsertPrDraft}
+        onSendToSession={onSendPrFeedback}
+      />
+    )}
     {restoreTarget && (
       <RestoreCheckpointModal
         project={session.project}

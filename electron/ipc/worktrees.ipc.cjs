@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const worktrees = require('../services/worktrees.cjs');
+const { githubPr } = require('../services/github-pr.cjs');
 const memory = require('../services/contexts.cjs');
 
 function registerWorktreesIpc(ipcMain, deps) {
@@ -79,6 +80,19 @@ function registerWorktreesIpc(ipcMain, deps) {
     return worktrees.saveWorktreeConfig(projectDir, config);
   });
 
+  ipcMain.handle('worktree:pr-summary', async (_, expected, targetPath) =>
+    githubPr.readSummary(await worktrees.registeredWorktreePath(resolveProject(expected), targetPath)));
+  ipcMain.handle('worktree:pr-details', async (_, expected, targetPath) =>
+    githubPr.readDetails(await worktrees.registeredWorktreePath(resolveProject(expected), targetPath)));
+  ipcMain.handle('worktree:pr-create', async (_, expected, targetPath, input) =>
+    githubPr.create(await worktrees.registeredWorktreePath(resolveProject(expected), targetPath), input));
+
+  ipcMain.handle('worktree:open-pr', async (_, expected, worktreePath, branch, baseBranch, push) => {
+    const result = await worktrees.prepareWorktreePr({ projectDir: resolveProject(expected), worktreePath, branch, baseBranch, push });
+    await shell.openExternal(result.url);
+    return result;
+  });
+
   ipcMain.handle('worktree:open-folder', async (_, targetPath) => {
     if (typeof targetPath !== 'string' || !fs.existsSync(targetPath)) {
       throw new Error('A pasta da worktree não existe.');
@@ -95,13 +109,6 @@ function registerWorktreesIpc(ipcMain, deps) {
     const projectDir = resolveProject(expected);
     const result = await worktrees.mergeWorktree({ projectDir, worktreePath, branch, targetBranch, mode });
     contextChanged();
-    return result;
-  });
-
-  ipcMain.handle('worktree:open-pr', async (_, expected, worktreePath, branch, baseBranch, push = true) => {
-    const projectDir = resolveProject(expected);
-    const result = await worktrees.prepareWorktreePr({ projectDir, worktreePath, branch, baseBranch, push });
-    if (result.url) await shell.openExternal(result.url);
     return result;
   });
 

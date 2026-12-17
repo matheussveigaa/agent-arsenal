@@ -184,6 +184,8 @@
 .conversation-git svg { flex: none; }
 .conversation-git strong { overflow-wrap: anywhere; min-width: 0; }
 .conversation-git a { color: var(--text-secondary); text-decoration: underline; white-space: nowrap; }
+.conversation-git .conversation-pr-trigger { min-height: 24px; padding: 2px 6px; font-size: inherit; }
+.conversation-pr-warning { color: var(--text-secondary); overflow-wrap: anywhere; }
 .conversation-token-counts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .conversation-token-counts > span { white-space: nowrap; }
 .conversation-token-trigger {
