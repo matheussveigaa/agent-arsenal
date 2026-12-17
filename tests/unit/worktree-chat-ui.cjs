@@ -6,19 +6,24 @@ const { renderToStaticMarkup } = require('react-dom/server');
 const ts = require('typescript');
 
 function loadWorktreeBar() {
+  const originalTs = require.extensions['.ts'];
   const originalTsx = require.extensions['.tsx'];
   const originalCss = require.extensions['.css'];
-  require.extensions['.tsx'] = (module, filename) => {
+  const transpile = (module, filename) => {
     const { outputText } = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
       compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
       fileName: filename,
     });
     module._compile(outputText, filename);
   };
+  require.extensions['.ts'] = transpile;
+  require.extensions['.tsx'] = transpile;
   require.extensions['.css'] = () => {};
   try {
     return require('../../src/features/worktrees/worktrees.tsx').SessionWorktreeBar;
   } finally {
+    if (originalTs) require.extensions['.ts'] = originalTs;
+    else delete require.extensions['.ts'];
     if (originalTsx) require.extensions['.tsx'] = originalTsx;
     else delete require.extensions['.tsx'];
     if (originalCss) require.extensions['.css'] = originalCss;
