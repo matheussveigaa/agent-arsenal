@@ -192,6 +192,7 @@ export function AgentCanvas(props: {
   if (!loading) hydrated.current = true;
   const ignoreClick = useRef(false);
   const [saveFailed, setSaveFailed] = useState(false);
+  const saveFailedRef = useRef(false);
   const [layout, setLayout] = useState(() => prepareCanvasNodes(readCanvasLayout(project, context, view), visible, sessions, pinnedShellIds));
   const { camera } = layout;
   const [focusId, setFocusId] = useState<string>();
@@ -383,7 +384,12 @@ export function AgentCanvas(props: {
   useLayoutEffect(() => {
     if (revisionLayout.current && revisionLayout.current !== layout) return;
     revisionLayout.current = undefined;
-    if (hydrated.current && !drag.current) setSaveFailed(!writeCanvasLayout(project, context, view, layout));
+    if (!hydrated.current || drag.current) return;
+    const failed = !writeCanvasLayout(project, context, view, layout);
+    if (failed !== saveFailedRef.current) {
+      saveFailedRef.current = failed;
+      setSaveFailed(failed);
+    }
   }, [project, context, view, loading, layout]);
 
   useEffect(() => {
