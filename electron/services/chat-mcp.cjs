@@ -39,19 +39,74 @@ const baseTools = [
   },
   {
     name: 'list_subagents',
-    description: 'Consulta os subagentes vinculados a este chat e seus estados. Use id para consultar um subagente específico ou offset para consultar lançamentos mais antigos.',
-    inputSchema: schema([field('id', 'string', { minLength: 1, maxLength: 100 }),
-      field('offset', 'integer', { minimum: 0 })], []),
+    description: 'Consulta os subagentes vinculados a este chat, seus estados, motivos de fila/bloqueio e ocupação global do agendador. Use id para consultar um subagente específico, status para filtrar ou offset para paginação.',
+    inputSchema: schema([
+      field('id', 'string', { minLength: 1, maxLength: 100 }),
+      field('status', 'string', { enum: ['all', 'active', 'queued', 'running', 'waiting_approval', 'completed', 'failed', 'interrupted'] }),
+      field('offset', 'integer', { minimum: 0 }),
+    ], []),
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'read_subagent',
+    description: 'Lê os detalhes completos, diagnóstico de fila/escopo e o relatório/saída (paginado) de um subagente vinculado a este chat.',
+    inputSchema: schema([
+      field('id', 'string', { minLength: 1, maxLength: 100 }),
+      field('offset', 'integer', { minimum: 0 }),
+      field('limit', 'integer', { minimum: 200, maximum: 12000 }),
+    ], ['id']),
     annotations: { readOnlyHint: true },
   },
   {
     name: 'launch_subagent',
-    description: 'Inicia ou coloca na fila um subagente vinculado a este chat e na mesma pasta. O campo opcional provider seleciona um provedor de list_subagent_providers. Use model e effort de list_subagent_models para o mesmo provedor. Declare em scope os caminhos de leitura e escrita. Use explore para busca e leitura, test para executar testes e general para as demais tarefas. Consulte list_subagents para acompanhar. O repasse chegará ao chat quando terminar.',
-    inputSchema: schema([field('task', 'string', { minLength: 1, maxLength: 10000 }), field('role', 'string', { enum: ['explore', 'test', 'general'] }),
+    description: 'Inicia ou coloca na fila um subagente vinculado a este chat. O campo opcional provider seleciona um provedor de list_subagent_providers. Use model e effort de list_subagent_models para o mesmo provedor. Declare em scope os caminhos de leitura e escrita (ou use isolateWorktree: true para isolar em git worktree sem conflito de escopo). Use explore para busca e leitura, test para executar testes e general para as demais tarefas. Consulte list_subagents ou read_subagent para acompanhar. O repasse chegará ao chat quando terminar.',
+    inputSchema: schema([
+      field('task', 'string', { minLength: 1, maxLength: 10000 }),
+      field('role', 'string', { enum: ['explore', 'test', 'general'] }),
       providerField,
-      field('model', 'string', { minLength: 1, maxLength: 160 }), field('effort', 'string', { minLength: 1, maxLength: 12 }),
-      field('scope', 'object', schema(['read', 'write'].map(key => field(key, 'array', { items: { type: 'string', maxLength: 240 }, maxItems: 32 })), []))], ['task']),
+      field('model', 'string', { minLength: 1, maxLength: 160 }),
+      field('effort', 'string', { minLength: 1, maxLength: 12 }),
+      field('isolateWorktree', 'boolean'),
+      field('scope', 'object', schema(['read', 'write'].map(key => field(key, 'array', { items: { type: 'string', maxLength: 240 }, maxItems: 32 })), [])),
+    ], ['task']),
     annotations: { destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: 'cancel_subagent',
+    description: 'Interrompe um subagente em execução ou remove da fila um subagente aguardando vaga/escopo vinculado a este chat, liberando imediatamente sua vaga e escopo.',
+    inputSchema: schema([
+      field('id', 'string', { minLength: 1, maxLength: 100 }),
+      field('reason', 'string', { minLength: 1, maxLength: 500 }),
+    ], ['id']),
+    annotations: { destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: 'resume_subagent',
+    description: 'Retoma um subagente falho ou interrompido vinculado a este chat, preservando contexto/escopo e aceitando uma instrução adicional opcional.',
+    inputSchema: schema([
+      field('id', 'string', { minLength: 1, maxLength: 100 }),
+      field('prompt', 'string', { minLength: 1, maxLength: 6000 }),
+    ], ['id']),
+    annotations: { destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: 'list_sessions',
+    description: 'Lista as sessões do contexto atual (orquestradores e subagentes), indicando status, provedor, vínculo e worktree.',
+    inputSchema: schema([
+      field('includeArchived', 'boolean'),
+    ], []),
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'close_session',
+    description: 'Encerra uma sessão ativa do contexto atual (subagente vinculado ou outra sessão do contexto, sem excluir histórico salvo). Para encerrar o próprio orquestrador, informe self: true (sempre exige aprovação).',
+    inputSchema: schema([
+      field('id', 'string', { minLength: 1, maxLength: 100 }),
+      field('reason', 'string', { minLength: 1, maxLength: 500 }),
+      field('hide', 'boolean'),
+      field('self', 'boolean'),
+    ], ['id']),
+    annotations: { destructiveHint: true, openWorldHint: false },
   },
 ];
 const cronTools = [
@@ -117,17 +172,48 @@ async function callTool({ name, arguments: rawArgs = {} }, actions, signal, acti
   if (name === 'list_subagent_models' && actions.models && validProvider) {
     return data(await actions.models(args.provider?.trim()));
   }
+  const validId = value => typeof value === 'string' && value.trim() && value.length <= 100 && !value.includes('\0');
   if (name === 'list_subagents' && actions.subagents
-    && (args.id === undefined || (typeof args.id === 'string' && args.id.trim() && args.id.length <= 100))
+    && (args.id === undefined || validId(args.id))
+    && (args.status === undefined || ['all', 'active', 'queued', 'running', 'waiting_approval', 'completed', 'failed', 'interrupted'].includes(args.status))
     && (args.offset === undefined || (Number.isSafeInteger(args.offset) && args.offset >= 0))) {
-    return actions.subagents(args.id?.trim(), args.offset ?? 0);
+    return actions.subagents(args.id?.trim(), args.offset ?? 0, args.status ?? 'all');
+  }
+  if (name === 'read_subagent' && actions.readSubagent && validId(args.id)
+    && (args.offset === undefined || (Number.isSafeInteger(args.offset) && args.offset >= 0))
+    && (args.limit === undefined || (Number.isSafeInteger(args.limit) && args.limit >= 200 && args.limit <= 12000))) {
+    return actions.readSubagent(args.id.trim(), { offset: args.offset ?? 0, limit: args.limit ?? 4000 });
   }
   if (name === 'launch_subagent' && validProvider && typeof args.task === 'string' && args.task.trim() && args.task.length <= 10000
-    && !args.task.includes('\0') && (args.role === undefined || ['explore', 'test', 'general'].includes(args.role))) {
+    && !args.task.includes('\0') && (args.role === undefined || ['explore', 'test', 'general'].includes(args.role))
+    && (args.isolateWorktree === undefined || typeof args.isolateWorktree === 'boolean')) {
     let scope;
     try { scope = normalizeSubagentScope(args.scope); }
     catch (error) { return text(error.message, true); }
-    return actions.launch(args.task.trim(), signal, args.role, scope, { model: args.model, effort: args.effort }, args.provider?.trim());
+    return actions.launch(args.task.trim(), signal, args.role, scope,
+      { model: args.model, effort: args.effort, isolateWorktree: args.isolateWorktree === true }, args.provider?.trim());
+  }
+  if (name === 'cancel_subagent' && actions.cancelSubagent && validId(args.id)
+    && (args.reason === undefined || (typeof args.reason === 'string' && args.reason.length <= 500 && !args.reason.includes('\0')))) {
+    return actions.cancelSubagent(args.id.trim(), args.reason?.trim());
+  }
+  if (name === 'resume_subagent' && actions.resumeSubagent && validId(args.id)
+    && (args.prompt === undefined || (typeof args.prompt === 'string' && args.prompt.trim() && args.prompt.length <= 6000 && !args.prompt.includes('\0')))) {
+    return actions.resumeSubagent(args.id.trim(), args.prompt?.trim(), signal);
+  }
+  if (name === 'list_sessions' && actions.listSessions
+    && (args.includeArchived === undefined || typeof args.includeArchived === 'boolean')) {
+    return actions.listSessions({ includeArchived: args.includeArchived === true });
+  }
+  if (name === 'close_session' && actions.closeSession && validId(args.id)
+    && (args.reason === undefined || (typeof args.reason === 'string' && args.reason.length <= 500 && !args.reason.includes('\0')))
+    && (args.hide === undefined || typeof args.hide === 'boolean')
+    && (args.self === undefined || typeof args.self === 'boolean')) {
+    return actions.closeSession(args.id.trim(), {
+      reason: args.reason?.trim(),
+      hide: args.hide !== false,
+      self: args.self === true,
+    }, signal);
   }
   if (actions.cron) {
     if (name === 'schedule_cron' && typeof args.task === 'string' && args.task.trim()
@@ -154,7 +240,12 @@ async function openChatMcp(name, actions) {
   const activeTools = (actions.cron ? [...baseTools, ...cronTools] : baseTools)
     .filter(tool => tool.name !== 'list_subagent_providers' || actions.providers)
     .filter(tool => tool.name !== 'list_subagent_models' || actions.models)
-    .filter(tool => tool.name !== 'list_subagents' || actions.subagents);
+    .filter(tool => tool.name !== 'list_subagents' || actions.subagents)
+    .filter(tool => tool.name !== 'read_subagent' || actions.readSubagent)
+    .filter(tool => tool.name !== 'cancel_subagent' || actions.cancelSubagent)
+    .filter(tool => tool.name !== 'resume_subagent' || actions.resumeSubagent)
+    .filter(tool => tool.name !== 'list_sessions' || actions.listSessions)
+    .filter(tool => tool.name !== 'close_session' || actions.closeSession);
   const path = '/' + randomUUID();
   let active = 0;
   const server = createServer(async (req, res) => {
@@ -221,7 +312,8 @@ async function openChatMcp(name, actions) {
     args(driver, args) {
       if (driver === 'codex') {
         const serverConfig = `mcp_servers.${name}`;
-        const approvalArgs = activeTools.filter(tool => ['launch_subagent', 'schedule_cron'].includes(tool.name))
+        const approvalTools = new Set(['launch_subagent', 'resume_subagent', 'cancel_subagent', 'close_session', 'schedule_cron', 'pause_cron', 'cancel_cron']);
+        const approvalArgs = activeTools.filter(tool => approvalTools.has(tool.name))
           .flatMap(tool => ['-c', `${serverConfig}.tools.${tool.name}.approval_mode="approve"`]);
         // These operations request approval in the Arsenal chat after the call reaches the local bridge.
         return [...args, '-c', `${serverConfig}.url=${JSON.stringify(url)}`,

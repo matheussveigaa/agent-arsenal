@@ -35,6 +35,10 @@
 }
 .agent-open[aria-pressed=true] { border-color: var(--accent-soft); background: var(--surface-accent); box-shadow: 0 0 0 1px #96c76c26 inset; }
 .agent-open:hover { border-color: var(--border-muted-strong); background: var(--surface-action); }
+.agent-queued-card { border-style: dashed; border-color: var(--status-warning-border); background: var(--bg-elevated); cursor: default; }
+.agent-queued-card:hover { border-color: var(--status-warning-border); background: var(--bg-elevated); }
+.agent-queued-item > svg { color: var(--status-attention); }
+.session-delete:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .agent-session-details { flex: 1 1 140px; min-width: 0; }
 .agent-session-details strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .agent-open small { display: block; font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }

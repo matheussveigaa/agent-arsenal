@@ -6,7 +6,7 @@ import { ArrowDown, ArrowUp, Bot, Check, ChevronDown, ChevronRight, ClipboardChe
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import TextareaAutosize from 'react-textarea-autosize';
-import { sessionTitle, subagentModelLabel, type AgentSession } from './agents';
+import { formatSubagentQueueReason, sessionTitle, subagentModelLabel, type AgentSession } from './agents';
 import { ActivityGroup, type ActivityEntry } from './conversation-activity';
 import { ConversationUsage, type ProviderLimit, type TokenUsage } from './conversation-usage';
 import { applyFileMention, extractFileMentionCandidates, findFileMention, formatCodeFileTarget, segmentFileMentions } from './file-mentions';
@@ -16,7 +16,7 @@ import { levelLabels, type HarnessModel, type SessionModel } from './session-mod
 import type { WorkspaceEntry } from '../code-viewer/code-viewer';
 import imageLimits from '../../../shared/limits.json';
 import providerMetadata from '../../../shared/providers.json';
-import type { CavemanMode, CodeFileTarget, PlanReview, TurnCheckpointSummary } from '../../../shared/ipc';
+import type { CavemanMode, CodeFileTarget, PlanReview, SubagentQueuePendingItem, TurnCheckpointSummary } from '../../../shared/ipc';
 import './orchestrator.css';
 import { RestoreCheckpointModal, type RestoreCheckpointTarget } from './restore-checkpoint-modal';
 import { WorkflowStatus, type Workflow, type WorkflowRun } from '../workflows/workflows';
@@ -796,7 +796,7 @@ function ResumePicker({ sessions, resume, close }: {
   </div>;
 }
 
-export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, host, onOpenSubagent, onOpenWorkflowVisual, onOpenCodeFile, onReviewMessage, onOpenPlanReview, onQuickApprovePlanReview }: {
+export function OrchestratorView({ session, conversation, error, raw, showRaw, panel, closePanel, resumable, resume, recover, canRecover, prepareHandoff, hasComposer, host, onOpenSubagent, onOpenWorkflowVisual, onOpenCodeFile, onReviewMessage, onOpenPlanReview, onQuickApprovePlanReview, queuedSubagents = [], queueLimit, onCancelQueuedSubagent }: {
   session: AgentSession; conversation?: Conversation; error?: string; raw: boolean; showRaw(value: boolean): void;
   panel?: ChatPanel; closePanel(): void; resumable: AgentSession[]; resume(id: string): void;
   recover(id: string): Promise<void>; canRecover: boolean;
@@ -805,6 +805,9 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
   onReviewMessage?: (text: string) => void;
   onOpenPlanReview?: () => void;
   onQuickApprovePlanReview?: () => void;
+  queuedSubagents?: SubagentQueuePendingItem[];
+  queueLimit?: number;
+  onCancelQueuedSubagent?: (id: string) => void;
 }) {
   const [following, setFollowing] = useState(true);
   const [responding, setResponding] = useState<string>();
@@ -1008,6 +1011,15 @@ export function OrchestratorView({ session, conversation, error, raw, showRaw, p
       <span>{session.name} · {sessionPresence} · {queued} na fila · {approvals.length} permissões · {questions.length} perguntas</span>
       <button autoFocus type="button" onClick={closePanel}>Fechar</button>
     </div>}
+    {!!queuedSubagents.length && <DisclosureSection className="conversation-queue conversation-subagent-queue" open summary={'Subagentes aguardando na fila (' + queuedSubagents.length + ')'}>
+      <ul>{queuedSubagents.map(item => {
+        const reason = formatSubagentQueueReason(item, queueLimit);
+        return <li key={item.id ?? item.position}>
+          <span><strong>#{item.position}</strong> · {item.task || 'Subagente'} <small>({reason})</small></span>
+          {item.id && onCancelQueuedSubagent && <button type="button" onClick={() => onCancelQueuedSubagent(item.id!)}>Cancelar da fila</button>}
+        </li>;
+      })}</ul>
+    </DisclosureSection>}
     {!!pendingMessages.length && <DisclosureSection className="conversation-queue" summary={'Mensagens aguardando envio (' + pendingMessages.length + ')'}>
       <ul>{pendingMessages.map(({ id, message, imageCount }) => <li key={id}>
         <span>{message}{imageCount ? ` [${imageCount} ${imageCount === 1 ? 'imagem anexada' : 'imagens anexadas'}]` : ''}</span>

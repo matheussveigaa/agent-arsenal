@@ -13,7 +13,10 @@ const { subagentScopePrompt } = require('./subagent-scheduler.cjs');
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
   cronActions, onPlanReviewReady, loadModels = undefined, chatProviders = { [driver.id]: driver },
-  listChatChildren = undefined, getLimits = () => [], saveTaskUsage = undefined, prepareWorkflowPrompt = undefined,
+  listChatChildren = undefined, readChatChild = undefined, cancelChatChild = undefined, resumeChatChild = undefined,
+  listContextSessions = undefined, closeContextSession = undefined, inspectSubagentQueue = undefined,
+  onQueueDrain = undefined, onAutonomousChange = undefined, notifyQueuedSubagentFailure = undefined,
+  getLimits = () => [], saveTaskUsage = undefined, prepareWorkflowPrompt = undefined,
   resolveProviderInvocation = undefined,
   persistHandoff = async () => {}, checkpoints = undefined,
   cavemanMode: initialCavemanMode = DEFAULT_CAVEMAN_MODE }) {
@@ -48,6 +51,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   const emptyPreview = { drafts: [], tools: [] };
   const mcpName = 'agent_arsenal_' + randomUUID().slice(0, 8);
   const queuedChatChildren = new Map();
+  const queuedControllers = new Map();
   const failedChatChildren = new Map();
   const catalogProbes = new Map();
 
@@ -80,54 +84,154 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     return binary;
   }
 
-  async function listSubagents(id, offset) {
+  function mergeQueueMetadata(entry, queueState) {
+    if (!entry || entry.status !== 'queued' || !queueState?.pending?.length) return entry;
+    const match = queueState.pending.find(item => item.id === entry.id);
+    if (!match) return entry;
+    return {
+      ...entry,
+      queuePosition: match.position,
+      waitReason: match.waitReason,
+      blockedBy: match.blockedBy,
+    };
+  }
+
+  async function listSubagents(id, offset, statusFilter = 'all') {
     const saved = await listChatChildren?.() ?? [];
-    const children = new Map([...failedChatChildren, ...queuedChatChildren]);
-    for (const child of saved) children.set(child.id, child);
+    const queueState = inspectSubagentQueue?.();
+    const byId = new Map([...failedChatChildren, ...queuedChatChildren]);
+    for (const child of saved) byId.set(child.id, child);
+    const scheduler = queueState
+      ? { limit: queueState.limit, activeCount: queueState.activeCount, pendingCount: queueState.pendingCount }
+      : undefined;
     if (id) {
-      const child = children.get(id);
-      return child ? toolData({ subagents: [child] }) : toolText('Subagente não encontrado neste chat.', true);
+      const child = mergeQueueMetadata(byId.get(id), queueState);
+      return child
+        ? toolData({ subagents: [child], ...(scheduler ? { scheduler } : {}) })
+        : toolText('Subagente não encontrado neste chat.', true);
     }
-    const ordered = [...children.values()].sort((a, b) => Number(b.status === 'queued') - Number(a.status === 'queued')
-      || b.startedAt.localeCompare(a.startedAt));
+    let ordered = [...byId.values()]
+      .map(item => mergeQueueMetadata(item, queueState))
+      .sort((a, b) => Number(b.status === 'queued') - Number(a.status === 'queued')
+        || b.startedAt.localeCompare(a.startedAt));
+    if (statusFilter === 'active') {
+      ordered = ordered.filter(item => ['queued', 'running', 'waiting_approval'].includes(item.status));
+    } else if (statusFilter && statusFilter !== 'all') {
+      ordered = ordered.filter(item => item.status === statusFilter);
+    }
     const end = offset + 25;
-    return toolData({ subagents: ordered.slice(offset, end), nextOffset: end < ordered.length ? end : null });
+    return toolData({
+      subagents: ordered.slice(offset, end),
+      nextOffset: end < ordered.length ? end : null,
+      ...(scheduler ? { scheduler } : {}),
+    });
+  }
+
+  async function readSubagent(id, { offset = 0, limit = 4000 } = {}) {
+    const queueState = inspectSubagentQueue?.();
+    const queued = queuedChatChildren.get(id);
+    if (queued) {
+      const enriched = mergeQueueMetadata(queued, queueState);
+      return toolData({
+        ...enriched,
+        report: '',
+        reportLength: 0,
+        nextOffset: null,
+        ...(queueState ? { scheduler: { limit: queueState.limit, activeCount: queueState.activeCount, pendingCount: queueState.pendingCount } } : {}),
+      });
+    }
+    const saved = await readChatChild?.(id, { offset, limit });
+    if (saved) {
+      return toolData({
+        ...saved,
+        ...(queueState ? { scheduler: { limit: queueState.limit, activeCount: queueState.activeCount, pendingCount: queueState.pendingCount } } : {}),
+      });
+    }
+    const failed = failedChatChildren.get(id);
+    if (failed) {
+      return toolData({ ...failed, report: failed.error ?? '', reportLength: (failed.error ?? '').length, nextOffset: null });
+    }
+    return toolText('Subagente não encontrado neste chat.', true);
+  }
+
+  function formatWaitDetail(waitInfo) {
+    if (!waitInfo) return 'aguardando vaga ou liberação do escopo';
+    if (waitInfo.waitReason === 'slot_limit') return `aguardando vaga na fila (posição ${waitInfo.position || 1})`;
+    if (waitInfo.waitReason === 'scope_conflict') {
+      const blockers = (waitInfo.blockedBy ?? []).map(item => item.task || item.id).filter(Boolean).slice(0, 2);
+      return blockers.length
+        ? `aguardando liberação do escopo (${blockers.join(', ')})`
+        : 'aguardando liberação do escopo';
+    }
+    return 'aguardando vaga ou liberação do escopo';
   }
 
   function startChatChild(child, signal, onStarted, canQueue) {
-    const { id, task, driver: provider, configuration: { model, effort }, modelSource, effortSource } = child;
+    const { id, task, driver: provider, configuration: { model, effort }, modelSource, effortSource, scope, isolateWorktree } = child;
     const details = { id, task: task.slice(0, 500), provider, model: model ?? null, effort: effort ?? null,
-      modelSource, effortSource, startedAt: new Date().toISOString() };
+      modelSource, effortSource, ...(scope ? { scope } : {}), ...(isolateWorktree ? { isolateWorktree: true } : {}),
+      startedAt: new Date().toISOString() };
     const queued = { ...details, status: 'queued' };
     const launchAbort = new AbortController();
+    queuedControllers.set(id, launchAbort);
     const cancel = () => launchAbort.abort(signal.reason);
     signal.addEventListener('abort', cancel, { once: true });
     if (signal.aborted) cancel();
     const detach = () => signal.removeEventListener('abort', cancel);
     const describe = (message, info) => toolData(info, `${message} (ID: ${info.id}). ${child.preview}\nO repasse será entregue ao chat quando houver resultado.`);
     let replyQueued;
+    let resolvedSession;
     const waiting = new Promise(resolve => { replyQueued = resolve; });
-    const started = Promise.resolve().then(() => launchChatChild({ ...child, signal: launchAbort.signal, onWait() {
-      queuedChatChildren.set(id, queued);
-      activity('notice', 'Subagente aguardando vaga ou liberação do escopo · ' + task.slice(0, 300));
+    const started = Promise.resolve().then(() => launchChatChild({ ...child, signal: launchAbort.signal, onWait(waitInfo) {
+      const enriched = {
+        ...queued,
+        ...(waitInfo?.position ? { queuePosition: waitInfo.position } : {}),
+        ...(waitInfo?.waitReason ? { waitReason: waitInfo.waitReason } : {}),
+        ...(waitInfo?.blockedBy?.length ? { blockedBy: waitInfo.blockedBy } : {}),
+      };
+      queuedChatChildren.set(id, enriched);
+      activity('notice', `Subagente ${formatWaitDetail(waitInfo)} · ${task.slice(0, 300)}`);
       if (canQueue && !launchAbort.signal.aborted) {
-        replyQueued(describe('Subagente na fila', queued));
+        replyQueued(describe('Subagente na fila', enriched));
       }
     } })).then(session => {
+      resolvedSession = session;
       onStarted(session);
       activity('notice', 'Subagente iniciado · ' + task.slice(0, 300));
       return describe('Subagente iniciado', { ...details, id: session.id, status: 'running' });
     }).catch(error => {
-      if (queuedChatChildren.has(id)) {
-        failedChatChildren.set(id, { ...details, status: launchAbort.signal.aborted ? 'interrupted' : 'failed' });
+      const wasQueued = queuedChatChildren.has(id);
+      const wasCancelled = launchAbort.signal.aborted;
+      if (wasQueued) {
+        failedChatChildren.set(id, { ...details, status: wasCancelled ? 'interrupted' : 'failed', error: error.message });
         if (failedChatChildren.size > 25) failedChatChildren.delete(failedChatChildren.keys().next().value);
-        if (canQueue && !launchAbort.signal.aborted) activity('error', 'Falha ao iniciar subagente da fila. ' + error.message);
+        if (canQueue && !wasCancelled) {
+          activity('error', 'Falha ao iniciar subagente da fila. ' + error.message);
+          notifyQueuedSubagentFailure?.({ id, task, provider, error: error.message });
+        }
       }
       return toolText(error.message, true);
     }).finally(() => {
       detach();
       queuedChatChildren.delete(id);
+      queuedControllers.delete(id);
     });
+    if (canQueue) {
+      // Allow callers (e.g. activeWorkflow waitForSubagents) to track and stop even while queued.
+      onStarted({
+        id,
+        queuedHandle: true,
+        wait: async () => {
+          await started;
+          if (resolvedSession?.wait) return resolvedSession.wait();
+          return { id, task, exitCode: launchAbort.signal.aborted ? 130 : 125, report: '' };
+        },
+        stop: () => {
+          if (resolvedSession?.stop) return resolvedSession.stop();
+          launchAbort.abort(new Error('Subagente cancelado na fila.'));
+        },
+      });
+    }
     return canQueue ? Promise.race([started, waiting]).then(result => {
       detach();
       return result;
@@ -487,7 +591,15 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
           const baseArgs = change && turnDriver.id === 'claude' ? turnDriver.reportOnlyArgs(args) : args;
           const configured = configuredArgs(baseArgs, turnDriver.id, settings);
           if (!change && loadSkills && launchChatChild) {
-            let launching = false;
+            let approvalChain = Promise.resolve();
+            const serializeApproval = (signal, action) => {
+              const run = approvalChain.then(() => {
+                if (signal.aborted || closing || interrupted || !worker) return toolText('O turno foi encerrado.', true);
+                return action();
+              });
+              approvalChain = run.catch(() => {});
+              return run;
+            };
             const launched = new Map();
             const activeStep = activeWorkflow && (mainStep ?? activeWorkflow.steps.find(item => item.id === activeWorkflow.stepId));
             const workflowManaged = Boolean(activeStep?.transitions.some(item => item.waitForSubagents));
@@ -501,6 +613,28 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
               const binary = await availableChatProvider(provider);
               if (!binary) throw new Error(`Nenhuma instalação acessível de ${provider.displayName} foi encontrada.`);
               return binary;
+            };
+            const cancelLocalSubagent = async (childId, reason) => {
+              const pendingController = queuedControllers.get(childId);
+              if (pendingController) {
+                const queuedEntry = queuedChatChildren.get(childId);
+                pendingController.abort(new Error(reason || 'Subagente cancelado na fila via MCP.'));
+                activity('notice', `Subagente removido da fila${reason ? ` (${reason})` : ''} · ${queuedEntry?.task?.slice(0, 200) || childId}`);
+                return toolData({
+                  id: childId,
+                  previousStatus: 'queued',
+                  status: 'interrupted',
+                  cancelledFromQueue: true,
+                  message: `Subagente ${childId} removido da fila.`,
+                });
+              }
+              if (!cancelChatChild) return toolText('Cancelamento de subagente indisponível neste chat.', true);
+              const cancelled = await cancelChatChild(childId, reason);
+              if (!cancelled) return toolText('Subagente não encontrado neste chat.', true);
+              if (!cancelled.alreadyFinished) {
+                activity('notice', `Subagente interrompido${reason ? ` (${reason})` : ''} · ${cancelled.task?.slice(0, 200) || childId}`);
+              }
+              return toolData(cancelled);
             };
             chatMcp = await openChatMcp(mcpName, {
               skills: loadSkills,
@@ -519,14 +653,77 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
                 return { provider: provider.id, models };
               },
               subagents: listSubagents,
+              ...(readChatChild ? { readSubagent } : {}),
+              ...(cancelChatChild ? { cancelSubagent: cancelLocalSubagent } : {}),
+              ...(resumeChatChild ? {
+                async resumeSubagent(childId, extraPrompt, signal) {
+                  return serializeApproval(signal, async () => {
+                    const detail = [
+                      `Subagente: ${childId}`,
+                      extraPrompt ? `Instrução adicional: ${extraPrompt}` : '',
+                    ].filter(Boolean).join('\n');
+                    const allowed = await worker.requestApproval({ title: 'Retomar subagente no Agent Arsenal', detail, cwd }, signal);
+                    if (!allowed || closing || interrupted || signal.aborted) return toolText('Retomada não autorizada.', true);
+                    const resumed = await resumeChatChild(childId, extraPrompt, signal);
+                    activity('notice', `Subagente retomado · ${resumed.task?.slice(0, 200) || resumed.id}`);
+                    return toolData({
+                      id: resumed.id,
+                      provider: resumed.driver,
+                      model: resumed.model ?? null,
+                      effort: resumed.effort ?? null,
+                      status: resumed.status ?? 'running',
+                      message: `Subagente ${resumed.id} retomado.`,
+                    });
+                  });
+                },
+              } : {}),
+              ...(listContextSessions ? {
+                async listSessions(options) {
+                  const items = await listContextSessions(options);
+                  return toolData({ sessions: items });
+                },
+              } : {}),
+              ...(closeContextSession ? {
+                async closeSession(targetId, options, signal) {
+                  if (queuedControllers.has(targetId)) {
+                    return cancelLocalSubagent(targetId, options.reason);
+                  }
+                  const target = await closeContextSession(targetId, { ...options, inspectOnly: true });
+                  if (!target) return toolText('Sessão não encontrada neste contexto.', true);
+                  if (target.isSelf && !options.self) {
+                    return toolText('Para encerrar o próprio orquestrador atual, informe self: true.', true);
+                  }
+                  const needsApproval = target.isSelf || !target.isChildOfCurrent;
+                  if (needsApproval) {
+                    return serializeApproval(signal, async () => {
+                      const detail = [
+                        `Sessão: ${target.title || target.task || target.id} (${target.id})`,
+                        `Tipo: ${target.isSelf ? 'Orquestrador atual' : target.mode === 'background-subagent' ? 'Subagente' : 'Orquestrador/Terminal'}`,
+                        options.reason ? `Motivo: ${options.reason}` : '',
+                      ].filter(Boolean).join('\n');
+                      const allowed = await worker.requestApproval({
+                        title: target.isSelf ? 'Encerrar este orquestrador no Agent Arsenal' : 'Encerrar sessão no Agent Arsenal',
+                        detail,
+                        cwd,
+                      }, signal);
+                      if (!allowed || closing || interrupted || signal.aborted) return toolText('Encerramento de sessão não autorizado.', true);
+                      const closed = await closeContextSession(targetId, options);
+                      activity('notice', `Sessão encerrada · ${target.title || target.id}`);
+                      return toolData(closed);
+                    });
+                  }
+                  const closed = await closeContextSession(targetId, options);
+                  activity('notice', `Sessão encerrada · ${target.title || target.id}`);
+                  return toolData(closed);
+                },
+              } : {}),
               async launch(task, signal, role, scope, requested, providerId) {
                 if (signal.aborted || closing || interrupted || !worker) return toolText('O turno foi encerrado.', true);
                 const provider = resolveProvider(providerId);
                 const launchKey = JSON.stringify([provider.id, task, role, scope, requested]);
                 if (launched.has(launchKey)) return launched.get(launchKey);
-                if (launching) return toolText('Aguarde a solicitação de subagente em andamento.', true);
-                launching = true;
-                try {
+                return serializeApproval(signal, async () => {
+                  if (launched.has(launchKey)) return launched.get(launchKey);
                   const binary = await requireBinary(provider, providerId);
                   const childRole = role ?? lightweightRole(task);
                   const explicit = requested.model !== undefined || requested.effort !== undefined;
@@ -541,28 +738,28 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
                   if (closing || interrupted || signal.aborted || !worker) return toolText('O turno foi encerrado.', true);
                   const modelSource = requested.model !== undefined ? 'escolhido' : 'automático';
                   const effortSource = requested.effort !== undefined ? 'escolhido' : 'automático';
-                  const preview = `Provedor: ${provider.displayName}\nModelo: ${options.model ?? 'padrão do provedor'} (${modelSource})\nEsforço: ${options.effort ?? 'padrão do modelo'} (${effortSource})`;
+                  const preview = `Provedor: ${provider.displayName}\nModelo: ${options.model ?? 'padrão do provedor'} (${modelSource})\nEsforço: ${options.effort ?? 'padrão do modelo'} (${effortSource})${requested.isolateWorktree ? '\nWorktree: isolada' : ''}`;
                   const detail = [preview, task, subagentScopePrompt(scope)].filter(Boolean).join('\n\n');
                   const allowed = await worker.requestApproval({ title: 'Lançar subagente no Agent Arsenal', detail, cwd }, signal);
                   if (!allowed || closing || interrupted || signal.aborted) return toolText('Lançamento não autorizado.', true);
-                  const reply = await startChatChild({ id: randomUUID(), driver: provider.id, task, configuration: options,
-                    workflowManaged, scope, preview, modelSource, effortSource,
+                  const childId = randomUUID();
+                  const reply = await startChatChild({ id: childId, driver: provider.id, task, configuration: options,
+                    workflowManaged, scope, isolateWorktree: Boolean(requested.isolateWorktree), preview, modelSource, effortSource,
                     taskId: activeWorkflow?.id ?? turn.id, role: childRole }, signal, child => {
-                    if (activeWorkflow && child?.wait) launchedSubagents.push({ id: child.id, task, wait: child.wait, stop: child.stop });
-                  }, !activeWorkflow);
+                    if (!activeWorkflow || !child?.wait) return;
+                    const existingIndex = launchedSubagents.findIndex(item => item.id === child.id || item.id === childId);
+                    const entry = { id: child.id, task, wait: child.wait, stop: child.stop };
+                    if (existingIndex >= 0) launchedSubagents[existingIndex] = entry;
+                    else launchedSubagents.push(entry);
+                  }, true);
                   if (!reply.isError) launched.set(launchKey, reply);
                   return reply;
-                } finally {
-                  launching = false;
-                }
+                });
               },
               ...(cronActions ? {
                 cron: {
                   async schedule(args, signal) {
-                    if (signal.aborted || closing || interrupted || !worker) return toolText('O turno foi encerrado.', true);
-                    if (launching) return toolText('Aguarde a solicitação em andamento.', true);
-                    launching = true;
-                    try {
+                    return serializeApproval(signal, async () => {
                       const scheduleSummary = args.scheduleType === 'cron'
                         ? `cron ${args.cronExpression}`
                         : args.scheduleType === 'interval'
@@ -588,9 +785,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
                         nextRunAt: created.nextRunAt,
                         message: `Cron "${created.name}" agendada (${created.scheduleLabel}). Os resultados serão entregues neste chat em repasses separados.`,
                       }));
-                    } finally {
-                      launching = false;
-                    }
+                    });
                   },
                   async list() {
                     const items = await cronActions.list();
@@ -917,6 +1112,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     turnAbort = undefined;
     events.emit('state');
     if (closing) events.emit('exit', { exitCode: 0 });
+    else onQueueDrain?.();
   }
 
   function subscribe(event, callback) {
@@ -1078,6 +1274,15 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
         }
       }
       events.emit('state');
+      onAutonomousChange?.(autonomous);
+      return true;
+    },
+    cancelQueuedSubagent(id, reason) {
+      const controller = queuedControllers.get(id);
+      if (!controller) return false;
+      const queuedEntry = queuedChatChildren.get(id);
+      controller.abort(new Error(reason || 'Subagente cancelado na fila.'));
+      activity('notice', `Subagente removido da fila${reason ? ` (${reason})` : ''} · ${queuedEntry?.task?.slice(0, 200) || id}`);
       return true;
     },
     setCavemanMode(mode) {

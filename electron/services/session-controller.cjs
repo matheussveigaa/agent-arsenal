@@ -236,7 +236,16 @@ function createSessionController(deps) {
         ? await readSessionCheckpoints(storage, contextId, id)
         : undefined;
       if (session.mode === 'background-subagent') {
-        return { ...page, running: !session.exited, queued: 0, ...(planReview !== undefined ? { planReview } : {}) };
+        return {
+          ...page,
+          running: !session.exited,
+          queued: 0,
+          autonomous: Boolean(session.autonomous),
+          approvals: session.pty?.approvals?.() ?? [],
+          questions: session.pty?.questions?.() ?? [],
+          preview: session.pty?.preview?.(),
+          ...(planReview !== undefined ? { planReview } : {}),
+        };
       }
       return {
         ...page,
@@ -634,7 +643,7 @@ function createSessionController(deps) {
         sessions.delete(id);
       }
     }
-    if (project) {
+    if (project && options.hide !== false) {
       await projectStore().setTerminalHidden?.(project, id, true);
     }
     emit({
@@ -672,8 +681,9 @@ function createSessionController(deps) {
   function setAutonomous(expected, contextId, id, enabled) {
     const storage = selectedMemory(expected);
     const session = sessions.get(id);
+    const setter = session?.pty?.setAutonomous ?? session?.setAutonomous;
     if (!session?.conversation || session.contextStorage !== storage || session.contextId !== contextId
-      || session.exited || session.stopping || typeof enabled !== 'boolean' || !session.pty.setAutonomous?.(enabled)) {
+      || session.exited || session.stopping || typeof enabled !== 'boolean' || !setter?.call(session.pty ?? session, enabled)) {
       throw new Error('Esta sessão não está disponível para alterar o modo autônomo.');
     }
   }

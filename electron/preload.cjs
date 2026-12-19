@@ -66,6 +66,8 @@ contextBridge.exposeInMainWorld('arsenal', {
   setCavemanMode: (project, context, id, mode) =>
     ipcRenderer.invoke('session:caveman', project, context, id, mode),
   launch: (options) => ipcRenderer.invoke('session:launch', options),
+  subagentQueue: (parentId) => ipcRenderer.invoke('subagent:queue', parentId),
+  cancelQueuedSubagent: (id, reason) => ipcRenderer.invoke('subagent:cancel-queued', id, reason),
   harnessModels: (project, driver) => ipcRenderer.invoke('harness:models', project, driver),
   changeSessionModel: (project, context, id, options) => ipcRenderer.invoke('session:model', project, context, id, options),
   harnessDiagnostic: driver => ipcRenderer.invoke('harness:diagnostic', driver),

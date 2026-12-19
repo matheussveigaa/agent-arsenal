@@ -35,7 +35,7 @@ import { PlanReviewModal } from '../features/plan-review/plan-review';
 import { SidebarUpdateFooter, UpdateBanner, useUpdater } from '../features/updater/update-banner';
 import { Button, ConfirmDialog, EmptyState, ErrorAlert, Modal, ProjectRequired, SearchField } from '../shared/ui/ui';
 import { SubagentScopeFields } from '../shared/ui/subagent-scope';
-import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, LaunchOptions, PlanReview, ShellProfile, ShellSession, Skill, Snapshot, SubagentScope, WorkflowGenerationPlanInput, WorktreeInspection } from '../../shared/ipc';
+import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, LaunchOptions, PlanReview, ShellProfile, ShellSession, Skill, Snapshot, SubagentQueueState, SubagentScope, WorkflowGenerationPlanInput, WorktreeInspection } from '../../shared/ipc';
 import { isWorkspaceSidebarShortcut, readWorkspaceSidebarHidden, writeWorkspaceSidebarHidden } from './workspace-navigation';
 
 declare global {
@@ -190,10 +190,15 @@ export function App() {
   const [pendingMigration, setPendingMigration] = useState<Session>();
   const [pendingDelete, setPendingDelete] = useState<{ session: Session; host: Document; error?: string }>();
   const [deletedSessions, setDeletedSessions] = useState<Set<string>>(() => new Set());
+  const [subagentQueue, setSubagentQueue] = useState<SubagentQueueState>({ limit: 3, activeCount: 0, pendingCount: 0, active: [], pending: [] });
   useEffect(() => {
     const refresh = () => window.arsenal.snapshot().then(setSnapshot).catch(error => setError(String(error)));
     void refresh();
+    void window.arsenal.subagentQueue?.().then(setSubagentQueue).catch(() => {});
     return window.arsenal.onEvent(event => {
+      if (event.type === 'subagent-queue-changed' && event.queue) {
+        setSubagentQueue(event.queue);
+      }
       if (event.type === 'session-activity' && event.id && event.activity) {
         const { id, activity } = event;
         const changedAt = Date.now();
@@ -470,6 +475,7 @@ export function App() {
         contextId: canvasForm?.context ?? contexts.selected,
         parentId: subagent ? selectedParent?.id : undefined,
         subagentScope: subagent ? subagentScope : undefined,
+        allowQueued: subagent && !canvasForm,
         prompt,
         skills: selectedSkills.map(({ id, scope }) => ({ id, scope })),
         isolateWorktree: Boolean(isolateWorktree && worktreeInspection?.available && worktreeInspection.hasCommits),
@@ -484,6 +490,21 @@ export function App() {
         setCanvasPending({ ...request.origin, id: request.options.canvasOperation, starting: true });
       }
       const session = await window.arsenal.launch(request?.options ?? options);
+      if (session.queued) {
+        setPrompt('');
+        setSubagentScope(undefined);
+        setWorktreeBranch('');
+        setDelegateModal(false);
+        setSelectedSkills([]);
+        if (request) {
+          canvasRequest.current = undefined;
+          setCanvasPending(undefined);
+          setCanvasForm(undefined);
+          retainedCanvasLaunch.current = undefined;
+          setCanvasNotice('Subagente adicionado à fila e iniciará assim que houver vaga ou liberação do escopo.');
+        }
+        return;
+      }
       setDeletedSessions(previous => {
         if (!previous.has(session.id)) return previous;
         const next = new Set(previous);
@@ -594,7 +615,7 @@ export function App() {
       effective: agent.effective,
       parentId: agent.parentId, parentName: agent.parentName ?? (agent.parentId ? names.get(agent.parentId) : undefined),
       exitCode: agent.exitCode, interrupted: agent.interrupted, archived: true, nativeResume: agent.nativeResume, workflowChild: agent.workflowChild,
-      live: agent.workflowChild && agent.live,
+      live: Boolean(agent.live),
       worktree: agent.worktree,
     }));
   }, [openSessions, saved, snapshot.project, contexts.selected]);
@@ -1183,6 +1204,11 @@ export function App() {
             hasComposer={hasComposer}
             host={host.body.ownerDocument}
             onOpenSubagent={subagentId => void openFromHistory(subagentId)}
+            queuedSubagents={current.mode === 'interactive'
+              ? subagentQueue.pending.filter(item => item.parentId === current.id)
+              : []}
+            queueLimit={subagentQueue.limit}
+            onCancelQueuedSubagent={queuedId => void window.arsenal.cancelQueuedSubagent(queuedId).catch(failure => setError(failure instanceof Error ? failure.message : String(failure)))}
             prepareHandoff={text => setHandoffDraft({ id: current.id, text })}
             conversation={chat?.conversation} error={chat?.error} raw={rawVisible} showRaw={value => {
               if (showCanvas && value && !current.archived) {
@@ -1262,7 +1288,19 @@ export function App() {
             cronRunningCount={sessionCrons.runningCount}
             onOpenCrons={() => setCronModalSessionId(current.id)}/>
           : <ContextFollowup key={current.id} sessionId={current.id}/>)}
-        {!current?.integrated && <div className="terminal-footer terminal-status-footer"><span><ShieldCheck size={14}/> As permissões são controladas pelo CLI.</span><span>{current?.archived ? 'HISTÓRICO LOCAL' : current?.mode === 'background-subagent' ? 'SAÍDA DO SUBAGENTE' : 'PTY · LOCAL'}</span></div>}
+        {!current?.integrated && <div className="terminal-footer terminal-status-footer">
+          {current?.mode === 'background-subagent' && (isSessionRunning(current) || chat?.conversation?.running)
+            ? <>
+                <label className="autonomous-chat-toggle">
+                  <input type="checkbox" checked={Boolean(chat?.conversation?.autonomous)}
+                    onChange={event => void window.arsenal.setAutonomous(current.project, current.contextId, current.id, event.target.checked)
+                      .catch(failure => setError(failure instanceof Error ? failure.message : String(failure)))}/>
+                  <span><ShieldCheck size={14}/> Modo autônomo no subagente</span>
+                </label>
+                <span>SAÍDA DO SUBAGENTE</span>
+              </>
+            : <><span><ShieldCheck size={14}/> As permissões são controladas pelo CLI.</span><span>{current?.archived ? 'HISTÓRICO LOCAL' : current?.mode === 'background-subagent' ? 'SAÍDA DO SUBAGENTE' : 'PTY · LOCAL'}</span></>}
+        </div>}
         {cronModalSessionId && current && cronModalSessionId === current.id && (
           <CronModal
             sessionId={current.id}
@@ -1410,7 +1448,10 @@ export function App() {
   {page === 'workspace' && snapshot.project && contexts.memory && <MemoryPanel key={snapshot.project + ":" + contexts.memory.id} project={snapshot.project} memory={contexts.memory}/>}
   </div>
   {snapshot.project && <AgentTree groups={allContextSessionGroups} currentId={current?.id} select={id => void openFromHistory(id)}
-    delegate={delegate} onDelete={requestDelete} closing={closing}/>}
+    delegate={delegate} onDelete={requestDelete} closing={closing}
+    queuedSubagents={subagentQueue.pending.filter(item => item.project === snapshot.project && item.contextId === contexts.selected)}
+    queueLimit={subagentQueue.limit}
+    onCancelQueued={queuedId => void window.arsenal.cancelQueuedSubagent(queuedId).catch(failure => setError(failure instanceof Error ? failure.message : String(failure)))}/>}
   </div>{page === 'memory' && <MemoryLibrary key={snapshot.project ?? ''} project={snapshot.project} groups={contexts.groups} selected={contexts.selected} select={selectContext} memory={contexts.memory} loading={contexts.loading}/>}
   {page === 'skills' && <SkillsLibrary skills={snapshot.skills} busy={busy} useSkill={useSkill}
     onImport={async repository => {
