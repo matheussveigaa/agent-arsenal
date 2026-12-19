@@ -1221,6 +1221,13 @@ export function App() {
               } else setRawConversation(value ? current.id : '');
             }}
             panel={chatPanel?.id === current.id ? chatPanel.panel : undefined} closePanel={() => setChatPanel(previous => previous?.id === current.id ? undefined : previous)}
+            openPr={() => setChatPanel({ id: current.id, panel: 'pr' })}
+            onInsertPrDraft={hasComposer ? text => {
+              const message = [draft.message, text].filter(Boolean).join('\n\n');
+              if (message.length > 10000) throw new Error('O rascunho com o feedback ultrapassa 10.000 caracteres.');
+              updateDraft(current.id, previous => ({ ...previous, message }));
+            } : undefined}
+            onSendPrFeedback={hasComposer ? text => window.arsenal.sendPrompt(current.id, text) : undefined}
             onOpenWorkflowVisual={() => setWorkflowModal({ sessionId: current.id })}
             onOpenCodeFile={openCodeFile}
             onReviewMessage={text => {

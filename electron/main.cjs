@@ -671,6 +671,8 @@ registerWorktreesIpc(ipcMain, {
 registerShellTerminalIpc(ipcMain, { shellTerminal, getProject: () => project });
 
 ipcMain.handle('agent:conversation-git', (_, expected, contextId, id, includePulls) => controller.readConversationGit(expected, contextId, id, includePulls));
+ipcMain.handle('agent:pr-details', (_, expected, contextId, id) => controller.readConversationPrDetails(expected, contextId, id));
+ipcMain.handle('agent:pr-create', (_, expected, contextId, id, input) => controller.createConversationPr(expected, contextId, id, input));
 ipcMain.handle('agent:conversation', (_, expected, contextId, id, before) => controller.readConversation(expected, contextId, id, before));
 ipcMain.handle('checkpoint:list', (_, expected, contextId, id) => controller.listCheckpoints(expected, contextId, id));
 ipcMain.handle('checkpoint:preview', (_, expected, contextId, id, checkpointId) => controller.previewCheckpoint(expected, contextId, id, checkpointId));
@@ -1059,10 +1061,13 @@ async function startSession(options, directory, contextStorage, restore, workflo
       ? createCheckpointStore(memory.sessionCheckpointsDir(contextStorage, context.id, id))
       : undefined;
     let activeTurnStartSeq = null;
-    terminal = workflowChild ? workflowChild.start(workingDirectory) : background
-      ? startWorker(command, commandArgs, workingDirectory, driver, backgroundAdapter, commandApprovals,
-        { resumed: Boolean(nativeResume), nativeTotal: usage.nativeTotal },
-        () => Boolean(record?.autonomous || parent?.pty?.state?.().autonomous))
+    if (!workflowChild && background) {
+      const approvalHost = !options.cronManaged && parent?.pty?.registerSubagentApprovals ? parent.pty : undefined;
+      terminal = startWorker(command, commandArgs, workingDirectory, driver, backgroundAdapter, commandApprovals,
+        { resumed: Boolean(nativeResume), nativeTotal: usage.nativeTotal, nativeBreakdown: usage.nativeBreakdown },
+        () => Boolean(record?.autonomous || approvalHost?.acceptsSubagentApprovalsAutomatically?.() || parent?.pty?.state?.().autonomous));
+      if (backgroundAdapter && approvalHost) approvalHost.registerSubagentApprovals(terminal, driver.displayName, task);
+    } else terminal = workflowChild ? workflowChild.start(workingDirectory)
       : integrated
         ? startOrchestrator({ command, prefix: commandArgs, cwd: workingDirectory, driver,
           configuration, nativeId: nativeResume ? savedIdentity : undefined, newIdentity, commandApprovals, usage,

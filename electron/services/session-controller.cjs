@@ -8,7 +8,8 @@ const memory = require('./contexts.cjs');
 const { resolveSkills, buildSkillRequest, buildSkillInstructions } = require('./session-skills.cjs');
 const { readProjectInstructions } = require('./project-instructions.cjs');
 const { validateMessageImages } = require('./message-images.cjs');
-const { readGitBranch, listBranchPulls } = require('./conversation-git.cjs');
+const { readConversationGitLocal, listBranchPulls } = require('./conversation-git.cjs');
+const { githubPr } = require('./github-pr.cjs');
 const { conversationLog } = require('./conversation-log.cjs');
 const { invalidateWorkspaceFileCache } = require('./code-workspace.cjs');
 const { createCheckpointStore, isGitRepository } = require('./turn-checkpoints.cjs');
@@ -60,6 +61,7 @@ function createSessionController(deps) {
     prepareSessionTransfer,
     cronScheduler,
     onEmit,
+    githubPrService = githubPr,
   } = deps;
 
   const events = new EventEmitter();
@@ -131,15 +133,22 @@ function createSessionController(deps) {
   }
 
   async function readConversationGit(expected, contextId, id, includePulls) {
-    const storage = selectedMemory(expected);
-    const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
-    const directory = session?.contextStorage === storage && session.contextId === contextId
-      ? session.workingDirectory ?? expected
-      : (await memory.readAgentRecord(storage, contextId, id)).worktree?.path ?? expected;
-    const git = await readGitBranch(directory);
-    return includePulls === true && git.branch
-      ? { ...git, pullRequests: await listBranchPulls(directory, git.branch) }
-      : git;
+    const directory = await resolveSessionWorkingDir(selectedMemory(expected), expected, contextId, id);
+    if (includePulls !== true) return readConversationGitLocal(directory);
+    const summary = await githubPrService.readSummary(directory);
+    if (summary.branch && !summary.pull && !['ok', 'not_github_repo', 'detached_head'].includes(summary.accessState)) {
+      // Preserve public PR links when the account or CLI cannot load the full status.
+      return { ...summary, pullRequests: await listBranchPulls(directory, summary.branch, { publicOnly: true }) };
+    }
+    return summary;
+  }
+
+  async function readConversationPrDetails(expected, contextId, id) {
+    return githubPrService.readDetails(await resolveSessionWorkingDir(selectedMemory(expected), expected, contextId, id));
+  }
+
+  async function createConversationPr(expected, contextId, id, input) {
+    return githubPrService.create(await resolveSessionWorkingDir(selectedMemory(expected), expected, contextId, id), input);
   }
 
   function childStatus(entry, liveSession) {
@@ -1192,6 +1201,8 @@ function createSessionController(deps) {
     saveHandoff,
     readConversation,
     readConversationGit,
+    readConversationPrDetails,
+    createConversationPr,
     listCheckpoints,
     previewCheckpoint,
     restoreCheckpoint,

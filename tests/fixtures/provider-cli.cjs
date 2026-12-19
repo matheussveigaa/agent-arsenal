@@ -219,15 +219,18 @@ function run(prompt, resumed, images = []) {
   const isCrossUsage = Boolean(workflowActionMatch && workflowActionMatch.startsWith('cross-'));
   function issue(text) {
     if (rpc) {
-      if (isCrossUsage) {
+      if (isCrossUsage || (prompt.includes('Papel: subagente') && text)) {
+        const usage = isCrossUsage
+          ? { totalTokens: 17, inputTokens: 10, outputTokens: 5, cachedInputTokens: 2 }
+          : { totalTokens: 30, inputTokens: 18, outputTokens: 12, cachedInputTokens: 4 };
         send({
           method: 'thread/tokenUsage/updated',
           params: {
             threadId,
             turnId,
             tokenUsage: {
-              total: { totalTokens: 17, inputTokens: 10, outputTokens: 5, cachedInputTokens: 2 },
-              last: { totalTokens: 17, inputTokens: 10, outputTokens: 5, cachedInputTokens: 2 },
+              total: usage,
+              last: usage,
             },
           },
         });
@@ -702,15 +705,20 @@ function run(prompt, resumed, images = []) {
   if (prompt.includes('Skill multi teste A') && prompt.includes('Skill multi teste B')) append(prompt.includes('Papel: subagente') ? 'multi-skills-worker' : 'multi-skills-orchestrator');
   if (prompt.includes('Papel: subagente')) {
     append('worker');
-    if (prompt.includes('subagent-fail-test')) {
+    if (prompt.endsWith('Liste os arquivos do README')) {
+      issue('Persistent worker result');
+    } else if (prompt.includes('subagent-fail-test')) {
       if (rpc) send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed', error: { message: 'Falha simulada do subagente' } } } });
+      else if (stream) console.error('Falha simulada do subagente');
       else if (codex) send({ type: 'turn.failed', error: { message: 'Falha simulada do subagente' } });
       else send({ type: 'result', is_error: true, result: 'Falha simulada do subagente' });
       process.exit(2);
     } else if (prompt.includes('subagent-empty-test')) {
       issue('');
     } else if (prompt.includes('Pedido atual:\nTarefa do usuário:\nRevisar a tarefa\n')) {
-      if (rpc) send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'worker-cmd', type: 'commandExecution', command: 'echo worker-ready', exitCode: 0, status: 'completed' } } });
+      if (rpc) send({ method: 'item/completed', params: { threadId, turnId, item: {
+        type: 'commandExecution', id: 'worker-ready', command: 'echo worker-ready', exitCode: 0, status: 'completed',
+      } } });
       else if (codex) send({ type: 'item.completed', item: { type: 'command_execution', command: 'echo worker-ready', exit_code: 0 } });
       else send({ type: 'assistant', message: { content: [
         { type: 'tool_use', name: 'Bash', input: { command: 'echo worker-ready' } },

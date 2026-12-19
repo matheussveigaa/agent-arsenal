@@ -1,0 +1,23 @@
+.github-pr-modal .ui-modal-body { display: grid; align-content: start; gap: 12px; }
+.github-pr-branch, .github-pr-links, .github-pr-item-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.github-pr-create, .github-pr-items { display: grid; gap: 10px; }
+.github-pr-checkbox { display: flex; align-items: baseline; gap: 8px; margin-block: 8px; }
+.github-pr-modal input[type="checkbox"] { flex: none; accent-color: var(--accent); }
+.github-pr-items { padding: 0; margin: 0; list-style: none; }
+.github-pr-items li {
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--border-muted);
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+}
+.github-pr-items p, .github-pr-items pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.github-pr-items p { margin-block: 6px; }
+.github-pr-items time { margin-inline-start: 8px; color: var(--text-muted); }
+.github-pr-modal a { color: var(--text-accent); text-decoration: underline; }

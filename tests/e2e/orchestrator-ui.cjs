@@ -1314,6 +1314,22 @@ async function verifyChatHistory(app, task) {
         .some(entry => entry.textContent.includes(${JSON.stringify('Falha do subagente informada ao usuário por ' + driver)}))`), { attempts: 150 });
       await waitFor(() => app.run('!document.querySelector(".orchestrator-stop")'));
 
+      for (const [decision, allowed] of [['Negar', false], ['Permitir uma vez', true]]) {
+        const filename = `handoff-test-child-${driver}-${allowed}.txt`;
+        const target = path.join(autoParent.worktree?.path ?? alpha, filename);
+        const command = 'write ' + filename;
+        const child = await launch({ mode: 'background-subagent', parentId: autoParent.id,
+          prompt: 'approval-test ' + JSON.stringify({ command }), subagentScope: { write: [filename] } });
+        await waitFor(() => app.run(`document.querySelector('.conversation-approval')?.textContent.includes(${JSON.stringify(command)})`));
+        await assert.rejects(fs.access(target), { code: 'ENOENT' });
+        await app.run(`[...document.querySelectorAll('.conversation-approval button')]
+          .find(button => button.textContent === ${JSON.stringify(decision)}).click()`);
+        await waitFor(async () => (await readAgentMemory()).agents.find(agent => agent.id === child.id && agent.exitCode === 0));
+        if (allowed) assert.equal(await fs.readFile(target, 'utf8'), 'approved');
+        else await assert.rejects(fs.access(target), { code: 'ENOENT' });
+        await waitFor(() => app.run('!document.querySelector(".conversation-approval, .orchestrator-stop")'));
+      }
+
       const postHandoffFile = `handoff-test-auto-${driver}.txt`;
       const postHandoffPath = path.join(autoParent.worktree?.path ?? alpha, postHandoffFile);
       await assert.rejects(fs.access(postHandoffPath), { code: 'ENOENT' });

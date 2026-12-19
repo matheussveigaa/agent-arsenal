@@ -90,6 +90,7 @@ test('compareSemver e findHighestVersionTag ordenam semver corretamente', () => 
 });
 
 test('shouldSkipCommit evita loop de bump, respeita marcadores de skip e HEAD já tagueado', () => {
+  assert.equal(shouldSkipCommit(`${RELEASE_COMMIT_PREFIX}0.5.18 [skip release]`).skip, true);
   assert.equal(shouldSkipCommit(`${RELEASE_COMMIT_PREFIX}0.5.18 [skip ci]`).skip, true);
   assert.equal(shouldSkipCommit('docs: update readme [skip release]').skip, true);
   assert.equal(shouldSkipCommit('chore: tweak [no release]').skip, true);
@@ -262,7 +263,8 @@ test('runAutoBump faz bump, commit, tag e push no remote e ignora re-execução 
 
   // Verifica commit, committer e tag no remote bare
   const remoteHeadMsg = git(['log', '-1', '--pretty=%s', 'refs/heads/main'], remoteDir);
-  assert.equal(remoteHeadMsg, `${RELEASE_COMMIT_PREFIX}0.5.18 [skip ci]`);
+  assert.equal(remoteHeadMsg, `${RELEASE_COMMIT_PREFIX}0.5.18 [skip release]`);
+  assert.doesNotMatch(remoteHeadMsg, /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/i);
   const remoteCommitter = git(['log', '-1', '--pretty=%cn <%ce>', 'refs/heads/main'], remoteDir);
   assert.equal(remoteCommitter, 'agent-arsenal-bot[bot] <agent-arsenal-bot[bot]@users.noreply.github.com>');
   const remoteTags = git(['tag', '--list'], remoteDir).split(/\r?\n/);

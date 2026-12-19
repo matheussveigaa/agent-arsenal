@@ -24,6 +24,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   const queue = [];
   let worker;
   const children = new Set();
+  const subagentApprovals = new Map();
   const stepSubagents = new Set();
   const priorTurns = [];
   let turnAbort;
@@ -33,6 +34,11 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
   let workflowCancelRequested = false;
   let workflowStopLoopRequested = false;
   const workers = () => [worker, ...children].filter(Boolean);
+  const approvalWorkers = () => [...workers(), ...subagentApprovals.keys()];
+  function declinePending(active) {
+    for (const approval of active.approvals()) active.decide(approval.id, false);
+    for (const question of active.questions()) active.answer(question.id, null);
+  }
   const stopWorkers = () => {
     turnAbort?.abort(new Error('Execução interrompida.'));
     loopDelayCancel?.('interrupted');
@@ -240,7 +246,12 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
 
   function state() {
     return {
-      running, queued: queue.length, approvals: workers().flatMap(active => active.approvals()), questions: workers().flatMap(active => active.questions()),
+      running, queued: queue.length,
+      approvals: approvalWorkers().flatMap(active => active.approvals().map(approval => {
+        const source = subagentApprovals.get(active);
+        return source ? { ...approval, title: approval.title + ' · ' + source } : approval;
+      })),
+      questions: approvalWorkers().flatMap(active => active.questions()),
       configuration, effective, changingModel, changingProvider: Boolean(providerChange), autonomous, cavemanMode,
       workflow: workflowSummary(workflow, { waitingSubagents, waitingLoopDelay }),
       pendingMessages: queue.filter(turn => !turn.handoff && !turn.change && !turn.workflow && !turn.workflowControl).map(({ id, message, images }) =>
@@ -1261,13 +1272,26 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     preview: () => worker?.preview() ?? emptyPreview,
     getPids: () => workers().map(active => active.pid).filter(pid => Number.isInteger(pid) && pid > 0),
     state,
+    registerSubagentApprovals(active, provider, task) {
+      subagentApprovals.set(active, [provider, task.slice(0, 120)].filter(Boolean).join(' · '));
+      const subscription = active.onApproval(() => {
+        if (closing) declinePending(active);
+        else events.emit('state');
+      });
+      active.onExit(() => {
+        subscription.dispose();
+        subagentApprovals.delete(active);
+        if (!closing) events.emit('state');
+      });
+    },
+    acceptsSubagentApprovalsAutomatically: () => !closing && autonomous,
     setAutonomous(enabled) {
       if (closing) return false;
       const next = Boolean(enabled);
       if (autonomous === next) return true;
       autonomous = next;
       if (autonomous) {
-        for (const active of workers()) {
+        for (const active of approvalWorkers()) {
           for (const approval of active.approvals()) {
             active.decide(approval.id, true);
           }
@@ -1293,8 +1317,10 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       events.emit('state');
       return true;
     },
-    decide: (id, allowed, remember) => !closing && !interrupted && workers().some(active => active.decide(id, allowed, remember)),
-    answer: (id, answers) => !closing && !interrupted && workers().some(active => active.answer(id, answers)),
+    decide: (id, allowed, remember) => !closing && approvalWorkers().some(active =>
+      (!interrupted || subagentApprovals.has(active)) && active.decide(id, allowed, remember)),
+    answer: (id, answers) => !closing && approvalWorkers().some(active =>
+      (!interrupted || subagentApprovals.has(active)) && active.answer(id, answers)),
     interrupt() {
       if (!running || interrupted || closing) return;
       interrupted = true;
@@ -1307,6 +1333,7 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
     kill() {
       if (closing) return;
       closing = true;
+      for (const active of subagentApprovals.keys()) declinePending(active);
       for (const turn of queue) turn.change?.reject(new Error('A sessão foi encerrada.'));
       queue.length = 0;
       stopWorkers();

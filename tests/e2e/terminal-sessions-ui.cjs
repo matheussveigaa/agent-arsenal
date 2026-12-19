@@ -14,42 +14,19 @@ const { pause, waitFor, client } = require('./helpers.cjs');
   const beta = path.join(temporary, 'Beta');
   const fixtureBin = path.join(temporary, 'bin');
   await Promise.all([profile, alpha, beta, fixtureBin].map(folder => fs.mkdir(folder)));
-  const codexStub = [
-    'const readline = require("node:readline");',
-    'const args = process.argv.slice(2);',
-    'const send = v => console.log(JSON.stringify(v));',
-    'const threadId = "12345678-1234-1234-1234-123456789abc";',
-    'if (args.includes("app-server")) {',
-    '  readline.createInterface({ input: process.stdin }).on("line", line => {',
-    '    const msg = JSON.parse(line);',
-    '    if (msg.method === "initialize") send({ id: msg.id, result: {} });',
-    '    else if (msg.method === "thread/start" || msg.method === "thread/resume") send({ id: msg.id, result: { thread: { id: threadId }, model: msg.params?.model } });',
-    '    else if (msg.method === "thread/read") send({ id: msg.id, result: { thread: { id: msg.params?.threadId || threadId } } });',
-    '    else if (msg.method === "account/rateLimits/read") send({ id: msg.id, result: { rateLimits: {} } });',
-    '    else if (msg.method === "turn/start") {',
-    '      send({ id: msg.id, result: { turn: { id: "t1" } } });',
-    '      send({ method: "item/completed", params: { threadId, turnId: "t1", item: { type: "agentMessage", text: "Persistent worker result" } } });',
-    '      send({ method: "turn/completed", params: { threadId, turn: { id: "t1", status: "completed" } } });',
-    '    }',
-    '  });',
-    '} else {',
-    '  send({ type: "thread.started", thread_id: threadId });',
-    '  send({ type: "item.completed", item: { type: "agent_message", text: "Persistent worker result" } });',
-    '}',
-  ].join('\n') + '\n';
+  const codex = path.join(fixtureBin, 'codex');
+  const codexFixture = await fs.readFile(path.join(__dirname, '..', 'fixtures', 'provider-cli.cjs'), 'utf8');
+  await fs.writeFile(codex, windows ? codexFixture : codexFixture.replace(/^#![^\n]*/, '#!' + process.execPath), { mode: 0o755 });
   if (windows) {
     const claudeEntry = path.join(fixtureBin, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
     const codexEntry = path.join(fixtureBin, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
     await Promise.all([claudeEntry, codexEntry].map(file => fs.mkdir(path.dirname(file), { recursive: true })));
     await fs.writeFile(claudeEntry, 'console.log("CLAUDE_ARGS:", process.argv.slice(2).join(" ")); setInterval(() => {}, 50000);\n');
-    await fs.writeFile(codexEntry, codexStub);
+    await fs.writeFile(codexEntry, `process.argv[1] = ${JSON.stringify(codex)}; require(process.argv[1]);\n`);
     await fs.writeFile(path.join(fixtureBin, 'claude.cmd'), '@echo off\r\n');
     await fs.writeFile(path.join(fixtureBin, 'codex.cmd'), '@echo off\r\n');
   } else {
     await fs.writeFile(path.join(fixtureBin, 'claude'), '#!/bin/sh\nprintf "CLAUDE_ARGS: %s\\n" "$*"\nexec sleep 50\n', { mode: 0o755 });
-    const codexScript = path.join(fixtureBin, 'codex-stub.cjs');
-    await fs.writeFile(codexScript, codexStub);
-    await fs.writeFile(path.join(fixtureBin, 'codex'), `#!/bin/sh\nexec "${process.execPath}" "${codexScript}" "$@"\n`, { mode: 0o755 });
   }
   let running;
   async function open() {
