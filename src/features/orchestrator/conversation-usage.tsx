@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, ExternalLink, GitBranch } from 'lucide-react';
 import type { AgentSession } from './agents';
 
 import type { ConversationGit, TokenUsage } from '../../../shared/ipc';
 import { TokenUsageModal } from './token-usage-modal';
+import { GithubPrBadge, GitHubPrModal } from './github-pr-modal';
+import { Button } from '../../shared/ui/ui';
 
 export type { TokenUsage };
 export type ProviderLimit = { id: string; name?: string; minutes?: number; monthly?: boolean;
@@ -31,46 +33,62 @@ function windowName({ id, name, minutes, monthly }: ProviderLimit) {
   return name ? `${period} · ${name}` : period;
 }
 
-export function ConversationUsage({ session, usage, limits = [], running, host, onOpenSubagent }: {
+export function ConversationUsage({ session, usage, limits = [], running, host, onOpenSubagent,
+  prOpen, openPr, closePr, onInsertPrDraft, onSendPrFeedback }: {
   session: AgentSession; usage?: TokenUsage; limits?: ProviderLimit[]; running: boolean; host?: Document; onOpenSubagent?: (id: string) => void;
+  prOpen: boolean; openPr(): void; closePr(): void; onInsertPrDraft?(text: string): void; onSendPrFeedback?(text: string): Promise<void>;
 }) {
   const { project, contextId, id, driver, archived } = session;
   const [now, setNow] = useState(Date.now);
   const [linkFailed, setLinkFailed] = useState(false);
   const [git, setGit] = useState<ConversationGit>();
+  const refreshSummary = useRef<() => void>(() => {});
   const [modalOpen, setModalOpen] = useState(false);
   useEffect(() => {
     setModalOpen(false);
   }, [id]);
   useEffect(() => {
     let active = true;
-    let refreshing = false;
+    let stateKey = '';
+    let remoteRequest = 0;
+    let localRequest = 0;
+    let eventTimer: ReturnType<typeof setTimeout> | undefined;
     setGit(undefined);
-    const refresh = async () => {
-      if (refreshing) return;
-      refreshing = true;
+    const refresh = async (force = false) => {
+      const request = ++localRequest;
       try {
         const local = await window.arsenal.readConversationGit(project, contextId, id, false);
-        if (!active) return;
-        setGit(previous => previous?.branch === local.branch && local.branch ? previous : local);
-        if (!local.branch) return;
+        if (!active || request !== localRequest) return;
+        const key = JSON.stringify([local.branch, local.detached, local.headSha, local.upstream, local.ahead, local.behind]);
+        if (key === stateKey && !force) return;
+        stateKey = key;
+        const remoteId = ++remoteRequest;
+        setGit(previous => previous?.branch === local.branch && previous?.headSha === local.headSha ? previous ?? local : local);
+        if (!local.branch && !local.detached) return;
         const remote = await window.arsenal.readConversationGit(project, contextId, id, true);
-        if (active) setGit(remote);
-      } catch {
-        if (active) setGit(previous => previous && { ...previous, pullRequests: undefined });
-      } finally {
-        refreshing = false;
-      }
+        if (active && remoteId === remoteRequest) setGit(remote);
+      } catch { /* The GitHub dialog reports errors and offers a retry. */ }
     };
-    void refresh();
-    const timer = setInterval(refresh, 60_000);
-    window.addEventListener('focus', refresh);
+    const forceRefresh = () => { void refresh(true); };
+    refreshSummary.current = forceRefresh;
+    const view = host?.defaultView ?? window;
+    const unsubscribe = window.arsenal.onEvent(event => {
+      if ((event.id === id && (event.type === 'conversation-changed' || event.type === 'exit')) ||
+        (archived && event.type === 'context-changed')) {
+        eventTimer ??= setTimeout(() => { eventTimer = undefined; void refresh(); }, 75);
+      }
+    });
+    forceRefresh();
+    const timer = setInterval(forceRefresh, 60_000);
+    view.addEventListener('focus', forceRefresh);
     return () => {
       active = false;
       clearInterval(timer);
-      window.removeEventListener('focus', refresh);
+      clearTimeout(eventTimer);
+      unsubscribe();
+      view.removeEventListener('focus', forceRefresh);
     };
-  }, [project, contextId, id]);
+  }, [project, contextId, id, archived, host]);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 15_000);
     return () => clearInterval(timer);
@@ -94,7 +112,11 @@ export function ConversationUsage({ session, usage, limits = [], running, host, 
     {(git?.branch || git?.detached) && <div className="conversation-git" aria-label="Git da sessão">
       <GitBranch size={14} aria-hidden="true"/>
       <strong>{git.branch ?? `HEAD em ${git.detached}`}</strong>
-      {git.pullRequests?.map(({ number, url }) => <a key={url} href={url} title={url} onClick={event => {
+      <Button className="conversation-pr-trigger" aria-haspopup="dialog" title={git.accessMessage ?? git.creationBlock}
+        onClick={openPr}><GithubPrBadge summary={git}/></Button>
+      {git.unpublished && <small className="conversation-pr-warning">Commits locais não enviados</small>}
+      {git.outdated && !git.unpublished && <small className="conversation-pr-warning">O PR está em outro commit</small>}
+      {git.pullRequests?.filter(pull => pull.url !== git.pull?.url).map(({ number, url }) => <a key={url} href={url} title={url} onClick={event => {
         event.preventDefault();
         void window.arsenal.openConversationLink(project, url).catch(() => {});
       }}>PR #{number}</a>)}
@@ -132,6 +154,10 @@ export function ConversationUsage({ session, usage, limits = [], running, host, 
       {(usage?.totalsPartial || ((usage?.total ?? 0) > 0 && !usage?.totals)) && <small title="Alguns turnos só informaram o total combinado.">Detalhamento parcial</small>}
     </div>
     {modalOpen && <TokenUsageModal session={session} usage={usage} running={running} host={host} onClose={() => setModalOpen(false)} onOpenSubagent={onOpenSubagent}/>}
+    {prOpen && <GitHubPrModal key={id} target={{ project, contextId, id }} host={host}
+      localRevision={git?.headSha ? `${git.branch ?? ''}:${git.headSha}` : git?.branch}
+      onClose={closePr} onRefreshSummary={() => refreshSummary.current()}
+      onInsertDraft={onInsertPrDraft} onSendToSession={onSendPrFeedback}/>}
   </div>;
 }
 

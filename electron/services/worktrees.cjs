@@ -244,6 +244,19 @@ async function getWorktreeStatus(worktreePath, baseBranch = null) {
   return { exists, dirty, changedFiles, ahead, behind, branch };
 }
 
+async function registeredWorktreePath(projectDir, requestedPath) {
+  const info = await inspectGitRepository(projectDir);
+  if (!info.available || !info.repoRoot || typeof requestedPath !== 'string' || !path.isAbsolute(requestedPath)) {
+    throw new Error('Worktree inválida.');
+  }
+  const { stdout } = await runGit(['worktree', 'list', '--porcelain'], info.repoRoot);
+  const entry = parseWorktreePorcelain(stdout).find(item => normalizePathKey(item.path) === normalizePathKey(requestedPath));
+  if (!entry || !fsSync.statSync(entry.path, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error('A worktree não está disponível neste repositório.');
+  }
+  return entry.path;
+}
+
 async function listWorktrees({ projectDir, storageRoot, knownSessions = [] }) {
   const info = await inspectGitRepository(projectDir);
   if (!info.available || !info.repoRoot) return [];
@@ -567,32 +580,29 @@ function parseRemotePrUrl(remoteUrl, branch, baseBranch) {
   return null;
 }
 
-async function prepareWorktreePr({ projectDir, worktreePath, branch, baseBranch, push = true }) {
+async function prepareWorktreePr({ projectDir, worktreePath, branch, baseBranch, push = false }) {
+  worktreePath = await registeredWorktreePath(projectDir, worktreePath);
   const info = await inspectGitRepository(projectDir);
-  if (!info.available || !info.repoRoot) {
-    throw new Error('O projeto selecionado não é um repositório Git.');
-  }
   if (!branch) throw new Error('Worktree sem branch associada.');
   const wtStatus = await getWorktreeStatus(worktreePath);
-  if (!wtStatus.exists) throw new Error('A pasta da worktree não existe mais.');
+  if (!wtStatus.exists || wtStatus.branch !== branch) throw new Error('A branch da worktree mudou. Atualize a lista.');
 
-  let pushed = false;
-  if (push) {
-    await runGit(['push', '-u', 'origin', branch], worktreePath, { timeout: 60000 });
-    pushed = true;
+  const comparison = remoteUrl => {
+    const url = parseRemotePrUrl(remoteUrl, branch, baseBranch || info.currentBranch);
+    if (!url || new URL(url).hostname.includes('github.com')) return null;
+    return url;
+  };
+  const { stdout } = await runGit(['remote', 'get-url', 'origin'], worktreePath);
+  const url = comparison(stdout.trim());
+  if (!url) throw new Error('Use a integração de PR para o GitHub. A comparação externa está disponível para GitLab e Bitbucket.');
+  if (push === true) {
+    const { stdout: pushUrls } = await runGit(['remote', 'get-url', '--push', '--all', 'origin'], worktreePath);
+    if (!pushUrls.trim().split(/\r?\n/).every(comparison)) {
+      throw new Error('O remote de push precisa apontar para GitLab ou Bitbucket.');
+    }
+    await runGit(['push', '-u', '--', 'origin', branch], worktreePath, { timeout: 60_000 });
   }
-  let remoteUrl = '';
-  try {
-    const { stdout } = await runGit(['remote', 'get-url', 'origin'], worktreePath);
-    remoteUrl = stdout.trim();
-  } catch {
-    throw new Error('Remote "origin" não configurado neste repositório.');
-  }
-  const url = parseRemotePrUrl(remoteUrl, branch, baseBranch || info.currentBranch);
-  if (!url) {
-    throw new Error(`Push concluído, mas não foi possível gerar URL de PR para o remote: ${remoteUrl}`);
-  }
-  return { url, pushed };
+  return { url, pushed: push === true };
 }
 
 function openExternalTerminal(targetPath) {
@@ -643,6 +653,7 @@ module.exports = {
   readWorktreeConfig,
   saveWorktreeConfig,
   listWorktrees,
+  registeredWorktreePath,
   getWorktreeStatus,
   createWorktree,
   removeWorktree,

@@ -310,7 +310,7 @@ function runAutoBump(options = {}) {
         '-c', `user.name=${gitUserName}`,
         '-c', `user.email=${gitUserEmail}`,
         'commit',
-        '-m', `${RELEASE_COMMIT_PREFIX}${plan.version} [skip ci]`,
+        '-m', `${RELEASE_COMMIT_PREFIX}${plan.version} [skip release]`,
       ],
       rootDir,
     );

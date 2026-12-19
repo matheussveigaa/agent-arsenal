@@ -2,8 +2,9 @@ import { ActionBar } from '../../shared/ui/patterns';
 import { useRef, useCallback, useEffect, useState } from 'react';
 
 import { ExternalLink, FolderOpen, GitBranch, GitMerge, RefreshCw, TerminalSquare, Trash2 } from 'lucide-react';
-import type { SessionWorktree, WorktreeHooksConfig, WorktreeInfo, WorktreeInspection } from '../../../shared/ipc';
+import type { ConversationGit, SessionWorktree, WorktreeHooksConfig, WorktreeInfo, WorktreeInspection } from '../../../shared/ipc';
 import { Button, ConfirmDialog, ErrorAlert, LoadingState, Modal, TextArea } from '../../shared/ui/ui';
+import { GithubPrBadge, GitHubPrModal } from '../orchestrator/github-pr-modal';
 import './worktrees.css';
 
 const cleanError = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -120,6 +121,8 @@ export function WorktreesManagerModal({
 }) {
   const [inspection, setInspection] = useState<WorktreeInspection | null>(null);
   const [items, setItems] = useState<WorktreeInfo[]>([]);
+  const [prSummaries, setPrSummaries] = useState<Record<string, ConversationGit>>({});
+  const [prPath, setPrPath] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [busyPath, setBusyPath] = useState('');
   const [error, setError] = useState('');
@@ -164,6 +167,28 @@ export function WorktreesManagerModal({
   useEffect(() => {
     if (open) void load();
   }, [open, load]);
+
+  useEffect(() => {
+    if (!open) {
+      setPrPath(undefined);
+      return;
+    }
+    let active = true;
+    const pending = items.filter(item => item.exists && !item.bare);
+    setPrSummaries({});
+    async function readNext() {
+      while (active && pending.length) {
+        const item = pending.shift()!;
+        try {
+          const summary = await window.arsenal.readWorktreePrSummary(project, item.path);
+          if (active) setPrSummaries(previous => ({ ...previous, [item.path]: summary }));
+        } catch { /* The dialog can retry even if the summary fails. */ }
+      }
+    }
+    const workers = Math.min(pending.length, 3);
+    for (let index = 0; index < workers; index++) void readNext();
+    return () => { active = false; };
+  }, [project, open, items]);
 
   if (!open) return null;
 
@@ -227,7 +252,7 @@ export function WorktreesManagerModal({
     }
   }
 
-  return <Modal className="worktree-modal" title="Git Worktrees do projeto"
+  return <><Modal className="worktree-modal" title="Git Worktrees do projeto"
     icon={<GitBranch size={17} aria-hidden="true"/>} onClose={onClose} busy={savingHooks || Boolean(busyPath)}
     footer={hooksOpen && inspection?.available && <>
       {hooksError && <ErrorAlert onDismiss={() => setHooksError('')}>{hooksError}</ErrorAlert>}
@@ -265,6 +290,11 @@ export function WorktreesManagerModal({
                     {item.sessions.length > 0 && <span className="worktree-tag">
                       {item.sessions.length} {item.sessions.length === 1 ? 'sessão' : 'sessões'}
                     </span>}
+                    {item.exists && !item.bare && <Button className="worktree-pr-trigger" aria-haspopup="dialog"
+                      title={prSummaries[item.path]?.accessMessage ?? prSummaries[item.path]?.checksAccessError}
+                      onClick={() => setPrPath(item.path)}>
+                      <GithubPrBadge summary={prSummaries[item.path]}/>
+                    </Button>}
                   </div>
                   <div className="worktree-session-actions">
                     <button type="button" className="ui-secondary" disabled={busy || !item.exists}
@@ -284,13 +314,11 @@ export function WorktreesManagerModal({
                         onClick={() => void executeItemAction(item.path, async () => (await window.arsenal.mergeWorktree(project, item.path, item.branch!, item.baseBranch ?? undefined, 'rebase')).message)}>
                         <RefreshCw size={13}/> Rebase
                       </button>
-                      <button type="button" className="ui-secondary" disabled={busy || !item.exists}
+                      {prSummaries[item.path]?.externalPrAvailable && <Button disabled={busy || !item.exists}
                         onClick={() => void executeItemAction(item.path, async () => {
-                          const result = await window.arsenal.openWorktreePr(project, item.path, item.branch!, item.baseBranch ?? undefined, true);
-                          return result.pushed ? 'Branch enviada e página de PR aberta.' : 'Página de PR aberta.';
-                        })}>
-                        <ExternalLink size={13}/> PR
-                      </button>
+                          await window.arsenal.openWorktreePr(project, item.path, item.branch!, item.baseBranch ?? undefined, true);
+                          return 'Branch enviada e página de PR aberta.';
+                        })}><ExternalLink size={13}/> Enviar branch e abrir PR externo</Button>}
                     </>}
                     {!item.isMain && <button type="button" className="ui-secondary ui-danger" disabled={busy}
                       onClick={() => setPendingRemove({ item, force: false, deleteBranch: item.orphan })}>
@@ -335,5 +363,12 @@ export function WorktreesManagerModal({
           <span>Excluir também a branch local <code>{pendingRemove.item.branch}</code></span>
         </label>}
       </ConfirmDialog>}
-  </Modal>;
+  </Modal>
+    {prPath && <GitHubPrModal key={prPath} target={{ project, worktreePath: prPath }}
+      onClose={() => setPrPath(undefined)} onRefreshSummary={() => {
+        void window.arsenal.readWorktreePrSummary(project, prPath).then(summary => {
+          if (activeProject.current === project) setPrSummaries(previous => ({ ...previous, [prPath]: summary }));
+        }).catch(() => {});
+      }}/>}
+  </>;
 }

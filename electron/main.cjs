@@ -660,6 +660,8 @@ registerWorktreesIpc(ipcMain, {
 registerShellTerminalIpc(ipcMain, { shellTerminal, getProject: () => project });
 
 ipcMain.handle('agent:conversation-git', (_, expected, contextId, id, includePulls) => controller.readConversationGit(expected, contextId, id, includePulls));
+ipcMain.handle('agent:pr-details', (_, expected, contextId, id) => controller.readConversationPrDetails(expected, contextId, id));
+ipcMain.handle('agent:pr-create', (_, expected, contextId, id, input) => controller.createConversationPr(expected, contextId, id, input));
 ipcMain.handle('agent:conversation', (_, expected, contextId, id, before) => controller.readConversation(expected, contextId, id, before));
 ipcMain.handle('checkpoint:list', (_, expected, contextId, id) => controller.listCheckpoints(expected, contextId, id));
 ipcMain.handle('checkpoint:preview', (_, expected, contextId, id, checkpointId) => controller.previewCheckpoint(expected, contextId, id, checkpointId));
