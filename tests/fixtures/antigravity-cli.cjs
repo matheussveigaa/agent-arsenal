@@ -173,7 +173,7 @@ if (args.includes('-p')) {
   let bridge;
   let resumed;
   const update = value => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: id, update: value } });
-  const complete = (request, text, subagentUsage) => {
+  const complete = (request, text, usageOverride = undefined) => {
     if (/^(?:Pedido atual: )?usage-(?:first|second)(?=\s|$)/m.test(text)) {
       update({ sessionUpdate: 'usage_update', used: 0, size: 1048576 });
       update({ sessionUpdate: 'usage_update', used: 24, size: 1048576 });
@@ -183,7 +183,7 @@ if (args.includes('-p')) {
       return;
     }
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
-    const usage = subagentUsage ?? (text.startsWith('usage-breakdown')
+    const usage = usageOverride ?? (text.startsWith('usage-breakdown')
       ? { inputTokens: 13, outputTokens: 3, thoughtTokens: 2, cachedReadTokens: 5, cachedWriteTokens: 1 } : { totalTokens: 20 });
     send({ jsonrpc: '2.0', id: request, result: { stopReason: 'end_turn', usage } });
   };
@@ -235,10 +235,35 @@ if (args.includes('-p')) {
     } else if (method === 'session/prompt') {
       assert.equal(params.sessionId, id);
       const text = params.prompt[0].text;
-      const command = /^approval (.+)$/m.exec(text)?.[1];
-      const approvalTest = /^approval-test (.+)$/m.exec(text.split('\n\nPedido atual:\n').at(-1));
+      const headerPart = text.split('\n\nAtividade recente:\n')[0].split('\n\nPedido atual:\n')[0];
+      const requestPart = text.split('\n\nPedido atual:\n').at(-1) ?? text;
+      const command = /^approval (.+)$/m.exec(requestPart)?.[1];
+      const approvalTest = /^approval-test (.+)$/m.exec(requestPart);
+      const scopeHold = requestPart.match(/^scope-hold ([a-z-]+)$/m)?.[1];
+      const isSubagent = /^Papel: subagente/m.test(headerPart);
+      const isSubagentFail = isSubagent && requestPart.includes('subagent-fail-test');
+      const isSubagentEmpty = isSubagent && requestPart.includes('subagent-empty-test');
+      const delegated = isSubagent && requestPart.endsWith('Conferir a documentação pelo chat');
       const workflowAction = text.match(/^workflow-test: ([a-z-]+)$/m)?.[1];
-      if (workflowAction) {
+      const isSubagentUsage = isSubagent && !isSubagentEmpty;
+      const subagentUsage = { inputTokens: 18, outputTokens: 12, cachedReadTokens: 4, thoughtTokens: 3, totalTokens: 30 };
+      if (isSubagentFail) {
+        send({ jsonrpc: '2.0', id: rpcId, error: { code: -32000, message: 'Falha simulada do subagente' } });
+        process.exit(2);
+      } else if (isSubagentEmpty) {
+        send({ jsonrpc: '2.0', id: rpcId, result: { stopReason: 'end_turn', usage: { totalTokens: 0 } } });
+      } else if (delegated) {
+        const { mcpModels } = require('./chat-mcp-client.cjs');
+        assert.equal(model, mcpModels.antigravity);
+        assert.equal(effort, 'high');
+        complete(rpcId, 'Documentação conferida por antigravity', subagentUsage);
+      } else if (scopeHold) {
+        const timer = setInterval(() => {
+          if (!fs.existsSync(path.join(__dirname, 'release-scope-' + scopeHold))) return;
+          clearInterval(timer);
+          complete(rpcId, 'Subagente de escopo liberado', isSubagentUsage ? subagentUsage : undefined);
+        }, 25);
+      } else if (workflowAction) {
         const record = value => fs.appendFileSync(path.join(__dirname, 'events.log'), JSON.stringify({ name: 'antigravity', value }) + '\n');
         record({ workflowAction, resumed, prompt: text, model, effort, isSubagent: text.includes('Papel: subagente') });
         if (workflowAction === 'create-specs') {
@@ -398,32 +423,12 @@ if (args.includes('-p')) {
         approvalRemaining = Math.max(1, Number(count) || 1);
         approvalCommand = testCmd;
         askApproval(approvalCommand);
-      } else if (!bridge && /^Papel: subagente/m.test(text)) {
-        const scopeHold = text.match(/^scope-hold ([a-z-]+)$/m)?.[1];
-        if (scopeHold) {
-          const timer = setInterval(() => {
-            if (!fs.existsSync(path.join(__dirname, 'release-scope-' + scopeHold))) return;
-            clearInterval(timer);
-            complete(rpcId, 'Subagente de escopo liberado');
-          }, 25);
-        } else if (text.includes('subagent-fail-test')) {
-          console.error('Falha simulada do subagente');
-          process.exit(2);
-        } else if (text.includes('subagent-empty-test')) {
-          complete(rpcId, '');
-        } else if (text.endsWith('Conferir a documentação pelo chat')) {
-          const { mcpModels } = require('./chat-mcp-client.cjs');
-          assert.equal(model, mcpModels.antigravity);
-          assert.equal(effort, 'high');
-          complete(rpcId, 'Documentação conferida por antigravity');
-        } else {
-          complete(rpcId, text, { totalTokens: 30, inputTokens: 18, outputTokens: 12, cachedReadTokens: 4, thoughtTokens: 3 });
-        }
       } else if (command) {
         request = rpcId;
         approvalMulti = false;
         askApproval(command);
-      } else complete(rpcId, `${text} / ${params.prompt.slice(1).map(part => part.mimeType).join()} / ${model} / ${effort}`);
+      } else complete(rpcId, `${text} / ${params.prompt.slice(1).map(part => part.mimeType).join()} / ${model} / ${effort}`,
+        isSubagentUsage ? subagentUsage : undefined);
     } else if (rpcId === 'elicitation') {
       complete(request, `Resposta recebida: ${JSON.stringify(message.result)}`);
     } else if (rpcId === 'approval') {

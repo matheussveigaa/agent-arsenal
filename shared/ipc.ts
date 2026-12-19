@@ -524,6 +524,7 @@ export interface ArsenalEvent {
   updater?: UpdaterState;
   cronEvent?: CronLifecycleEvent;
   shell?: ShellSession;
+  queue?: SubagentQueueState;
 }
 
 export interface ShellProfile {
@@ -825,6 +826,39 @@ export interface SubagentScope {
   write?: string[];
 }
 
+export interface SubagentQueueBlocker {
+  id: string | null;
+  parentId: string | null;
+  task: string;
+  driver: string | null;
+  scope: SubagentScope | null;
+  startedAt: string | null;
+}
+
+export interface SubagentQueuePendingItem {
+  id: string | null;
+  parentId: string | null;
+  task: string;
+  driver: string | null;
+  model: string | null;
+  effort: string | null;
+  scope: SubagentScope | null;
+  project: string | null;
+  contextId: string | null;
+  enqueuedAt: string;
+  position: number;
+  waitReason: 'slot_limit' | 'scope_conflict';
+  blockedBy: SubagentQueueBlocker[];
+}
+
+export interface SubagentQueueState {
+  limit: number;
+  activeCount: number;
+  pendingCount: number;
+  active: SubagentQueueBlocker[];
+  pending: SubagentQueuePendingItem[];
+}
+
 export interface LaunchOptions extends SessionModel {
   canvasOperation?: string;
   canvasRole?: 'terminal' | 'orchestrator';
@@ -840,6 +874,7 @@ export interface LaunchOptions extends SessionModel {
   isolateWorktree?: boolean;
   worktreeBranch?: string;
   subagentScope?: SubagentScope;
+  allowQueued?: boolean;
 }
 
 export interface ResumeOptions {
@@ -961,7 +996,9 @@ export interface ArsenalApi {
   decidePlanReview(project: string, context: string, id: string, options: { decision: 'approve' | 'revise' | 'cancel'; note?: string; execute?: boolean; firstOpenSpec?: string; reviewId?: string }): Promise<PlanReviewDecisionResult>;
 
   // Sessões, orquestrador e provedores
-  launch(options: LaunchOptions): Promise<AgentSession>;
+  launch(options: LaunchOptions): Promise<AgentSession & { queued?: boolean; waitInfo?: SubagentQueuePendingItem }>;
+  subagentQueue(parentId?: string): Promise<SubagentQueueState>;
+  cancelQueuedSubagent(id: string, reason?: string): Promise<boolean>;
   resumeAgent(options: ResumeOptions): Promise<AgentSession>;
   deleteAgent(project: string, context: string, id: string): Promise<void>;
   renameAgent(project: string, context: string, id: string, title: string): Promise<void>;

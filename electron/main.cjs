@@ -75,7 +75,18 @@ let contextWatcher;
 const activeMemoryRuns = new Map();
 const memoryOperations = new Map();
 const deletingSessions = new Map();
-const subagents = createSubagentScheduler();
+const subagents = createSubagentScheduler(3, {
+  onChange: () => emit({ type: 'subagent-queue-changed', queue: subagents.inspect() }),
+});
+
+function cancelQueuedSubagentById(id, reason) {
+  if (typeof id !== 'string' || !id.trim()) return false;
+  const target = id.trim();
+  for (const session of sessions.values()) {
+    if (session?.pty?.cancelQueuedSubagent?.(target, reason)) return true;
+  }
+  return subagents.cancel(target, new Error(reason || 'Subagente cancelado na fila.'));
+}
 
 function withMemory(storage, action) {
   const pending = (memoryOperations.get(storage) ?? Promise.resolve()).then(action);
@@ -756,6 +767,8 @@ ipcMain.handle('harness:diagnostic', (_, id) => {
   return drivers[id].diagnostic();
 });
 ipcMain.handle('harness:models', (_, expected, id) => controller.harnessModels(expected, id));
+ipcMain.handle('subagent:queue', (_, parentId) => subagents.inspect(parentId ? { parentId } : undefined));
+ipcMain.handle('subagent:cancel-queued', (_, id, reason) => cancelQueuedSubagentById(id, reason));
 
 async function launchSession(options, directory, contextStorage, restore, workflowChild, signal) {
   if (options.mode !== 'background-subagent') return startSession(options, directory, contextStorage, restore);
@@ -765,30 +778,93 @@ async function launchSession(options, directory, contextStorage, restore, workfl
     || parent.contextStorage !== contextStorage || parent.contextId !== (options.contextId ?? 'geral')) {
     throw new Error('Selecione um orquestrador ativo neste contexto para lançar o subagente.');
   }
+  const reservedId = options.reservedId ?? crypto.randomUUID();
   const scope = normalizeSubagentScope(workflowChild?.scope ?? restore?.previous.subagentScope ?? options.subagentScope);
+  const taskText = String(options.prompt || workflowChild?.name || '').trim();
+  const taskRole = options.taskRole ?? lightweightRole(taskText);
   const restoredWorktree = restore?.previous.worktree?.path;
   const existingWorktree = restoredWorktree && fs.existsSync(restoredWorktree) ? restoredWorktree : undefined;
   const newWorktree = !existingWorktree && (options.isolateWorktree === true || workflowChild?.isolateWorktree === true);
   const inheritedWorktree = !restore?.useProjectDirectory && parent.worktree?.path && fs.existsSync(parent.worktree.path)
     ? parent.worktree.path : undefined;
   const resources = newWorktree ? { read: [], write: [] }
-    : subagentResources(existingWorktree ?? inheritedWorktree ?? directory, scope);
+    : subagentResources(existingWorktree ?? inheritedWorktree ?? directory, scope, { readOnly: !scope && taskRole === 'explore' });
   const abort = AbortSignal.any([parent.subagentQueue.signal, ...(signal ? [signal] : [])]);
-  const release = await subagents.acquire({ resources, signal: abort, onWait: workflowChild?.onWait ?? options.onWait });
-  try {
-    return await withMemory(contextStorage, async () => {
-      abort.throwIfAborted();
-      if (restore?.previous.id) {
-        if (deletingSessions.has(restore.previous.id)) throw new Error('A sessão está sendo excluída.');
-        await memory.readAgentRecord(contextStorage, options.contextId ?? 'geral', restore.previous.id);
+  const meta = {
+    id: reservedId,
+    parentId: options.parentId,
+    task: taskText.slice(0, 500),
+    driver: options.driver,
+    model: options.model ?? null,
+    effort: options.effort ?? null,
+    scope: scope ?? null,
+    project: directory,
+    contextId: options.contextId ?? 'geral',
+  };
+  let resolveQueued;
+  const queuedPromise = options.allowQueued === true ? new Promise(resolve => { resolveQueued = resolve; }) : null;
+  let returnedQueued = false;
+  const handleWait = waitInfo => {
+    (workflowChild?.onWait ?? options.onWait)?.(waitInfo);
+    if (options.allowQueued === true && !returnedQueued) {
+      returnedQueued = true;
+      const driverName = drivers[options.driver]?.displayName ?? options.driver;
+      resolveQueued?.({
+        id: reservedId,
+        queued: true,
+        driver: options.driver,
+        name: driverName,
+        mode: 'background-subagent',
+        project: directory,
+        contextId: options.contextId ?? 'geral',
+        parentId: options.parentId,
+        parentName: parent.name,
+        task: taskText.slice(0, 500),
+        subagentScope: scope,
+        waitInfo,
+      });
+    }
+  };
+  const startedPromise = (async () => {
+    const release = await subagents.acquire({ resources, signal: abort, onWait: handleWait, meta });
+    try {
+      const session = await withMemory(contextStorage, async () => {
+        abort.throwIfAborted();
+        if (restore?.previous.id) {
+          if (deletingSessions.has(restore.previous.id)) throw new Error('A sessão está sendo excluída.');
+          await memory.readAgentRecord(contextStorage, options.contextId ?? 'geral', restore.previous.id);
+        }
+        return startSession({
+          ...options,
+          reservedId,
+          subagentScope: scope,
+          admittedDirectory: newWorktree ? undefined : existingWorktree ?? inheritedWorktree ?? directory,
+        }, directory, contextStorage, restore, workflowChild, abort, release);
+      });
+      if (returnedQueued) {
+        emit({ type: 'session-launched', session });
       }
-      return startSession({ ...options, subagentScope: scope, admittedDirectory: newWorktree ? undefined : existingWorktree ?? inheritedWorktree ?? directory },
-        directory, contextStorage, restore, workflowChild, abort, release);
+      return session;
+    } catch (error) {
+      release();
+      if (returnedQueued) {
+        if (!abort.aborted) {
+          emit({ type: 'session-error', id: reservedId, text: 'Falha ao iniciar subagente da fila: ' + error.message });
+        }
+        return undefined;
+      }
+      throw error;
+    }
+  })();
+  if (queuedPromise) {
+    startedPromise.catch(error => {
+      if (returnedQueued && !abort.aborted) {
+        emit({ type: 'session-error', id: reservedId, text: 'Falha ao iniciar subagente da fila: ' + error.message });
+      }
     });
-  } catch (error) {
-    release();
-    throw error;
+    return Promise.race([startedPromise, queuedPromise]);
   }
+  return startedPromise;
 }
 
 async function startSession(options, directory, contextStorage, restore, workflowChild = undefined, signal = undefined, releaseSubagent = undefined) {
@@ -876,7 +952,17 @@ async function startSession(options, directory, contextStorage, restore, workflo
   const baseArgs = workflowChild ? [] : nativeResume
     ? driver.getResumeArgs({ nativeId: savedIdentity, background, prompt })
     : background ? driver.getPromptArgs(prompt, newIdentity) : driver.getInteractiveArgs(prompt, newIdentity);
-  const args = integrated ? [] : configuredArgs(baseArgs, driver.id, configuration);
+  const configured = integrated ? [] : configuredArgs(baseArgs, driver.id, configuration);
+  const backgroundAdapter = background && !workflowChild && !options.cronManaged
+    ? approvalAdapter(driver.id, {
+      args: configured,
+      cwd: workingDirectory,
+      configuration,
+      nativeId: nativeResume ? savedIdentity : undefined,
+      prompt,
+    })
+    : undefined;
+  const args = integrated ? [] : (backgroundAdapter?.args ?? configured);
   const isShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
   let command = binary; let commandArgs = args;
   if (isShim) {
@@ -976,15 +1062,11 @@ async function startSession(options, directory, contextStorage, restore, workflo
       : undefined;
     let activeTurnStartSeq = null;
     if (!workflowChild && background) {
-      const approvalHost = !options.cronManaged && parent.pty.registerSubagentApprovals ? parent.pty : undefined;
-      const adapter = approvalHost && approvalAdapter(driver.id, {
-        args, cwd: workingDirectory, configuration, nativeId: nativeResume ? savedIdentity : undefined, prompt,
-      });
-      const workerArgs = adapter ? [...(isShim ? commandArgs.slice(0, 1) : []), ...adapter.args] : commandArgs;
-      terminal = startWorker(command, workerArgs, workingDirectory, driver, adapter, commandApprovals,
+      const approvalHost = !options.cronManaged && parent?.pty?.registerSubagentApprovals ? parent.pty : undefined;
+      terminal = startWorker(command, commandArgs, workingDirectory, driver, backgroundAdapter, commandApprovals,
         { resumed: Boolean(nativeResume), nativeTotal: usage.nativeTotal, nativeBreakdown: usage.nativeBreakdown },
-        () => approvalHost?.acceptsSubagentApprovalsAutomatically() ?? false);
-      if (adapter) approvalHost.registerSubagentApprovals(terminal, driver.displayName, task);
+        () => Boolean(record?.autonomous || approvalHost?.acceptsSubagentApprovalsAutomatically?.() || parent?.pty?.state?.().autonomous));
+      if (backgroundAdapter && approvalHost) approvalHost.registerSubagentApprovals(terminal, driver.displayName, task);
     } else terminal = workflowChild ? workflowChild.start(workingDirectory)
       : integrated
         ? startOrchestrator({ command, prefix: commandArgs, cwd: workingDirectory, driver,
@@ -1043,17 +1125,268 @@ async function startSession(options, directory, contextStorage, restore, workflo
             markdown: report,
           }),
           loadSkills: () => registry.load(directory),
+          inspectSubagentQueue: () => subagents.inspect({ parentId: id }),
+          onQueueDrain: () => {
+            if (!record?.exited && !record?.stopping && !shuttingDown) scheduleHandoffs(id, record);
+          },
+          onAutonomousChange: enabled => {
+            if (!enabled) return;
+            for (const child of sessions.values()) {
+              if (child && child.parentId === id && child.mode === 'background-subagent' && !child.exited) {
+                child.setAutonomous?.(true);
+              }
+            }
+          },
+          notifyQueuedSubagentFailure: ({ id: childId, task: childTask, error: errMessage }) => {
+            if (!record?.handoffQueue || record.exited || record.stopping || shuttingDown) return;
+            const summary = `Subagente na fila (${childId}) falhou antes de iniciar · ${childTask || 'Tarefa delegada'}\n\n${errMessage}`;
+            record.pty.push({
+              handoff: true,
+              label: '[Repasse · Subagente falhou na fila]',
+              message: childTask || 'Subagente falhou na fila.',
+              source: 'Subagente (fila)',
+              reportText: () => summary,
+              preparePrompt: () => buildHandoffTurnPrompt(
+                record,
+                id,
+                () => memory.handoffContinuationPrompt([{
+                  task: childTask || 'Tarefa delegada',
+                  agent: 'Subagente',
+                  exitCode: 125,
+                  result: errMessage,
+                }]),
+                undefined,
+              ),
+            });
+          },
           listChatChildren: async () => {
             const { agents } = await memory.getContext(contextStorage, contextId, { sessionId: id });
             return agents.filter(agent => agent.parentId === id && agent.mode === 'background-subagent').map(agent => {
               const live = sessions.get(agent.id);
               const exitCode = live?.exitCode ?? agent.exitCode;
+              const approvalsCount = live && !live.exited
+                ? (live.pty?.approvals?.().length ?? 0) + (live.pty?.questions?.().length ?? 0)
+                : 0;
               const status = live?.stopping || agent.interrupted || exitCode === 130 ? 'interrupted'
                 : exitCode === 0 ? 'completed' : exitCode !== undefined ? 'failed'
-                  : live || agent.live ? 'running' : 'unknown';
-              return { id: agent.id, task: agent.task, provider: agent.driver, model: agent.effective?.model ?? agent.model ?? null,
-                effort: agent.effective?.effort ?? agent.effort ?? null, startedAt: agent.startedAt, status, exitCode };
+                  : approvalsCount > 0 ? 'waiting_approval'
+                    : live || agent.live ? 'running' : 'unknown';
+              return {
+                id: agent.id,
+                task: agent.task,
+                provider: agent.driver,
+                model: agent.effective?.model ?? agent.model ?? null,
+                effort: agent.effective?.effort ?? agent.effort ?? null,
+                startedAt: agent.startedAt,
+                ...(agent.endedAt ? { endedAt: agent.endedAt } : {}),
+                status,
+                ...(exitCode !== undefined ? { exitCode } : {}),
+                ...(agent.subagentScope ? { scope: agent.subagentScope } : {}),
+                ...(agent.worktree ? { worktree: { branch: agent.worktree.branch, path: agent.worktree.path } } : {}),
+                ...(agent.delivery ? { delivery: agent.delivery } : {}),
+                ...(approvalsCount > 0 ? { approvalsCount } : {}),
+              };
             });
+          },
+          readChatChild: async (childId, { offset = 0, limit = 4000 } = {}) => {
+            const live = sessions.get(childId);
+            if (live && live.parentId === id && live.mode === 'background-subagent' && live.contextStorage === contextStorage && live.contextId === contextId) {
+              const approvalsCount = !live.exited
+                ? (live.pty?.approvals?.().length ?? 0) + (live.pty?.questions?.().length ?? 0)
+                : 0;
+              const rawReport = live.fullReport ?? live.report ?? '';
+              const status = live.stopping || live.interrupted || live.exitCode === 130 ? 'interrupted'
+                : live.exitCode === 0 ? 'completed' : live.exitCode !== undefined ? 'failed'
+                  : approvalsCount > 0 ? 'waiting_approval' : 'running';
+              const slice = rawReport.slice(offset, offset + limit);
+              return {
+                id: childId,
+                task: live.task,
+                provider: live.driver,
+                model: live.effective?.model ?? live.model ?? null,
+                effort: live.effective?.effort ?? live.effort ?? null,
+                startedAt: live.startedAt,
+                status,
+                ...(live.exitCode !== undefined ? { exitCode: live.exitCode } : {}),
+                ...(live.worktree ? { worktree: { branch: live.worktree.branch, path: live.worktree.path } } : {}),
+                ...(live.usage ? { usage: live.usage } : {}),
+                ...(approvalsCount > 0 ? { approvalsCount } : {}),
+                report: slice,
+                reportLength: rawReport.length,
+                nextOffset: offset + slice.length < rawReport.length ? offset + slice.length : null,
+                ...(live.reportPath ? { reportPath: live.reportPath } : {}),
+              };
+            }
+            let saved;
+            try { saved = await memory.readAgent(contextStorage, contextId, childId); }
+            catch { return null; }
+            if (saved.parentId !== id || saved.mode !== 'background-subagent') return null;
+            let rawReport = saved.handoff || saved.result || '';
+            const reportFile = path.join(contextStorage, 'contexts', contextId, 'sessions', childId + '.report.txt');
+            if (saved.reportSaved && fs.existsSync(reportFile)) {
+              try { rawReport = fs.readFileSync(reportFile, 'utf8'); } catch {}
+            }
+            const status = saved.interrupted || saved.exitCode === 130 ? 'interrupted'
+              : saved.exitCode === 0 ? 'completed' : saved.exitCode !== undefined ? 'failed' : 'unknown';
+            const slice = rawReport.slice(offset, offset + limit);
+            return {
+              id: childId,
+              task: saved.task,
+              provider: saved.driver,
+              model: saved.effective?.model ?? saved.model ?? null,
+              effort: saved.effective?.effort ?? saved.effort ?? null,
+              startedAt: saved.startedAt,
+              ...(saved.endedAt ? { endedAt: saved.endedAt } : {}),
+              status,
+              ...(saved.exitCode !== undefined ? { exitCode: saved.exitCode } : {}),
+              ...(saved.subagentScope ? { scope: saved.subagentScope } : {}),
+              ...(saved.worktree ? { worktree: { branch: saved.worktree.branch, path: saved.worktree.path } } : {}),
+              ...(saved.delivery ? { delivery: saved.delivery } : {}),
+              ...(saved.usage ? { usage: saved.usage } : {}),
+              report: slice,
+              reportLength: rawReport.length,
+              nextOffset: offset + slice.length < rawReport.length ? offset + slice.length : null,
+              ...(saved.reportSaved ? { reportPath: reportFile } : {}),
+            };
+          },
+          cancelChatChild: async (childId, reason) => {
+            if (subagents.cancel(childId, new Error(reason || 'Subagente cancelado na fila via MCP.'))) {
+              return {
+                id: childId,
+                previousStatus: 'queued',
+                status: 'interrupted',
+                cancelledFromQueue: true,
+                message: `Subagente ${childId} removido da fila.`,
+              };
+            }
+            const live = sessions.get(childId);
+            if (live && live.parentId === id && live.mode === 'background-subagent') {
+              if (live.exited) {
+                return {
+                  id: childId,
+                  task: live.task,
+                  previousStatus: live.exitCode === 0 ? 'completed' : live.interrupted ? 'interrupted' : 'failed',
+                  status: live.exitCode === 0 ? 'completed' : live.interrupted ? 'interrupted' : 'failed',
+                  cancelledFromQueue: false,
+                  alreadyFinished: true,
+                  message: `Subagente ${childId} já havia encerrado.`,
+                };
+              }
+              await stopSession(live).catch(() => {});
+              await live.finished?.catch?.(() => {});
+              subagents.releaseById(childId);
+              return {
+                id: childId,
+                task: live.task,
+                previousStatus: 'running',
+                status: 'interrupted',
+                cancelledFromQueue: false,
+                message: `Subagente ${childId} interrompido.`,
+              };
+            }
+            let saved;
+            try { saved = await memory.readAgentRecord(contextStorage, contextId, childId); }
+            catch { return null; }
+            if (saved.parentId !== id || saved.mode !== 'background-subagent') return null;
+            const prev = saved.interrupted ? 'interrupted' : saved.exitCode === 0 ? 'completed' : 'failed';
+            return {
+              id: childId,
+              task: saved.task,
+              previousStatus: prev,
+              status: prev,
+              cancelledFromQueue: false,
+              alreadyFinished: true,
+              message: `Subagente ${childId} já estava em estado "${prev}".`,
+            };
+          },
+          resumeChatChild: async (childId, extraPrompt, childSignal) => {
+            const saved = await memory.readAgent(contextStorage, contextId, childId);
+            if (saved.parentId !== id || saved.mode !== 'background-subagent') {
+              throw new Error('Subagente não encontrado neste chat.');
+            }
+            if (saved.exitCode === 0) {
+              throw new Error('O subagente já foi concluído com sucesso.');
+            }
+            const activeChild = sessions.get(childId);
+            if (activeChild && !activeChild.exited) {
+              throw new Error('Este subagente ainda está em execução.');
+            }
+            const nextPrompt = extraPrompt
+              ? `${saved.task}\n\nInstrução adicional ao retomar:\n${extraPrompt}`
+              : saved.task;
+            const childDriver = saved.driver || Object.values(drivers).find(candidate => candidate.displayName === saved.agent)?.id || driver.id;
+            const session = await launchSession({
+              driver: childDriver,
+              mode: 'background-subagent',
+              contextId,
+              parentId: id,
+              prompt: nextPrompt,
+              model: saved.model,
+              effort: saved.effort,
+              subagentScope: saved.subagentScope,
+              cavemanMode: terminal.state().cavemanMode,
+              allowQueued: true,
+            }, directory, contextStorage, { previous: saved, fresh: false }, undefined, childSignal);
+            if (!session.queued) emit({ type: 'session-launched', session });
+            return { ...session, status: session.queued ? 'queued' : 'running' };
+          },
+          listContextSessions: async ({ includeArchived = false } = {}) => {
+            const { agents } = await memory.getContext(contextStorage, contextId);
+            const items = [];
+            for (const agent of agents) {
+              const live = sessions.get(agent.id);
+              const isLive = Boolean(live && !live.exited);
+              if (!includeArchived && !isLive && agent.mode !== 'background-subagent') continue;
+              const status = isLive
+                ? ((live.pty?.approvals?.().length ?? 0) > 0 ? 'waiting_approval' : 'running')
+                : agent.interrupted ? 'interrupted' : agent.exitCode === 0 ? 'completed' : agent.exitCode !== undefined ? 'failed' : 'archived';
+              items.push({
+                id: agent.id,
+                title: agent.customTitle || agent.title || agent.task || agent.agent,
+                task: agent.task,
+                driver: agent.driver,
+                name: agent.agent,
+                mode: agent.mode,
+                integrated: Boolean(agent.integrated),
+                parentId: agent.parentId ?? null,
+                status,
+                live: isLive,
+                isCurrent: agent.id === id,
+                ...(agent.worktree ? { worktree: { branch: agent.worktree.branch, path: agent.worktree.path } } : {}),
+              });
+            }
+            return items;
+          },
+          closeContextSession: async (targetId, { reason = undefined, hide = true, inspectOnly = false } = {}) => {
+            const live = sessions.get(targetId);
+            const isSameContextLive = Boolean(live && live.contextStorage === contextStorage && live.contextId === contextId);
+            let saved = null;
+            if (!isSameContextLive) {
+              try { saved = await memory.readAgentRecord(contextStorage, contextId, targetId); }
+              catch { saved = null; }
+            }
+            if (!isSameContextLive && !saved) return null;
+            const info = {
+              id: targetId,
+              title: live?.description?.customTitle || live?.title || saved?.customTitle || saved?.title || live?.task || saved?.task || targetId,
+              task: live?.task || saved?.task || '',
+              mode: live?.mode || saved?.mode || 'interactive',
+              isSelf: targetId === id,
+              isChildOfCurrent: (live?.parentId ?? saved?.parentId) === id && (live?.mode ?? saved?.mode) === 'background-subagent',
+              live: Boolean(live && !live.exited),
+            };
+            if (inspectOnly) return info;
+            if (targetId === id) {
+              // Defer self-close slightly so the MCP JSON-RPC reply reaches the model before teardown.
+              setTimeout(() => {
+                void controller.closeSession(targetId, { project: directory, contextId, hide, source: 'mcp' })
+                  .catch(error => console.warn('MCP self close:', error?.message || error));
+              }, 150);
+              return { id: targetId, status: 'closing', hidden: hide, reason: reason ?? null, message: 'Encerramento da sessão atual agendado.' };
+            }
+            await controller.closeSession(targetId, { project: directory, contextId, hide, source: 'mcp' });
+            subagents.releaseById(targetId);
+            return { id: targetId, status: 'closed', hidden: hide, reason: reason ?? null, message: `Sessão ${targetId} encerrada.` };
           },
           cronActions: {
             create: input => cronScheduler.create({ ...input, parentId: id, project: directory, contextId: context.id }),
@@ -1065,6 +1398,7 @@ async function startSession(options, directory, contextStorage, restore, workflo
             const session = await launchSession({ ...child.configuration, driver: child.driver, mode: 'background-subagent',
               contextId, parentId: id, reservedId: child.id, prompt: child.task, workflowManaged: Boolean(child.workflowManaged),
               taskId: child.taskId, taskRole: child.role, autoRouted: true, subagentScope: child.scope, onWait: child.onWait,
+              isolateWorktree: Boolean(child.isolateWorktree),
               cavemanMode: terminal.state().cavemanMode },
               directory, contextStorage, undefined, undefined, child.signal);
             emit({ type: 'session-launched', session });
@@ -1114,6 +1448,23 @@ async function startSession(options, directory, contextStorage, restore, workflo
     parentId: parentRecord?.id, workflowChild: Boolean(workflowChild), cronManaged: Boolean(options.cronManaged), startedAt, model: configuration.model, effort: configuration.effort,
     directory, workingDirectory, worktree: sessionWorktree,
     usage, cavemanMode, promptSync,
+    autonomous: background ? Boolean(options.autonomous ?? parent?.pty?.state?.().autonomous ?? false) : undefined,
+    releaseSubagent,
+    setAutonomous: background ? enabled => {
+      if (record.exited || record.stopping) return false;
+      const next = Boolean(enabled);
+      record.autonomous = next;
+      if (next) {
+        for (const approval of terminal.approvals?.() ?? []) {
+          terminal.decide?.(approval.id, true);
+        }
+      }
+      const approvals = terminal.approvals?.() ?? [];
+      const questions = terminal.questions?.() ?? [];
+      emit({ type: 'session-activity', id, activity: { running: !record.exited, queued: 0, approvals: approvals.length, questions: questions.length } });
+      updated();
+      return true;
+    } : undefined,
     handoffQueue: integrated ? new Set() : undefined,
     subagentQueue: background ? undefined : new AbortController(),
     conversation: integrated || background ? conversationLog(previousConversation) : undefined,
@@ -1259,6 +1610,9 @@ async function startSession(options, directory, contextStorage, restore, workflo
     record.exited = true;
     record.savingExit = true;
     releaseSubagent?.();
+    if (background) {
+      emit({ type: 'session-activity', id, activity: { running: false, queued: 0, approvals: 0, questions: 0 } });
+    }
     record.subagentQueue?.abort(new Error('O orquestrador foi encerrado.'));
     if (integrated) cronScheduler.clearForParent(id, 'Chat encerrado.');
     record.cancelLimitsProbe?.();
@@ -1277,6 +1631,23 @@ async function startSession(options, directory, contextStorage, restore, workflo
       return complete(record.exitCode, fullReport ?? report);
     }).finally(resolveFinished);
   });
+  if (background) {
+    let bgPreviewTimer;
+    terminal.onPreview?.(() => {
+      bgPreviewTimer ??= setTimeout(() => {
+        bgPreviewTimer = undefined;
+        if (sessions.get(id) === record) emit({ type: 'conversation-preview', id, preview: terminal.preview() });
+      }, 40);
+    });
+    const emitBgActivity = () => {
+      const approvals = terminal.approvals?.() ?? [];
+      const questions = terminal.questions?.() ?? [];
+      emit({ type: 'session-activity', id, activity: { running: !record.exited, queued: 0, approvals: approvals.length, questions: questions.length } });
+      updated();
+    };
+    terminal.onApproval?.(emitBgActivity);
+    emitBgActivity();
+  }
   if (integrated) {
     let previewTimer;
     terminal.onPreview(() => {
@@ -1358,6 +1729,10 @@ function stopSession(session) {
       });
       const timeout = setTimeout(() => {
         onExit.dispose();
+        if (session.mode === 'background-subagent') {
+          session.releaseSubagent?.();
+          subagents.releaseById(session.id);
+        }
         reject(new Error('O processo não confirmou o encerramento da sessão.'));
       }, 5000);
       try {

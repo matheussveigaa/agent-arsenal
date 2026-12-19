@@ -31,9 +31,11 @@ async function tryChatMcp(url, prompt, { discover = false, provider } = {}) {
   const { tools } = await rpc('tools/list');
   const names = tools.map(tool => tool.name);
   const base = ['list_skills', 'read_skill', 'list_subagent_providers', 'list_subagent_models', 'list_subagents', 'launch_subagent'];
-  const withCrons = [...base, 'schedule_cron', 'list_crons', 'pause_cron', 'cancel_cron'];
+  const optional = ['read_subagent', 'cancel_subagent', 'resume_subagent', 'list_sessions', 'close_session',
+    'schedule_cron', 'list_crons', 'pause_cron', 'cancel_cron'];
+  const allowed = new Set([...base, ...optional]);
   check.ok(
-    JSON.stringify(names) === JSON.stringify(base) || JSON.stringify(names) === JSON.stringify(withCrons),
+    base.every(tool => names.includes(tool)) && names.every(tool => allowed.has(tool)),
     `Unexpected MCP tools: ${names.join(', ')}`,
   );
   const catalog = await call('list_skills');

@@ -24,6 +24,8 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
   let closed = false;
   let finishing;
   let forceExit;
+  let exitDrainTimer;
+  let killDrainTimer;
   let stopping = false;
   const approvals = new Map();
   const questions = new Map();
@@ -146,20 +148,43 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
     }
   });
   processHandle.stderr.setEncoding('utf8').on('data', output);
-  processHandle.once('error', error => {
-    spawnFailed = true;
-    output(error.message);
-  });
-  processHandle.once('close', (code, signal) => {
+  function finalizeClose(code, signal) {
+    if (closed) return;
     closed = true;
     clearTimeout(forceExit);
+    clearTimeout(exitDrainTimer);
+    clearTimeout(killDrainTimer);
     if (!oversized) decode(line);
-    const exitCode = spawnFailed ? 125 : finishing ?? (adapter && code === 0 ? 1 : code ?? (signal ? 130 : 1));
+    const exitCode = spawnFailed ? 125
+      : finishing !== undefined ? (finishing !== 0 && code && code !== 0 ? code : finishing)
+        : (adapter && code === 0 ? 1 : code ?? (signal ? 130 : 1));
     if (exitCode !== 0 && drafts.size) output([...drafts.values()].join('\n\n'), 'assistant');
     clearApprovals();
     events.emit('exit', { exitCode, report: exitCode === 0 ? report : '', reportTail: exitCode === 0 ? reportTail : '',
       ...(exitCode === 0 && fullReport !== report ? { fullReport } : {}) });
+  }
+  function destroyStreams() {
+    try { processHandle.stdin?.destroy(); } catch {}
+    try { processHandle.stdout?.destroy(); } catch {}
+    try { processHandle.stderr?.destroy(); } catch {}
+  }
+  processHandle.once('error', error => {
+    spawnFailed = true;
+    output(error.message);
+    if (!processHandle.pid) queueMicrotask(() => finalizeClose(125, null));
   });
+  processHandle.once('exit', (code, signal) => {
+    if (closed) return;
+    // If a grandchild process inherited stdout/stderr handles (common on Windows),
+    // Node's 'close' event may never fire even after the worker process already exited.
+    exitDrainTimer = setTimeout(() => {
+      if (closed) return;
+      destroyStreams();
+      finalizeClose(code, signal);
+    }, 1500);
+    exitDrainTimer.unref?.();
+  });
+  processHandle.once('close', (code, signal) => finalizeClose(code, signal));
 
   function subscribe(event, callback) {
     events.on(event, callback);
@@ -167,19 +192,32 @@ function startWorker(command, args, cwd, driver, adapter, commandApprovals, usag
   }
 
   function kill() {
-      stopping = true;
-      clearApprovals();
-      if (closed || !processHandle.pid || processHandle.exitCode !== null || processHandle.signalCode !== null) return;
-      if (!windows) {
-        try { process.kill(-processHandle.pid, 'SIGKILL'); } catch (error) {
-          if (error.code !== 'ESRCH') throw error;
-        }
-        return;
+    stopping = true;
+    clearApprovals();
+    try { processHandle.stdin?.destroy(); } catch {}
+    if (closed) return;
+    const alreadyExited = processHandle.exitCode !== null || processHandle.signalCode !== null;
+    if (!processHandle.pid || alreadyExited) {
+      destroyStreams();
+      finalizeClose(processHandle.exitCode ?? 130, processHandle.signalCode);
+      return;
+    }
+    if (!windows) {
+      try { process.kill(-processHandle.pid, 'SIGKILL'); } catch (error) {
+        if (error.code !== 'ESRCH') throw error;
       }
+    } else {
       const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
       execFile(taskkill, ['/pid', String(processHandle.pid), '/t', '/f'], { windowsHide: true, timeout: 3000 }, error => {
         if (error && !closed && processHandle.exitCode === null && processHandle.signalCode === null) processHandle.kill();
       });
+    }
+    killDrainTimer ??= setTimeout(() => {
+      if (closed) return;
+      destroyStreams();
+      finalizeClose(processHandle.exitCode ?? 130, processHandle.signalCode ?? 'SIGKILL');
+    }, 2500);
+    killDrainTimer.unref?.();
   }
   return {
     onData: callback => subscribe('data', callback),

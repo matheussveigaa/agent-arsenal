@@ -794,7 +794,7 @@ async function verifyChatHistory(app, task) {
       await app.run('document.querySelector(".launch .primary").click()');
       await waitFor(() => app.run('document.querySelector(\'[aria-label="Conversa do subagente"] .conversation-message.user\')?.textContent.includes("Revisar a tarefa")'));
       await verifySessionTitle(app, '.terminal-session-members', child, 'Revisar a tarefa');
-      await waitFor(() => app.run('document.querySelector(".conversation-status")?.textContent.includes("Em execução")'));
+      await waitFor(() => app.run('(() => { const status = document.querySelector(".conversation-status[data-activity-state=\\"running\\"]"); const text = status?.textContent || ""; return text.includes("Em execução") || text.includes("worker-ready"); })()'));
       await waitFor(() => app.run('Boolean(document.querySelector(".conversation-tools summary"))'));
       await app.run('document.querySelector(".conversation-tools summary").click()');
       await waitFor(() => app.run('document.querySelector(".conversation-tool summary")?.textContent.includes("worker-ready")'));

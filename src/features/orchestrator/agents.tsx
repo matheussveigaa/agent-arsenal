@@ -1,6 +1,6 @@
 import { EmptyState, ErrorAlert, Modal } from '../../shared/ui/ui';
 import { SegmentedControl, StatusBadge } from '../../shared/ui/patterns';
-import { GitBranch, Network, PencilLine, Plus, TerminalSquare, Trash2 } from 'lucide-react';
+import { Clock, GitBranch, Network, PencilLine, Plus, TerminalSquare, Trash2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
 import { normalizeCustomSessionTitle, SESSION_TITLE_LIMIT, summarizeSessionTitle } from '../../../shared/session-title.mjs';
@@ -8,7 +8,7 @@ import { TerminalSearch, textMatches } from '../terminal/terminal-search';
 import type { Delivery } from './orchestrator';
 import type { SessionModel } from './session-models';
 import { ProviderIcon } from '../../shared/ui/providers';
-import type { SessionWorktree } from '../../../shared/ipc';
+import type { SessionWorktree, SubagentQueuePendingItem } from '../../../shared/ipc';
 import './agents.css';
 
 export type AgentSession = {
@@ -153,24 +153,45 @@ export function DeleteSessionButton({ session, disabled, onDelete }: {
 
 type AgentTreeFilter = 'all' | 'running' | 'handoff';
 
-export function AgentTree({ groups, currentId, select, delegate, onDelete, closing }: {
+export function formatSubagentQueueReason(item: SubagentQueuePendingItem, limit?: number) {
+  if (item.waitReason === 'slot_limit') {
+    return limit ? `Aguardando vaga (${limit}/${limit} em uso)` : 'Aguardando vaga na fila';
+  }
+  const blockers = (item.blockedBy ?? []).map(entry => entry.task || entry.id).filter(Boolean).slice(0, 2);
+  if (blockers.length) return `Conflito de escopo · ${blockers.join(', ')}`;
+  return 'Aguardando liberação do escopo';
+}
+
+export function AgentTree({ groups, currentId, select, delegate, onDelete, closing, queuedSubagents = [], queueLimit, onCancelQueued }: {
   groups: SessionGroup[];
   currentId?: string;
   select(id: string): void;
   delegate(id: string): void;
   onDelete(session: AgentSession, host: Document): void;
   closing: string[];
+  queuedSubagents?: SubagentQueuePendingItem[];
+  queueLimit?: number;
+  onCancelQueued?(id: string): void;
 }) {
   const [filter, setFilter] = useState<AgentTreeFilter>('all');
   const allSessions = groups.flatMap(group => [...(group.root ? [group.root] : []), ...group.children]);
   const runningCount = allSessions.filter(isSessionRunning).length;
+  const queuedCount = queuedSubagents.length;
   const handoffCount = allSessions.filter(session => Boolean(session.delivery)).length;
+  const queuedByParent = new Map<string, SubagentQueuePendingItem[]>();
+  for (const item of queuedSubagents) {
+    const key = item.parentId ?? '';
+    const list = queuedByParent.get(key) ?? [];
+    list.push(item);
+    queuedByParent.set(key, list);
+  }
 
   const filteredGroups = filter === 'all' ? groups : groups.map(group => {
     const matches = (session: AgentSession) => filter === 'running' ? isSessionRunning(session) : Boolean(session.delivery);
     const rootMatches = group.root ? matches(group.root) : false;
     const matchingChildren = group.children.filter(matches);
-    if (!rootMatches && !matchingChildren.length) return null;
+    const hasQueued = filter === 'running' && (queuedByParent.get(group.id)?.length ?? 0) > 0;
+    if (!rootMatches && !matchingChildren.length && !hasQueued) return null;
     return { ...group, children: matchingChildren };
   }).filter((group): group is SessionGroup => Boolean(group));
 
@@ -201,12 +222,12 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
     <div className="agent-tree-heading">
       <div className="agent-tree-title">
         <h2><Network size={18}/> Orquestração do contexto</h2>
-        <span>{groups.filter(group => group.root && isSessionRunning(group.root)).length} orquestradores e {groups.flatMap(group => group.children).filter(isSessionRunning).length} subagentes em execução</span>
+        <span>{groups.filter(group => group.root && isSessionRunning(group.root)).length} orquestradores e {groups.flatMap(group => group.children).filter(isSessionRunning).length} subagentes em execução{queuedCount > 0 ? ` · ${queuedCount} na fila` : ''}</span>
       </div>
       {groups.length > 0 && <SegmentedControl<AgentTreeFilter> className="agent-tree-filters" label="Filtrar sessões"
         value={filter} onChange={setFilter} options={[
-          { value: 'all', label: 'Todas (' + allSessions.length + ')' },
-          { value: 'running', label: 'Em execução (' + runningCount + ')' },
+          { value: 'all', label: 'Todas (' + (allSessions.length + queuedCount) + ')' },
+          { value: 'running', label: 'Em execução (' + (runningCount + queuedCount) + ')' },
           { value: 'handoff', label: 'Com repasse (' + handoffCount + ')' },
         ]}/>}
     </div>
@@ -224,7 +245,30 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
         </div>
         {group.root ? openSession(group.root) : <p className="agent-root-closed">{group.id ? group.name + ' · terminal fechado' : group.name}</p>}
       </div>
-      {group.children.length > 0 && <ul className="agent-children">
+      {(group.children.length > 0 || (filter !== 'handoff' && (queuedByParent.get(group.id)?.length ?? 0) > 0)) && <ul className="agent-children">
+        {filter !== 'handoff' && (queuedByParent.get(group.id) ?? []).map(item => {
+          const reason = formatSubagentQueueReason(item, queueLimit);
+          return <li key={'queued-' + (item.id ?? item.position)} className="agent-queued-item">
+            <Clock size={15} aria-hidden="true"/>
+            <div>
+              <span className="agent-role">Subagente na fila · #{item.position}</span>
+              <div className="agent-session-row">
+                <div className="agent-open agent-queued-card" title={reason}>
+                  {item.driver ? <ProviderIcon id={item.driver} displayName={item.driver} decorative={false} className={'session-provider-icon ' + item.driver}/> : <TerminalSquare size={15} aria-hidden="true"/>}
+                  <span className="agent-session-details">
+                    <strong title={item.task || 'Subagente'}>{item.task || 'Subagente'}</strong>
+                    <small title={reason}>{reason}</small>
+                  </span>
+                  <StatusBadge className="agent-status tone-handoff">Na fila</StatusBadge>
+                </div>
+                {item.id && onCancelQueued && <button type="button" className="session-delete"
+                  title="Cancelar subagente na fila"
+                  aria-label={`Cancelar subagente na fila · ${item.task || item.id.slice(0, 8)}`}
+                  onClick={() => onCancelQueued(item.id!)}><X size={15} aria-hidden="true"/></button>}
+              </div>
+            </div>
+          </li>;
+        })}
         {group.children.map(child => <li key={child.id}>
           <GitBranch size={15} aria-hidden="true"/>
           <div><span className="agent-role">Subagente</span>{openSession(child)}</div>
