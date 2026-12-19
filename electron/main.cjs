@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const { summarizeSessionTitle } = require('../shared/session-title.mjs');
 const pty = require('node-pty');
 const chokidar = require('chokidar');
-const { createDrivers, antigravityQuotaArgs, claudeQuotaArgs } = require('./providers/registry.cjs');
+const { createDrivers, approvalAdapter, antigravityQuotaArgs, claudeQuotaArgs } = require('./providers/registry.cjs');
 const { trackAntigravityTerminal } = require('./providers/antigravity/terminal.cjs');
 const { SkillRegistry } = require('./services/registry.cjs');
 const { resolveSkills, buildSkillRequest } = require('./services/session-skills.cjs');
@@ -973,9 +973,17 @@ async function startSession(options, directory, contextStorage, restore, workflo
       ? createCheckpointStore(memory.sessionCheckpointsDir(contextStorage, context.id, id))
       : undefined;
     let activeTurnStartSeq = null;
-    terminal = workflowChild ? workflowChild.start(workingDirectory) : background
-      ? startWorker(command, commandArgs, workingDirectory, driver, undefined, undefined,
-        { resumed: Boolean(nativeResume), nativeTotal: usage.nativeTotal })
+    if (!workflowChild && background) {
+      const approvalHost = !options.cronManaged && parent.pty.registerSubagentApprovals ? parent.pty : undefined;
+      const adapter = approvalHost && approvalAdapter(driver.id, {
+        args, cwd: workingDirectory, configuration, nativeId: nativeResume ? savedIdentity : undefined, prompt,
+      });
+      const workerArgs = adapter ? [...(isShim ? commandArgs.slice(0, 1) : []), ...adapter.args] : commandArgs;
+      terminal = startWorker(command, workerArgs, workingDirectory, driver, adapter, commandApprovals,
+        { resumed: Boolean(nativeResume), nativeTotal: usage.nativeTotal, nativeBreakdown: usage.nativeBreakdown },
+        () => approvalHost?.acceptsSubagentApprovalsAutomatically() ?? false);
+      if (adapter) approvalHost.registerSubagentApprovals(terminal, driver.displayName, task);
+    } else terminal = workflowChild ? workflowChild.start(workingDirectory)
       : integrated
         ? startOrchestrator({ command, prefix: commandArgs, cwd: workingDirectory, driver,
           configuration, nativeId: nativeResume ? savedIdentity : undefined, newIdentity, commandApprovals, usage,
