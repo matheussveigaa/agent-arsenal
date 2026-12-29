@@ -96,3 +96,14 @@ export const SearchField = forwardRef<HTMLInputElement, SearchProps>(function Se
     </IconButton> : shortcut && <kbd aria-hidden="true">{shortcut}</kbd>}
   </div>;
 });
+
+/** Caixa de seleção com rótulo clicável e descrição opcional, para opções dentro de diálogos e formulários. */
+export function CheckboxField({ label, hint, className = '', id, ...props }: Omit<InputHTMLAttributes<HTMLInputElement>, 'type'> & { label: ReactNode; hint?: ReactNode }) {
+  const generated = useId();
+  const inputId = id ?? generated;
+  return <div className={`ui-checkbox ${className}`}>
+    <input {...props} id={inputId} type="checkbox" aria-describedby={hint ? `${inputId}-hint` : undefined}/>
+    <label htmlFor={inputId}>{label}</label>
+    {hint && <small id={`${inputId}-hint`} className="ui-field-hint">{hint}</small>}
+  </div>;
+}

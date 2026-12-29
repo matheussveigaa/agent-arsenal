@@ -10,6 +10,9 @@ const { extractOrchestratorContext, workflowSummary, stepOutcome, nextWorkflowSt
 const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode, parseCavemanMode } = require('./caveman.cjs');
 const { subagentScopePrompt } = require('./subagent-scheduler.cjs');
 
+const LOOP_DELAY_FINE_SECONDS = 5;
+const LOOP_DELAY_COARSE_STEP = 5;
+
 function startOrchestrator({ command, prefix, cwd, driver, configuration, nativeId, newIdentity, commandApprovals,
   usage = /** @type {any} */ ({}), workflow, saveWorkflow, launchWorkflowChild, loadSkills, launchChatChild,
   cronActions, onPlanReviewReady, loadModels = undefined, chatProviders = { [driver.id]: driver },
@@ -297,7 +300,8 @@ function startOrchestrator({ command, prefix, cwd, driver, configuration, native
       const ticker = setInterval(() => {
         remaining = Math.max(0, remaining - 1);
         waitingLoopDelay = remaining;
-        events.emit('state');
+        // A contagem só precisa de precisão por segundo no fim; antes disso, a cada 5s evita rajadas de eventos.
+        if (remaining <= LOOP_DELAY_FINE_SECONDS || remaining % LOOP_DELAY_COARSE_STEP === 0) events.emit('state');
       }, 1000);
       const timer = setTimeout(() => done('done'), seconds * 1000);
       loopDelayCancel = done;

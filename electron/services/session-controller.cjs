@@ -11,6 +11,7 @@ const { validateMessageImages } = require('./message-images.cjs');
 const { readConversationGitLocal, listBranchPulls } = require('./conversation-git.cjs');
 const { githubPr } = require('./github-pr.cjs');
 const { conversationLog } = require('./conversation-log.cjs');
+const { coalesce } = require('./coalesce.cjs');
 const { invalidateWorkspaceFileCache } = require('./code-workspace.cjs');
 const { createCheckpointStore, isGitRepository } = require('./turn-checkpoints.cjs');
 const { tokenSnapshot, aggregateOrchestratorUsage } = require('../providers/usage.cjs');
@@ -59,6 +60,7 @@ function createSessionController(deps) {
     launchSession,
     stopSession,
     prepareSessionTransfer,
+    cancelQueuedSubagents,
     cronScheduler,
     onEmit,
     githubPrService = githubPr,
@@ -77,9 +79,7 @@ function createSessionController(deps) {
     return () => events.off('event', listener);
   }
 
-  function contextChanged() {
-    emit({ type: 'context-changed' });
-  }
+  const contextChanged = coalesce(() => emit({ type: 'context-changed' }), { wait: 150, maxWait: 600 });
 
   function integratedSession(expected, contextId, id) {
     const storage = selectedMemory(expected);
@@ -239,7 +239,12 @@ function createSessionController(deps) {
     const session = sessions.get(id) ?? activeMemoryRuns.get(id)?.session;
     if (session?.conversation && session.contextStorage === storage && session.contextId === contextId) {
       const usage = await resolveConversationUsage(storage, contextId, id, session.usage, session.mode === 'background-subagent', before);
-      const page = { ...session.conversation.page(before), usage, limits: session.limits };
+      const live = session.conversation;
+      // Sessões retomadas guardam só uma janela recente em memória; o que é mais antigo vem do disco.
+      const olderOnDisk = before !== undefined && live.hasOlder?.() && before <= (live.firstSeq() ?? 0);
+      const older = olderOnDisk ? await memory.readConversationTail(storage, contextId, id, { before }) : undefined;
+      const page = { ...(older ? conversationLog(older.entries, { hasOlder: !older.complete }).page(before) : live.page(before)),
+        usage, limits: session.limits };
       const planReview = before === undefined ? await memory.readPlanReview(storage, contextId, id) : undefined;
       const checkpoints = before === undefined && session.mode !== 'background-subagent'
         ? await readSessionCheckpoints(storage, contextId, id)
@@ -268,9 +273,11 @@ function createSessionController(deps) {
       const usage = await resolveConversationUsage(storage, contextId, id, session.usage, session.mode === 'background-subagent', before);
       return { ...conversationLog().page(before), usage, running: false, queued: 0 };
     }
-    const log = conversationLog(await memory.readConversation(storage, contextId, id));
+    // Só a cauda do arquivo é lida: abrir uma sessão não depende do tamanho do histórico.
+    const tail = await memory.readConversationTail(storage, contextId, id, { before });
+    const log = conversationLog(tail.entries, { hasOlder: !tail.complete });
     const agent = await memory.readAgentRecord(storage, contextId, id);
-    if (!log.revision()) {
+    if (!log.revision() && tail.complete) {
       const { mode, task, result } = agent;
       if (mode === 'background-subagent') {
         log.add({ kind: 'user', text: task });
@@ -382,15 +389,15 @@ function createSessionController(deps) {
         });
         await ownedLive.saveOutput?.(true);
       } else {
-        const entries = await memory.readConversation(storage, contextId, id);
-        const log = conversationLog(entries);
+        const tail = await memory.readConversationTail(storage, contextId, id, { limit: 1 });
+        const log = conversationLog(tail.entries, { hasOlder: !tail.complete });
         log.add({
           kind: 'notice',
           text: noticeText,
           checkpointId: result.checkpointId,
           checkpointPhase: 'pre-restore',
         });
-        await memory.saveConversation(storage, contextId, id, log.history());
+        await memory.appendConversation(storage, contextId, id, log.takeDirty());
       }
 
       const activeRun = activeMemoryRuns.get(id);
@@ -492,10 +499,60 @@ function createSessionController(deps) {
     contextChanged();
   }
 
-  async function deleteAgent(expected, contextId, id) {
+  /**
+   * Exclui uma sessão. Com `includeSubagents`, cancela os subagentes na fila, encerra os ativos e
+   * apaga registros e logs de todos os vinculados antes de excluir o orquestrador.
+   */
+  async function deleteAgent(expected, contextId, id, options = undefined) {
+    const includeSubagents = options?.includeSubagents === true;
+    if (!includeSubagents) {
+      await deleteOneAgent(expected, contextId, id);
+      return { deletedIds: [id] };
+    }
+    const storage = selectedMemory(expected);
+    if (deletingSessions.has(id)) throw new Error('A sessão já está sendo excluída.');
+    // Reserva o orquestrador antes de listar os filhos para que nenhum subagente novo seja lançado.
+    deletingSessions.set(id, { storage, contextId });
+    const deletedIds = [];
+    try {
+      const linkedIds = await collectLinkedSubagents(storage, contextId, id);
+      cancelQueuedSubagents?.(id, linkedIds);
+      const failures = [];
+      for (const childId of linkedIds) {
+        try {
+          await deleteOneAgent(expected, contextId, childId);
+          deletedIds.push(childId);
+        } catch (error) {
+          failures.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (failures.length) {
+        throw new Error(`Não foi possível excluir ${failures.length} subagente(s) vinculado(s): ${failures[0]}`);
+      }
+      await deleteOneAgent(expected, contextId, id, { reserved: true });
+      deletedIds.push(id);
+      return { deletedIds };
+    } finally {
+      deletingSessions.delete(id);
+      contextChanged();
+    }
+  }
+
+  async function collectLinkedSubagents(storage, contextId, parentId) {
+    const ids = new Set(await memory.listLinkedAgentIds(storage, contextId, parentId));
+    for (const live of [...sessions.values(), ...[...activeMemoryRuns.values()].map(run => run.session)]) {
+      if (live?.parentId === parentId && live.contextStorage === storage && live.contextId === contextId) {
+        const liveId = live.description?.id;
+        if (liveId) ids.add(liveId);
+      }
+    }
+    return [...ids];
+  }
+
+  async function deleteOneAgent(expected, contextId, id, { reserved = false } = {}) {
     const storage = selectedMemory(expected);
     const { current: session, record } = await withMemory(storage, async () => {
-      if (deletingSessions.has(id)) throw new Error('A sessão já está sendo excluída.');
+      if (!reserved && deletingSessions.has(id)) throw new Error('A sessão já está sendo excluída.');
       const saved = await memory.readAgent(storage, contextId, id);
       const current = activeMemoryRuns.get(id)?.session ?? sessions.get(id);
       if (current && (current.contextStorage !== storage || current.contextId !== contextId)) {

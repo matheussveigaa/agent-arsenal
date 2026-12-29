@@ -11,8 +11,21 @@ const {
   sessionModelName,
   FILE_NAME: TELEMETRY_HISTORY_FILE,
 } = require('./telemetry-history.cjs');
+const { CACHE_FILE_NAME, createTelemetryScanner, emptyScan } = require('./telemetry-scan.cjs');
 
 const execFileAsync = promisify(execFile);
+
+// Idade máxima da varredura de disco/sessões antes de revalidar em background.
+const SCAN_TTL_MS = 15_000;
+// Amostras de memória dos CLIs (tasklist/proc) reaproveitadas entre sondagens rápidas.
+const CHILD_MEMORY_TTL_MS = 4_000;
+const CHILD_MEMORY_COLD_WAIT_MS = 250;
+// Detecção dos CLIs (where.exe/PowerShell) raramente muda: revalida a cada minuto.
+const BINARY_TTL_MS = 60_000;
+const BINARY_COLD_WAIT_MS = 400;
+// A UI exibe poucos itens; limitar evita payloads enormes pelo IPC.
+const MAX_MODELS_PER_PROVIDER = 20;
+const MAX_PROJECTS_PER_PROVIDER = 20;
 
 function projectStorageKey(directory) {
   const identity = process.platform === 'win32' ? directory.toLowerCase() : directory;
@@ -146,21 +159,6 @@ function extractSessionPids(session) {
   return [];
 }
 
-async function readJsonRecordsFromDir(sessionsDir) {
-  const entries = await safeReaddir(sessionsDir);
-  const records = [];
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-    if (entry.name.endsWith('.chat.json') || entry.name.endsWith('.workflow.json')) continue;
-    try {
-      const raw = await fs.readFile(path.join(sessionsDir, entry.name), 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.id === 'string') records.push(parsed);
-    } catch { /* Ignore malformed or transient files. */ }
-  }
-  return records;
-}
-
 function createTelemetryService(deps) {
   const {
     userDataDir,
@@ -186,6 +184,7 @@ function createTelemetryService(deps) {
 
   const contextMemoryDir = path.join(userDataDir, 'context-memory');
   const personalSkillsDir = path.join(homeDir, '.agent-arsenal', 'skills');
+  const scanner = createTelemetryScanner({ userDataDir, personalSkillsDir });
 
   const knownLocations = [
     {
@@ -261,6 +260,7 @@ function createTelemetryService(deps) {
     'command-approvals-v1',
     'github-skills',
     TELEMETRY_HISTORY_FILE,
+    CACHE_FILE_NAME,
   ]);
 
   function isAllowedPath(targetPath) {
@@ -268,7 +268,33 @@ function createTelemetryService(deps) {
     return isPathInside(userDataDir, targetPath) || isPathInside(personalSkillsDir, targetPath);
   }
 
-  async function collectMemory() {
+  // Memória dos CLIs filhos: tasklist/proc é lento. Sondagens rápidas reaproveitam a última amostra
+  // e atualizam em background; `wait` força uma leitura nova.
+  const childMemory = { at: 0, map: new Map(), inflight: null };
+  function remember(map) {
+    childMemory.at = Date.now();
+    childMemory.map = map;
+    return map;
+  }
+  async function sampleChildMemory(pids, wait) {
+    if (!pids.length) return new Map();
+    if (wait) return remember(await getProcessMemoryByPids(pids));
+    if (childMemory.at && Date.now() - childMemory.at < CHILD_MEMORY_TTL_MS) return childMemory.map;
+    childMemory.inflight ??= getProcessMemoryByPids(pids)
+      .then(remember)
+      .catch(() => childMemory.map)
+      .finally(() => { childMemory.inflight = null; });
+    if (childMemory.at) return childMemory.map; // Amostra antiga basta; a próxima sondagem recebe a nova.
+    let timer;
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(new Map()), CHILD_MEMORY_COLD_WAIT_MS); });
+    try {
+      return await Promise.race([childMemory.inflight, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function collectMemory(wait = true) {
     const collectedAt = now();
     const sys = getSystemMemory();
     const rawMetrics = (() => {
@@ -298,7 +324,7 @@ function createTelemetryService(deps) {
 
     const liveEntries = [...sessions.entries()].filter(([, session]) => session && !session.exited);
     const allChildPids = liveEntries.flatMap(([, session]) => extractSessionPids(session));
-    const childMemoryMap = await getProcessMemoryByPids(allChildPids);
+    const childMemoryMap = await sampleChildMemory(allChildPids, wait);
 
     const activeSessions = liveEntries.map(([id, session]) => {
       const pids = extractSessionPids(session);
@@ -353,7 +379,8 @@ function createTelemetryService(deps) {
     };
   }
 
-  async function collectStorageAndSessions() {
+  // Monta a visão de armazenamento a partir da varredura (já medida e cacheada). Sem I/O de disco.
+  async function composeStorage(scan) {
     const savedProjects = await projectStore().load().catch(() => ({ selected: null, projects: [] }));
     const currentProject = getProject();
     const currentProjectMemory = getProjectMemory();
@@ -368,9 +395,17 @@ function createTelemetryService(deps) {
       hashToProject.set(projectStorageKey(currentProject), currentProject);
     }
 
-    // Measure individual known locations
-    const measuredLocations = await Promise.all(knownLocations.map(async loc => {
-      const stats = await measurePath(loc.path);
+    const statsFor = loc => {
+      if (loc.id === 'user-data') {
+        return { exists: scan.userDataExists, kind: 'directory', sizeBytes: scan.totalBytes, fileCount: scan.totalFiles };
+      }
+      if (loc.id === 'personal-skills') return scan.personalSkills;
+      const top = path.dirname(loc.path) === userDataDir ? scan.top[path.basename(loc.path)] : undefined;
+      return top ? { exists: true, ...top } : { exists: false, kind: 'directory', sizeBytes: 0, fileCount: 0 };
+    };
+
+    const measuredLocations = knownLocations.map(loc => {
+      const stats = statsFor(loc);
       return {
         id: loc.id,
         label: loc.label,
@@ -382,17 +417,14 @@ function createTelemetryService(deps) {
         fileCount: stats.fileCount,
         openable: stats.exists,
       };
-    }));
-
+    });
     const locationById = new Map(measuredLocations.map(item => [item.id, item]));
 
-    // Measure Electron/Chromium cache & other runtime entries in userData
+    // Cache e dados do Electron/Chromium: tudo em userData que não é um local conhecido.
     let electronCacheBytes = 0;
     let electronCacheFiles = 0;
-    const userDataEntries = await safeReaddir(userDataDir);
-    for (const entry of userDataEntries) {
-      if (knownUserDataNames.has(entry.name)) continue;
-      const stats = await measurePath(path.join(userDataDir, entry.name));
+    for (const [name, stats] of Object.entries(scan.top)) {
+      if (knownUserDataNames.has(name)) continue;
       electronCacheBytes += stats.sizeBytes;
       electronCacheFiles += stats.fileCount;
     }
@@ -402,87 +434,40 @@ function createTelemetryService(deps) {
     const personalSkillsBytes = locationById.get('personal-skills')?.sizeBytes ?? 0;
     const appConfigBytes = ['projects', 'workflows', 'telegram', 'command-approvals', 'telemetry-history']
       .reduce((sum, id) => sum + (locationById.get(id)?.sizeBytes ?? 0), 0);
-
     const userDataStats = locationById.get('user-data');
-    const totalUserDataBytes = userDataStats?.sizeBytes ?? (contextMemoryBytes + githubSkillsBytes + appConfigBytes + electronCacheBytes);
-    const totalUserDataFiles = userDataStats?.fileCount ?? 0;
 
-    // Scan each project folder inside context-memory/
-    const projectFolders = (await safeReaddir(contextMemoryDir)).filter(entry => entry.isDirectory());
-    const diskSessions = [];
-    const projects = [];
+    const sessionsByProject = new Map();
+    for (const item of scan.sessions) {
+      if (!item.inTrash) sessionsByProject.set(item.storageKey, (sessionsByProject.get(item.storageKey) ?? 0) + 1);
+    }
+    const cataloguedKeys = new Set((savedProjects.projects ?? []).map(item => projectStorageKey(item.directory)));
 
-    for (const folder of projectFolders) {
-      const storageKey = folder.name;
+    const projects = Object.entries(scan.projects).map(([storageKey, stats]) => {
       const storagePath = path.join(contextMemoryDir, storageKey);
       const projectPath = hashToProject.get(storageKey) ?? null;
-      const projectName = projectPath ? (path.basename(projectPath) || projectPath) : `Projeto removido (${storageKey.slice(0, 8)})`;
       const isSelected = Boolean(
         (currentProjectMemory && path.resolve(currentProjectMemory) === path.resolve(storagePath))
         || (currentProject && projectPath && projectStorageKey(currentProject) === storageKey),
       );
-
-      const folderStats = await measurePath(storagePath);
-      const contextsRoot = path.join(storagePath, 'contexts');
-      const contextFolders = (await safeReaddir(contextsRoot)).filter(entry => entry.isDirectory());
-
-      let sessionsCount = 0;
-      let handoffsCount = 0;
-
-      for (const ctxFolder of contextFolders) {
-        const ctxPath = path.join(contextsRoot, ctxFolder.name);
-        const records = await readJsonRecordsFromDir(path.join(ctxPath, 'sessions'));
-        sessionsCount += records.length;
-        for (const record of records) {
-          diskSessions.push({
-            record,
-            storageKey,
-            projectName,
-            projectPath,
-            inTrash: false,
-          });
-        }
-        const handoffEntries = await safeReaddir(path.join(ctxPath, 'handoffs'));
-        handoffsCount += handoffEntries.filter(entry => entry.isFile() && entry.name.endsWith('.md')).length;
-      }
-
-      // Scan trash (not yet purged)
-      const trashRoot = path.join(storagePath, 'trash');
-      const trashStats = await measurePath(trashRoot);
-      const trashEntries = (await safeReaddir(trashRoot)).filter(entry => entry.isDirectory());
-      for (const trashFolder of trashEntries) {
-        const trashSessions = await readJsonRecordsFromDir(path.join(trashRoot, trashFolder.name, 'payload', 'sessions'));
-        for (const record of trashSessions) {
-          diskSessions.push({
-            record,
-            storageKey,
-            projectName,
-            projectPath,
-            inTrash: true,
-          });
-        }
-      }
-
-      projects.push({
+      return {
         storageKey,
-        projectName,
+        projectName: projectPath ? (path.basename(projectPath) || projectPath) : `Projeto removido (${storageKey.slice(0, 8)})`,
         projectPath,
         storagePath,
         isSelected,
-        isCataloged: Boolean(projectPath && (savedProjects.projects ?? []).some(item => projectStorageKey(item.directory) === storageKey)),
-        sizeBytes: folderStats.sizeBytes,
-        fileCount: folderStats.fileCount,
-        contextsCount: contextFolders.length,
-        sessionsCount,
-        handoffsCount,
-        trashSizeBytes: trashStats.sizeBytes,
-        trashCount: trashEntries.length,
-      });
-    }
+        isCataloged: Boolean(projectPath && cataloguedKeys.has(storageKey)),
+        sizeBytes: stats.sizeBytes,
+        fileCount: stats.fileCount,
+        contextsCount: stats.contexts,
+        sessionsCount: sessionsByProject.get(storageKey) ?? 0,
+        handoffsCount: stats.handoffs,
+        trashSizeBytes: stats.trashSizeBytes,
+        trashCount: stats.trashCount,
+      };
+    });
 
     projects.sort((a, b) => Number(b.isSelected) - Number(a.isSelected) || b.sizeBytes - a.sizeBytes || a.projectName.localeCompare(b.projectName, 'pt-BR'));
 
-    // Add virtual entry for Electron cache if non-empty
     const locations = [...measuredLocations];
     if (electronCacheBytes > 0 || electronCacheFiles > 0) {
       locations.push({
@@ -505,8 +490,8 @@ function createTelemetryService(deps) {
         currentProjectPath: currentProject,
         currentProjectMemoryPath: currentProjectMemory,
         personalSkillsPath: personalSkillsDir,
-        totalUserDataBytes,
-        totalUserDataFiles,
+        totalUserDataBytes: userDataStats?.sizeBytes ?? (contextMemoryBytes + githubSkillsBytes + appConfigBytes + electronCacheBytes),
+        totalUserDataFiles: userDataStats?.fileCount ?? 0,
         contextMemoryBytes,
         appConfigBytes,
         githubSkillsBytes,
@@ -515,21 +500,75 @@ function createTelemetryService(deps) {
         locations,
         projects,
       },
-      diskSessions,
-      hashToProject,
+      diskSessions: scan.sessions,
+      projectMeta: new Map(projects.map(project => [project.storageKey, project])),
     };
   }
 
-  async function collectProviders(diskSessions) {
-    const history = telemetryHistory ? await telemetryHistory.load() : { archivedByProvider: {}, providerLimits: {} };
+  function deriveSession(record) {
+    const primaryDriver = inferDriver(record);
+    const providerTokens = extractSessionProviderTokens(record);
+    const driversInSession = new Set(Object.keys(providerTokens));
+    if (primaryDriver) driversInSession.add(primaryDriver);
+    return {
+      primaryDriver,
+      providerTokens,
+      driversInSession,
+      isSubagent: record.mode === 'background-subagent',
+      model: sessionModelName(record),
+      timestamp: typeof record.endedAt === 'string' ? record.endedAt
+        : typeof record.startedAt === 'string' ? record.startedAt : null,
+    };
+  }
 
-    // Detect available binaries for all registered drivers in parallel
-    const driverList = Object.values(drivers);
-    const detected = await Promise.all(driverList.map(async driver => {
+  const derivedByRecord = new WeakMap();
+  function deriveCached(record) {
+    let derived = derivedByRecord.get(record);
+    if (!derived) {
+      derived = deriveSession(record);
+      derivedByRecord.set(record, derived);
+    }
+    return derived;
+  }
+
+  // Detectar CLIs custa processos (where.exe / PowerShell no Windows): resultado em cache com
+  // revalidação em background. `wait` força detecção nova; sem cache e sem `wait`, espera pouco.
+  const binaryCache = { at: 0, byId: new Map(), inflight: null };
+  function refreshBinaries() {
+    binaryCache.inflight ??= Promise.all(Object.values(drivers).map(async driver => {
       let binaryPath = null;
       try { binaryPath = await driver.detectBinaryPath(); } catch { binaryPath = null; }
-      return { driver, binaryPath };
-    }));
+      return [driver.id, binaryPath];
+    })).then(pairs => {
+      const byId = new Map();
+      for (const [id, binaryPath] of pairs) byId.set(id, binaryPath);
+      binaryCache.at = Date.now();
+      binaryCache.byId = byId;
+      return byId;
+    }).finally(() => { binaryCache.inflight = null; });
+    return binaryCache.inflight;
+  }
+
+  async function detectBinaries(wait) {
+    if (wait) return refreshBinaries();
+    if (binaryCache.at && Date.now() - binaryCache.at < BINARY_TTL_MS) return binaryCache.byId;
+    const job = refreshBinaries();
+    if (binaryCache.at) return binaryCache.byId;
+    let timer;
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), BINARY_COLD_WAIT_MS); });
+    try {
+      return await Promise.race([job, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function collectProviders(diskSessions, projectMeta, wait = true) {
+    const [history, binaries] = await Promise.all([
+      telemetryHistory ? telemetryHistory.load() : { archivedByProvider: {}, providerLimits: {} },
+      detectBinaries(wait),
+    ]);
+    const detected = Object.values(drivers).map(driver => ({ driver, binaryPath: binaries?.get(driver.id) ?? null }));
 
     const providerMap = new Map();
     const ensureBucket = (id, meta = {}) => {
@@ -539,6 +578,7 @@ function createTelemetryService(deps) {
           displayName: meta.displayName ?? id,
           cli: meta.cli ?? id,
           available: Boolean(meta.binaryPath),
+          ...(binaries === null ? { detecting: true } : {}),
           binaryPath: meta.binaryPath ?? null,
           totalTokens: 0,
           activeTokens: 0,
@@ -606,19 +646,13 @@ function createTelemetryService(deps) {
         endedAt: record?.endedAt,
       } : record;
 
-      const primaryDriver = inferDriver(effectiveRecord);
-      const providerTokens = extractSessionProviderTokens(effectiveRecord);
-      const driversInSession = new Set(Object.keys(providerTokens));
-      if (primaryDriver) driversInSession.add(primaryDriver);
+      // Registros em disco são imutáveis entre varreduras: reaproveita a derivação já calculada.
+      const derived = liveSession ? deriveSession(effectiveRecord) : deriveCached(effectiveRecord);
+      const { primaryDriver, providerTokens, driversInSession, isSubagent, model } = derived;
       if (!driversInSession.size) return;
 
       const isActive = Boolean(liveSession && !liveSession.exited);
-      const isSubagent = effectiveRecord.mode === 'background-subagent';
-      const model = sessionModelName(effectiveRecord);
-      const timestamp = isActive
-        ? new Date(now()).toISOString()
-        : (typeof effectiveRecord.endedAt === 'string' ? effectiveRecord.endedAt
-          : typeof effectiveRecord.startedAt === 'string' ? effectiveRecord.startedAt : null);
+      const timestamp = isActive ? new Date(now()).toISOString() : derived.timestamp;
 
       for (const driverId of driversInSession) {
         const bucket = ensureBucket(driverId);
@@ -663,14 +697,15 @@ function createTelemetryService(deps) {
 
     for (const item of diskSessions) {
       const id = item.record.id;
+      const meta = projectMeta.get(item.storageKey);
       seenSessionIds.add(id);
       applySessionData({
         id,
         record: item.record,
         liveSession: liveById.get(id),
         storageKey: item.storageKey,
-        projectName: item.projectName,
-        projectPath: item.projectPath,
+        projectName: meta?.projectName ?? item.storageKey,
+        projectPath: meta?.projectPath ?? null,
       });
     }
 
@@ -692,8 +727,8 @@ function createTelemetryService(deps) {
 
     const providers = [...providerMap.values()].map(({ modelsMap, projectsMap, ...rest }) => ({
       ...rest,
-      models: [...modelsMap.values()].sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions || a.model.localeCompare(b.model)),
-      byProject: [...projectsMap.values()].sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions || a.projectName.localeCompare(b.projectName, 'pt-BR')),
+      models: [...modelsMap.values()].sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions || a.model.localeCompare(b.model)).slice(0, MAX_MODELS_PER_PROVIDER),
+      byProject: [...projectsMap.values()].sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions || a.projectName.localeCompare(b.projectName, 'pt-BR')).slice(0, MAX_PROJECTS_PER_PROVIDER),
     }));
 
     const totalTokensAllProviders = providers.reduce((sum, item) => sum + item.totalTokens, 0);
@@ -702,20 +737,49 @@ function createTelemetryService(deps) {
     return { providers, totalTokensAllProviders, totalSessionsAllProviders };
   }
 
-  async function getSnapshot() {
-    const [memory, storage] = await Promise.all([
-      collectMemory(),
-      collectStorageAndSessions(),
+  async function buildSnapshot(scan, scanState, wait) {
+    const storage = await composeStorage(scan);
+    const [memory, usage] = await Promise.all([
+      collectMemory(wait),
+      collectProviders(storage.diskSessions, storage.projectMeta, wait),
     ]);
-    const { providers, totalTokensAllProviders, totalSessionsAllProviders } = await collectProviders(storage.diskSessions);
     return {
       collectedAt: now(),
       memory,
-      providers,
-      totalTokensAllProviders,
-      totalSessionsAllProviders,
+      providers: usage.providers,
+      totalTokensAllProviders: usage.totalTokensAllProviders,
+      totalSessionsAllProviders: usage.totalSessionsAllProviders,
       disk: storage.disk,
+      scan: { state: scanState, scannedAt: scan.scannedAt || null },
     };
+  }
+
+  // Revalida disco/sessões em background sem bloquear quem pediu o snapshot.
+  function revalidateInBackground() {
+    if (scanner.isScanning()) return;
+    scanner.scan().catch(error => console.warn('Telemetry scan:', error.message));
+  }
+
+  // Snapshot completo e atualizado: espera varredura incremental e leituras reais (Atualizar agora).
+  async function getSnapshot() {
+    const scan = await scanner.scan();
+    return buildSnapshot(scan, 'fresh', true);
+  }
+
+  // Stale-while-revalidate: devolve imediatamente o último estado conhecido (memória, disco
+  // persistido ou vazio) e atualiza em background quando passou de SCAN_TTL_MS.
+  async function getCachedSnapshot() {
+    const scan = scanner.current() ?? await scanner.loadPersisted() ?? null;
+    const isFresh = Boolean(scan) && Date.now() - scan.scannedAt < SCAN_TTL_MS;
+    if (!isFresh) revalidateInBackground();
+    const state = !scan ? 'pending' : isFresh && !scanner.isScanning() ? 'fresh' : 'scanning';
+    return buildSnapshot(scan ?? emptyScan(), state, false);
+  }
+
+  // Aquece caches (varredura, CLIs) logo após a inicialização para a 1ª abertura já ter dados.
+  async function warmUp() {
+    await scanner.loadPersisted();
+    await Promise.allSettled([scanner.scan(), refreshBinaries()]);
   }
 
   const failedProbes = new Set();
@@ -733,11 +797,15 @@ function createTelemetryService(deps) {
         if (result.status === 'rejected') failedProbes.add(driverIds[i]);
       });
     }
-    return getSnapshot();
+    return getCachedSnapshot();
   }
 
   return {
     getSnapshot,
+    getCachedSnapshot,
+    warmUp,
+    flushCache: () => scanner.flush(),
+    scanStats: () => scanner.stats(),
     refreshLimits,
     isAllowedPath,
     userDataDir,

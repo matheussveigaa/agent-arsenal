@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Check,
@@ -15,9 +15,16 @@ import type { TelemetryProviderUsage, TelemetrySnapshot } from '../../../shared/
 import type { ProviderLimit } from '../orchestrator/conversation-usage';
 import { ProviderIcon } from '../../shared/ui/providers';
 import { ActionBar, MetricCard, PathActions, SectionHeader, SwitchField } from '../../shared/ui/patterns';
-import { Button, LoadingState, ErrorAlert } from '../../shared/ui/ui';
+import { Button, LoadingState, ErrorAlert, Skeleton } from '../../shared/ui/ui';
 
 import './telemetry.css';
+
+// Auto-refresh de memória/uso (barato: servido do cache do main). Pausa com a janela oculta.
+const AUTO_REFRESH_MS = 5000;
+// Enquanto disco/sessões ainda estão sendo varridos em background, consulta de novo logo.
+const SCAN_REPOLL_MS = 800;
+// A tabela de projetos pode ter centenas de linhas: renderiza em páginas.
+const PROJECT_PAGE_SIZE = 50;
 
 const integerFormat = new Intl.NumberFormat('pt-BR');
 const decimalFormat = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 1 });
@@ -116,31 +123,46 @@ export function TelemetryView() {
     return () => window.clearTimeout(timer);
   }, [nextReset]);
 
-  const load = useCallback(async (silent = false) => {
+  const pendingLoads = useRef(0);
+  const [visibleProjects, setVisibleProjects] = useState(PROJECT_PAGE_SIZE);
+
+  // `force` espera uma varredura completa no main; sem ele a resposta vem do cache na hora.
+  const load = useCallback(async (silent = false, force = false) => {
+    // Evita empilhar consultas quando uma anterior ainda não voltou (auto-refresh x eventos).
+    if (pendingLoads.current > 0 && !force) return;
+    pendingLoads.current += 1;
     if (!silent) setRefreshing(true);
     try {
-      const next = await window.arsenal.telemetrySnapshot();
+      const next = await window.arsenal.telemetrySnapshot(force ? { force: true } : undefined);
       setData(previous => previous && previous.collectedAt > next.collectedAt ? previous : next);
       setError('');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      pendingLoads.current -= 1;
       setLoading(false);
       if (!silent) setRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
-    void load(false);
+    void load(true);
   }, [load]);
 
   useEffect(() => {
     if (!autoRefresh) return;
     const timer = window.setInterval(() => {
-      void load(true);
-    }, 5000);
+      if (!document.hidden) void load(true);
+    }, AUTO_REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [autoRefresh, load]);
+
+  const scanState = data?.scan?.state;
+  useEffect(() => {
+    if (!scanState || scanState === 'fresh') return;
+    const timer = window.setTimeout(() => void load(true), SCAN_REPOLL_MS);
+    return () => window.clearTimeout(timer);
+  }, [scanState, data?.collectedAt, load]);
 
   useEffect(() => {
     return window.arsenal.onEvent(event => {
@@ -220,6 +242,9 @@ export function TelemetryView() {
   const ramTotal = Math.max(1, memory.systemTotalBytes);
   const diskTotal = Math.max(1, disk.totalUserDataBytes);
   const tokensTotal = data.totalTokensAllProviders;
+  // Sem nenhuma varredura ainda: números de disco/sessões seriam parciais, então mostra placeholders.
+  const isPending = data.scan?.state === 'pending';
+  const sized = (bytes: number) => (isPending ? '…' : formatBytes(bytes));
 
   const diskSegments = [
     { id: 'memories', label: 'Memórias e sessões', bytes: disk.contextMemoryBytes, color: '#c5f477' },
@@ -269,12 +294,17 @@ export function TelemetryView() {
   };
 
   return (
-    <section className="telemetry-view" aria-label="Telemetria e armazenamento">
+    <section className="telemetry-view" aria-label="Telemetria e armazenamento" data-telemetry-scan={data.scan?.state ?? 'fresh'}>
       {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
 
       <div className="telemetry-toolbar">
         <div className="telemetry-toolbar-meta">
           <span>Atualizado às <strong>{timeFormat.format(data.collectedAt)}</strong></span>
+          {data.scan && data.scan.state !== 'fresh' && (
+            <span className="telemetry-badge" role="status" data-telemetry-scan-badge={data.scan.state}>
+              <RefreshCw size={12} aria-hidden="true" className="telemetry-spin"/> Atualizando disco e sessões…
+            </span>
+          )}
           <span>Uptime do app: <strong>{formatUptime(memory.uptimeSeconds)}</strong></span>
           <SwitchField className="telemetry-auto-toggle" label="Atualização automática (5s)"
             checked={autoRefresh} onChange={setAutoRefresh}/>
@@ -284,7 +314,7 @@ export function TelemetryView() {
             <Gauge size={14} aria-hidden="true" className={probingLimits ? 'telemetry-spin' : ''}/>
             {probingLimits ? 'Consultando limites…' : 'Atualizar limites'}
           </Button>
-          <Button variant="primary" busy={refreshing} onClick={() => void load(false)}>
+          <Button variant="primary" busy={refreshing} onClick={() => void load(false, true)}>
             <RefreshCw size={14} aria-hidden="true" className={refreshing ? 'telemetry-spin' : ''}/>
             {refreshing ? 'Atualizando…' : 'Atualizar agora'}
           </Button>
@@ -301,26 +331,26 @@ export function TelemetryView() {
           label="Memória da Máquina" icon={<Cpu size={16}/>} value={formatBytes(memory.systemUsedBytes) + ' / ' + formatBytes(memory.systemTotalBytes)}
           detail={formatBytes(memory.systemFreeBytes) + ' livres · ' + memory.cpuCount + ' núcleos de CPU'}/>
         <MetricCard className="telemetry-kpi" classPrefix="telemetry-kpi" data-telemetry-kpi="provider-tokens"
-          label="Consumo de Provedores" icon={<Layers size={16}/>} value={formatTokens(data.totalTokensAllProviders)} unit="tokens"
-          detail={integerFormat.format(data.totalSessionsAllProviders) + ' sessões registradas até ' + dateTimeFormat.format(data.collectedAt)
+          label="Consumo de Provedores" icon={<Layers size={16}/>} value={isPending ? '…' : formatTokens(data.totalTokensAllProviders)} unit="tokens"
+          detail={isPending ? 'Coletando sessões salvas…' : integerFormat.format(data.totalSessionsAllProviders) + ' sessões registradas até ' + dateTimeFormat.format(data.collectedAt)
             + ' · ' + memory.activeSessions.length + ' ativas agora'}/>
         <MetricCard className="telemetry-kpi" classPrefix="telemetry-kpi" data-telemetry-kpi="disk-space"
-          label="Espaço em Disco" icon={<HardDrive size={16}/>} value={formatBytes(disk.totalUserDataBytes)}
-          detail={integerFormat.format(disk.totalUserDataFiles) + ' arquivos · ' + formatBytes(disk.contextMemoryBytes) + ' em memórias'}/>
+          label="Espaço em Disco" icon={<HardDrive size={16}/>} value={sized(disk.totalUserDataBytes)}
+          detail={isPending ? 'Medindo pastas do perfil…' : integerFormat.format(disk.totalUserDataFiles) + ' arquivos · ' + formatBytes(disk.contextMemoryBytes) + ' em memórias'}/>
       </div>
 
       {/* 1. Pastas de configurações e memórias */}
       <section className="telemetry-section" aria-label="Pastas de configurações e memórias">
         <SectionHeader className="telemetry-section-head" title="Pastas de Configurações e Memórias" icon={<FolderOpen size={17}/>}
           description="Caminhos de configurações, sessões, notas e repasses."
-          actions={<span className="telemetry-badge ok">{formatBytes(disk.totalUserDataBytes)} no perfil</span>}/>
+          actions={<span className="telemetry-badge ok">{sized(disk.totalUserDataBytes)} no perfil</span>}/>
 
         {pathError && <ErrorAlert onDismiss={() => setPathError('')}>{pathError}</ErrorAlert>}
         <div className="telemetry-paths-highlight">
           <div className="telemetry-path-card featured" data-telemetry-path="user-data">
             <div className="telemetry-path-card-head">
               <strong>Pasta de configurações do app</strong>
-              <span className="telemetry-badge">{formatBytes(disk.totalUserDataBytes)}</span>
+              <span className="telemetry-badge">{sized(disk.totalUserDataBytes)}</span>
             </div>
             <PathActions className="telemetry-path-actions" buttonClassName="telemetry-mini-btn" pathClassName="telemetry-path-code" path={disk.userDataPath} copied={copiedKey === 'user-data'}
               onOpen={() => void openPath(disk.userDataPath)}
@@ -330,7 +360,7 @@ export function TelemetryView() {
           <div className="telemetry-path-card featured" data-telemetry-path="context-memory">
             <div className="telemetry-path-card-head">
               <strong>Pasta de memórias e sessões</strong>
-              <span className="telemetry-badge">{formatBytes(disk.contextMemoryBytes)}</span>
+              <span className="telemetry-badge">{sized(disk.contextMemoryBytes)}</span>
             </div>
             <PathActions className="telemetry-path-actions" buttonClassName="telemetry-mini-btn" pathClassName="telemetry-path-code" path={disk.contextMemoryPath} copied={copiedKey === 'context-memory'}
               openDisabled={!disk.locations.find(loc => loc.id === 'context-memory')?.exists} onOpen={() => void openPath(disk.contextMemoryPath)}
@@ -361,6 +391,7 @@ export function TelemetryView() {
           <span className="telemetry-badge ok">{formatTokens(tokensTotal)} tokens no total</span>
         </div>
 
+        {isPending ? <Skeleton lines={6} label="Coletando consumo por provedor…" className="telemetry-skeleton"/> : <>
         <div className="telemetry-bar-block">
           <div className="telemetry-stacked-bar" aria-label="Proporção de consumo por provedor">
             {tokensTotal > 0 && providers.map((provider, index) => {
@@ -402,7 +433,7 @@ export function TelemetryView() {
                   </div>
                 </div>
                 <span className={`telemetry-badge ${provider.available ? 'ok' : ''}`}>
-                  {provider.available ? 'Disponível' : 'Não encontrado'}
+                  {provider.available ? 'Disponível' : provider.detecting ? 'Verificando…' : 'Não encontrado'}
                 </span>
               </div>
 
@@ -463,6 +494,7 @@ export function TelemetryView() {
             </article>
           ))}
         </div>
+        </>}
       </section>
 
       {/* 3. Memória da Máquina e Processos */}
@@ -593,6 +625,7 @@ export function TelemetryView() {
           <span className="telemetry-badge">{integerFormat.format(disk.totalUserDataFiles)} arquivos no perfil</span>
         </div>
 
+        {isPending ? <Skeleton lines={8} label="Medindo espaço em disco…" className="telemetry-skeleton"/> : <>
         <div className="telemetry-bar-block">
           <div className="telemetry-stacked-bar" aria-label="Distribuição do espaço em disco">
             {diskSegments.map(segment => {
@@ -686,7 +719,7 @@ export function TelemetryView() {
                 </tr>
               </thead>
               <tbody>
-                {disk.projects.map(proj => (
+                {disk.projects.slice(0, visibleProjects).map(proj => (
                   <tr key={proj.storageKey} data-telemetry-project={proj.storageKey}>
                     <td>
                       <strong>{proj.projectName}</strong>{' '}
@@ -727,7 +760,14 @@ export function TelemetryView() {
               </tbody>
             </table>
           </div>
+          {disk.projects.length > visibleProjects && (
+            <button type="button" className="telemetry-mini-btn" data-telemetry-show-more
+              onClick={() => setVisibleProjects(count => count + PROJECT_PAGE_SIZE)}>
+              Mostrar mais ({integerFormat.format(disk.projects.length - visibleProjects)} restantes)
+            </button>
+          )}
         </div>
+        </>}
       </section>
     </section>
   );

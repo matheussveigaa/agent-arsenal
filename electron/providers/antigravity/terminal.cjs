@@ -25,9 +25,9 @@ function trackAntigravityTerminal(executable, baseEnv, onStatus) {
   const args = ['--settings', JSON.stringify({ statusLine: { type: 'command', command, enabled: true, stack_with_default: true } })];
   let saved;
   let pending = Promise.resolve();
-  const check = () => {
+  async function read() {
     let status;
-    try { status = JSON.parse(fs.readFileSync(filename, 'utf8')); } catch { return; }
+    try { status = JSON.parse(await fs.promises.readFile(filename, 'utf8')); } catch { return; }
     const { id, inputTokens, outputTokens } = status ?? {};
     if (typeof id !== 'string' || !idPattern.test(id)) return;
     const total = tokenCount(tokenCount(inputTokens) + tokenCount(outputTokens));
@@ -38,12 +38,22 @@ function trackAntigravityTerminal(executable, baseEnv, onStatus) {
       if (saved === snapshot) saved = undefined;
       console.warn('Antigravity session status:', error.message);
     });
+  }
+  // Leitura assíncrona (não bloqueia o processo principal) e sem sobreposição entre rodadas.
+  let reading = Promise.resolve();
+  let readInFlight = false;
+  const check = () => {
+    if (readInFlight) return reading;
+    readInFlight = true;
+    reading = read().finally(() => { readInFlight = false; });
+    return reading;
   };
-  const timer = setInterval(check, 500);
+  const timer = setInterval(() => void check(), 500);
   timer.unref();
   return { args, env, async close() {
     clearInterval(timer);
-    check();
+    await reading;
+    await check();
     await pending;
     await fs.promises.unlink(filename).catch(() => {});
     await fs.promises.rmdir(directory).catch(() => {});

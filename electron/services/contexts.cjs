@@ -7,6 +7,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { reportedModel } = require('../providers/models.cjs');
 const { tokenSnapshot } = require('../providers/usage.cjs');
 const { buildCavemanInstruction, normalizeCavemanMode } = require('./caveman.cjs');
+const { createChatStore } = require('./chat-store.cjs');
 
 const contextId = /^(geral|[a-f0-9-]{36})$/;
 const runId = /^[a-f0-9-]{36}$/;
@@ -112,8 +113,83 @@ async function replaceFile(temporary, file) {
   }
 }
 
+const chats = createChatStore({ replaceFile });
+
+// Os registros de sessão (<id>.json) são relidos a cada leitura do contexto. Com centenas de sessões
+// isso dominava a abertura do app, então o resultado fica em cache curto e por arquivo (mtime+tamanho).
+const RECORD_INDEX_TTL_MS = 1500;
+const RECORD_CACHE_LIMIT = 4000;
+const READ_CONCURRENCY = 16;
+const recordCache = new Map();
+const recordIndexes = new Map();
+const recordFile = /^[a-f0-9-]{36}.json$/;
+
+function invalidateRecords(file) {
+  if (!recordFile.test(path.basename(file))) return;
+  recordIndexes.delete(path.dirname(file));
+  recordCache.delete(file);
+}
+
+async function mapLimit(items, limit, task) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await task(items[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+
+async function readRecord(file) {
+  let info;
+  try { info = await fs.stat(file); } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!info.isFile()) return null;
+  const stamp = info.mtimeMs + ':' + info.size;
+  const cached = recordCache.get(file);
+  if (cached?.stamp === stamp) {
+    recordCache.delete(file);
+    recordCache.set(file, cached);
+    return cached.entry;
+  }
+  const raw = await read(file, RUN_RECORD_LIMIT);
+  if (!raw) return null;
+  let entry;
+  try { entry = JSON.parse(raw); } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+  recordCache.set(file, { stamp, entry });
+  if (recordCache.size > RECORD_CACHE_LIMIT) recordCache.delete(recordCache.keys().next().value);
+  return entry;
+}
+
+/** Registros válidos de uma pasta de sessões, lidos em paralelo e com índice de curta duração. */
+function loadRecords(sessionDir) {
+  const cached = recordIndexes.get(sessionDir);
+  if (cached && Date.now() - cached.at < RECORD_INDEX_TTL_MS) return cached.promise;
+  const promise = (async () => {
+    const files = (await entries(sessionDir)).filter(file => file.isFile() && file.name.endsWith('.json') && runId.test(file.name.slice(0, -5)));
+    const loaded = await mapLimit(files, READ_CONCURRENCY, async file => {
+      const entry = await readRecord(path.join(sessionDir, file.name));
+      return entry?.id === file.name.slice(0, -5) && typeof entry.startedAt === 'string' ? entry : null;
+    });
+    return loaded.filter(Boolean);
+  })();
+  const slot = { at: Date.now(), promise };
+  recordIndexes.set(sessionDir, slot);
+  promise.catch(() => { if (recordIndexes.get(sessionDir) === slot) recordIndexes.delete(sessionDir); });
+  return promise;
+}
+
 function write(file, content) {
-  return withFileAccess(file, () => writeFile(file, content));
+  invalidateRecords(file);
+  return withFileAccess(file, () => writeFile(file, content)).finally(() => invalidateRecords(file));
 }
 
 async function writeFile(file, content) {
@@ -231,18 +307,19 @@ async function listContexts(project) {
   if (!project) return [];
   await isDirectory(project);
   const contexts = [{ id: 'geral', name: 'Geral' }];
-  for (const folder of await entries(root(project))) {
-    if (!folder.isDirectory() || folder.name === 'geral' || !contextId.test(folder.name)) continue;
-    const name = await read(path.join(base(project, folder.name), 'name.txt'), 480);
-    if (name) contexts.push({ id: folder.name, name });
-  }
+  const folders = (await entries(root(project))).filter(folder => folder.isDirectory() && folder.name !== 'geral' && contextId.test(folder.name));
+  const names = await mapLimit(folders, READ_CONCURRENCY, folder => read(path.join(base(project, folder.name), 'name.txt'), 480));
+  folders.forEach((folder, index) => { if (names[index]) contexts.push({ id: folder.name, name: names[index] }); });
   return [contexts[0], ...contexts.slice(1).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'))];
 }
 
 async function contextInfo(project, id) {
-  const context = (await listContexts(project)).find(item => item.id === id);
-  if (!context) throw new Error('O contexto selecionado não existe neste projeto.');
-  return context;
+  // Consulta só o contexto pedido: listar todos a cada leitura de sessão custava uma leitura por contexto.
+  if (id === 'geral') return { id: 'geral', name: 'Geral' };
+  const name = typeof id === 'string' && contextId.test(id) && await isDirectory(root(project))
+    ? await read(path.join(base(project, id), 'name.txt'), 480) : '';
+  if (!name) throw new Error('O contexto selecionado não existe neste projeto.');
+  return { id, name };
 }
 
 async function createContext(project, name) {
@@ -264,12 +341,9 @@ async function getContext(project, id, scope) {
   const directory = base(project, id);
   await isDirectory(directory);
   const sessionDir = path.join(directory, 'sessions');
-  const files = (await entries(sessionDir)).filter(file => file.isFile() && file.name.endsWith('.json') && runId.test(file.name.slice(0, -5)));
   const runs = [];
-  for (const file of files) {
-    try {
-      const entry = JSON.parse(await read(path.join(sessionDir, file.name), RUN_RECORD_LIMIT));
-      if (entry?.id !== file.name.slice(0, -5) || typeof entry.startedAt !== 'string') continue;
+  for (const entry of await loadRecords(sessionDir)) {
+    {
       runs.push({
         id: entry.id,
         startedAt: entry.startedAt,
@@ -311,8 +385,6 @@ async function getContext(project, id, scope) {
           : undefined,
         pendingRestoreNotice: normalizePendingRestoreNotice(entry.pendingRestoreNotice),
       });
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
     }
   }
   runs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
@@ -342,14 +414,9 @@ async function listChildSessionUsage(project, id, parentId) {
   await contextInfo(project, id);
   const sessionDir = path.join(base(project, id), 'sessions');
   if (!await isDirectory(sessionDir)) return [];
-  const files = (await entries(sessionDir)).filter(file => file.isFile() && file.name.endsWith('.json') && runId.test(file.name.slice(0, -5)));
   const items = [];
-  for (const file of files) {
-    try {
-      const raw = await read(path.join(sessionDir, file.name), RUN_RECORD_LIMIT);
-      if (!raw) continue;
-      const entry = JSON.parse(raw);
-      if (entry?.id !== file.name.slice(0, -5) || typeof entry.startedAt !== 'string') continue;
+  for (const entry of await loadRecords(sessionDir)) {
+    {
       if (entry.parentId !== parentId || entry.mode !== 'background-subagent') continue;
       const driver = ['codex', 'claude', 'antigravity'].includes(entry.driver) ? entry.driver
         : entry.agent === 'OpenAI Codex' ? 'codex' : entry.agent === 'Claude Code' ? 'claude' : entry.agent === 'Antigravity' ? 'antigravity' : undefined;
@@ -378,8 +445,6 @@ async function listChildSessionUsage(project, id, parentId) {
         live: entry.instance === instance && entry.exitCode === undefined,
         usage: tokenSnapshot(entry.usage),
       });
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
     }
   }
   return items.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
@@ -524,19 +589,35 @@ async function startRun(project, id, run) {
     pending = job.catch(() => {});
     return job;
   }
+  let latestLog = '';
+  let queuedLog;
+  let rewrittenEntries = 0;
   await write(file, JSON.stringify(entry, null, 2));
   return {
     reportPath: reportFile,
-    log: text => serialize(() => write(log, text.slice(-LOG_LIMIT))),
+    // Várias chamadas seguidas de log() viram uma gravação só, sempre com o texto mais recente.
+    log: text => {
+      latestLog = text;
+      queuedLog ??= serialize(async () => {
+        queuedLog = undefined;
+        await write(log, latestLog.slice(-LOG_LIMIT));
+      });
+      return queuedLog;
+    },
     taskUsage: sample => serialize(() => {
       const destination = path.join(base(project, id), 'sessions', run.id + '.usage.jsonl');
       return withFileAccess(destination, async () => {
         const info = await fs.lstat(destination).catch(error => { if (error.code !== 'ENOENT') throw error; });
         if (info && !info.isFile()) throw new Error('Arquivo de uso inválido.');
+        if (info && info.size > USAGE_LOG_LIMIT) await trimUsageLog(destination);
         await fs.appendFile(destination, JSON.stringify(sample) + '\n', { encoding: 'utf8', mode: 0o600 });
       });
     }),
-    conversation: entries => serialize(() => write(conversation, JSON.stringify(entries))),
+    // Recebe só as entradas novas ou alteradas (veja conversationLog().takeDirty()).
+    conversation: items => serialize(() => {
+      rewrittenEntries += items.filter(item => item.update).length;
+      return withFileAccess(conversation, () => chats.append(conversation, items));
+    }),
     workflow: state => serialize(() => write(workflow, JSON.stringify(state))),
     planReview: state => serialize(() => (state
       ? write(planReview, JSON.stringify(state))
@@ -560,7 +641,7 @@ async function startRun(project, id, run) {
     }),
     model: (configuration, nativeId, history, provider) => serialize(async () => {
       const next = { ...entry, ...configuration, nativeId, ...provider };
-      await write(conversation, JSON.stringify(history));
+      // O histórico já é gravado de forma incremental; aqui só o registro da sessão muda.
       await write(file, JSON.stringify(next, null, 2));
       Object.assign(entry, next);
     }),
@@ -586,8 +667,31 @@ async function startRun(project, id, run) {
         entry.delivery = 'pending';
       }
       await write(file, JSON.stringify(entry, null, 2));
+      if (rewrittenEntries >= COMPACT_AFTER_UPDATES) {
+        rewrittenEntries = 0;
+        await withFileAccess(conversation, () => chats.compact(conversation))
+          .catch(error => console.warn('Conversation compact:', error.message));
+      }
     }),
   };
+}
+
+const USAGE_LOG_LIMIT = 2 * 1024 * 1024;
+const USAGE_LOG_KEEP = 512 * 1024;
+const COMPACT_AFTER_UPDATES = 40;
+
+/** Mantém só o trecho mais recente do uso por tarefa para o arquivo não crescer sem limite. */
+async function trimUsageLog(file) {
+  const handle = await fs.open(file, 'r');
+  let kept;
+  try {
+    const { size } = await handle.stat();
+    const buffer = Buffer.alloc(Math.min(USAGE_LOG_KEEP, size));
+    await handle.read(buffer, 0, buffer.length, size - buffer.length);
+    const text = buffer.toString('utf8');
+    kept = text.slice(text.indexOf('\n') + 1);
+  } finally { await handle.close(); }
+  await writeFile(file, kept);
 }
 
 async function readConversation(project, id, agentId) {
@@ -595,10 +699,19 @@ async function readConversation(project, id, agentId) {
   await contextInfo(project, id);
   const directory = path.join(base(project, id), 'sessions');
   if (!await isDirectory(directory)) return [];
-  const raw = await read(path.join(directory, agentId + '.chat.json'), Infinity);
-  if (!raw) return [];
-  const entries = JSON.parse(raw);
-  return Array.isArray(entries) ? entries : [];
+  const file = path.join(directory, agentId + '.chat.json');
+  return withFileAccess(file, () => chats.readAll(file));
+}
+
+/** Últimas entradas com `seq < before`, sem ler o histórico inteiro. */
+/** @param {string} project @param {string} id @param {string} agentId @param {{ before?: number, limit?: number }} [options] */
+async function readConversationTail(project, id, agentId, { before, limit } = {}) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(directory)) return { entries: [], complete: true };
+  const file = path.join(directory, agentId + '.chat.json');
+  return withFileAccess(file, () => chats.readTail(file, { before, limit }));
 }
 
 async function saveConversation(project, id, agentId, entries) {
@@ -607,7 +720,17 @@ async function saveConversation(project, id, agentId, entries) {
   const directory = path.join(base(project, id), 'sessions');
   if (!await isDirectory(directory)) await ensureDirectory(directory);
   const file = path.join(directory, agentId + '.chat.json');
-  await write(file, JSON.stringify(Array.isArray(entries) ? entries : []));
+  await withFileAccess(file, () => chats.replaceAll(file, Array.isArray(entries) ? entries : []));
+}
+
+/** Acrescenta entradas ao histórico salvo (sessão encerrada), sem reescrever o arquivo. */
+async function appendConversation(project, id, agentId, items) {
+  if (typeof agentId !== 'string' || !runId.test(agentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const directory = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(directory)) await ensureDirectory(directory);
+  const file = path.join(directory, agentId + '.chat.json');
+  await withFileAccess(file, () => chats.append(file, items));
 }
 
 async function savePendingRestoreNotice(project, id, agentId, notice) {
@@ -689,6 +812,29 @@ async function deleteAgent(project, id, agentId) {
     const file = path.join(sessions, agentId + extension);
     await withFileAccess(file, () => fs.rm(file, { force: true }));
   }
+  recordIndexes.delete(sessions);
+  recordCache.delete(path.join(sessions, agentId + '.json'));
+}
+
+/** Ids de todos os subagentes vinculados (direta ou indiretamente) a uma sessão, a partir dos registros salvos. */
+async function listLinkedAgentIds(project, id, parentId) {
+  if (typeof parentId !== 'string' || !runId.test(parentId)) throw new Error('Agente inválido.');
+  await contextInfo(project, id);
+  const sessionDir = path.join(base(project, id), 'sessions');
+  if (!await isDirectory(sessionDir)) return [];
+  const records = await loadRecords(sessionDir);
+  const found = new Set();
+  const pending = [parentId];
+  while (pending.length) {
+    const current = pending.pop();
+    for (const record of records) {
+      if (record.parentId === current && record.id !== parentId && !found.has(record.id)) {
+        found.add(record.id);
+        pending.push(record.id);
+      }
+    }
+  }
+  return [...found];
 }
 
 async function readAgentRecord(project, id, agentId) {
@@ -928,4 +1074,4 @@ function buildContextPrompt(context, id, task, options = {}) {
   return prompt;
 }
 
-module.exports = { openProjectStorage, listContexts, getContext, listChildSessionUsage, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, renameAgent, readAgent, readAgentRecord, readConversation, saveConversation, sessionCheckpointsDir, savePendingRestoreNotice, consumePendingRestoreNotice, readWorkflow, readPlanReview, savePlanReview, archiveOutput, contextExcerpt, handoffPrompt, handoffContinuationPrompt, cronContinuationPrompt, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };
+module.exports = { openProjectStorage, listContexts, getContext, listChildSessionUsage, createContext, saveMemory, saveHandoff, listTrash, archiveMemory, restoreMemory, purgeMemory, startRun, saveDelivery, deleteAgent, renameAgent, readAgent, readAgentRecord, readConversation, readConversationTail, listLinkedAgentIds, saveConversation, appendConversation, sessionCheckpointsDir, savePendingRestoreNotice, consumePendingRestoreNotice, readWorkflow, readPlanReview, savePlanReview, archiveOutput, contextExcerpt, handoffPrompt, handoffContinuationPrompt, cronContinuationPrompt, LOG_LIMIT, createPromptSyncState, resetPromptSyncState, buildContextPromptWithMeta, buildContextPrompt };

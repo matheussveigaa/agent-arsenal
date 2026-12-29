@@ -1,4 +1,5 @@
 import { EmptyState, ErrorAlert, Modal } from '../../shared/ui/ui';
+import { PagedList } from '../../shared/ui/paged-list';
 import { SegmentedControl, StatusBadge } from '../../shared/ui/patterns';
 import { Clock, GitBranch, Network, PencilLine, Plus, TerminalSquare, Trash2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -236,7 +237,7 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
       Abra um orquestrador acima para iniciar o trabalho e lançar subagentes vinculados.
     </EmptyState>}
     {groups.length > 0 && !filteredGroups.length && <p role="status" className="agent-tree-filter-empty">Nenhuma sessão corresponde ao filtro selecionado.</p>}
-    {filteredGroups.map(group => <div className="agent-branch" key={group.id}>
+    <PagedList items={filteredGroups} pageSize={30} resetKey={filter} label="grupos de sessões" render={group => <div className="agent-branch" key={group.id}>
       <div className="agent-root">
         <div className="agent-root-label">
           <span>{group.id ? 'Orquestrador' : 'Sessões anteriores'}</span>
@@ -274,7 +275,7 @@ export function AgentTree({ groups, currentId, select, delegate, onDelete, closi
           <div><span className="agent-role">Subagente</span>{openSession(child)}</div>
         </li>)}
       </ul>}
-    </div>)}
+    </div>}/>
   </section>;
 }
 

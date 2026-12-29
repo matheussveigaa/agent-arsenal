@@ -144,6 +144,8 @@ export interface TelemetryProviderUsage {
   displayName: string;
   cli: string;
   available: boolean;
+  /** true enquanto a detecção do CLI ainda não terminou (primeira abertura). */
+  detecting?: boolean;
   binaryPath: string | null;
   totalTokens: number;
   activeTokens: number;
@@ -205,7 +207,11 @@ export interface TelemetryDisk {
   projects: TelemetryProjectStorage[];
 }
 
+// pending: sem dados ainda · scanning: dados antigos, atualizando em background · fresh: atualizado.
+export type TelemetryScanState = 'pending' | 'scanning' | 'fresh';
+
 export interface TelemetrySnapshot {
+  scan: { state: TelemetryScanState; scannedAt: number | null };
   collectedAt: number;
   memory: TelemetryMemory;
   providers: TelemetryProviderUsage[];
@@ -1000,7 +1006,8 @@ export interface ArsenalApi {
   subagentQueue(parentId?: string): Promise<SubagentQueueState>;
   cancelQueuedSubagent(id: string, reason?: string): Promise<boolean>;
   resumeAgent(options: ResumeOptions): Promise<AgentSession>;
-  deleteAgent(project: string, context: string, id: string): Promise<void>;
+  /** Com `includeSubagents`, cancela e apaga também todos os subagentes vinculados. */
+  deleteAgent(project: string, context: string, id: string, options?: { includeSubagents?: boolean }): Promise<{ deletedIds: string[] }>;
   renameAgent(project: string, context: string, id: string, title: string): Promise<void>;
   readAgentArchive(project: string, context: string, id: string): Promise<AgentArchive>;
   readConversationGit(project: string, context: string, id: string, includePulls: boolean): Promise<ConversationGit>;
@@ -1031,6 +1038,7 @@ export interface ArsenalApi {
   changeSessionModel(project: string, context: string, id: string, options: SessionModel): Promise<void>;
   changeSessionProvider(project: string, context: string, id: string, provider: string): Promise<void>;
   harnessDiagnostic(id: string): Promise<CliDiagnostic>;
+  redetectHarnesses(): Promise<Harness[]>;
 
   // Terminal
   setTerminalHidden(project: string, id: string, hidden: boolean): Promise<void>;
@@ -1061,7 +1069,7 @@ export interface ArsenalApi {
   telegramRemoveUser(userId: number): Promise<TelegramState>;
 
   // Telemetria e armazenamento
-  telemetrySnapshot(): Promise<TelemetrySnapshot>;
+  telemetrySnapshot(options?: { force?: boolean }): Promise<TelemetrySnapshot>;
   telemetryRefreshLimits(): Promise<TelemetrySnapshot>;
   telemetryOpenPath(targetPath: string): Promise<void>;
 

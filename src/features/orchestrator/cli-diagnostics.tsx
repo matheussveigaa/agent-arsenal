@@ -44,7 +44,7 @@ export function CliDiagnostics({ driver }: { driver: string }) {
           <p className="cli-diagnostics-meta">{result.version ?? 'Versão indisponível'} · {result.auth === 'authenticated' ? 'Autenticado'
             : result.auth === 'unauthenticated' ? <>Entre com <code>{login}</code> e verifique novamente.</>
             : 'Autenticação indeterminada. Verifique se o CLI executa no terminal.'}</p>
-        </> : <p>Instale o {name}, confirme que ele está no PATH e reabra o Agent Arsenal.</p>}
+        </> : <p>Instale o {name} e use “Rechecar provedores”. O app procura no PATH, no shell de login e nos locais de instalação conhecidos, sem precisar reabrir.</p>}
       </div>}
     </div>
   </div>;

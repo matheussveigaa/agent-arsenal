@@ -45,10 +45,13 @@ class CodexDriver extends CLIDriver {
     return null;
   }
 
-  async detectBinaryPath() {
-    const binary = await super.detectBinaryPath();
+  async locateBinary() {
+    const binary = await super.locateBinary();
     if (binary || process.platform !== 'win32') return binary;
+    return this.locateDesktopBinary();
+  }
 
+  async locateDesktopBinary() {
     // Codex Desktop ships a CLI inside its MSIX package, outside Explorer's PATH.
     const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const query = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop | Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation";

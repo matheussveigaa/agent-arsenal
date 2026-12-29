@@ -9,9 +9,11 @@ function registerTelemetryIpc(ipcMain, { telemetryService, shell, getWindow }) {
     }
   }
 
-  ipcMain.handle('telemetry:snapshot', event => {
+  // Padrão: devolve o último estado em cache na hora e revalida em background (stale-while-revalidate).
+  // `{ force: true }` espera uma varredura incremental completa (botão "Atualizar agora").
+  ipcMain.handle('telemetry:snapshot', (event, options) => {
     assertMainFrame(event);
-    return telemetryService.getSnapshot();
+    return options?.force === true ? telemetryService.getSnapshot() : telemetryService.getCachedSnapshot();
   });
 
   ipcMain.handle('telemetry:refresh-limits', event => {

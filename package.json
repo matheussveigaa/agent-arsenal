@@ -1,6 +1,6 @@
 {
   "name": "agent-arsenal",
-  "version": "0.5.85",
+  "version": "0.5.86",
   "private": true,
   "description": "Desktop multi-harness workspace for local AI CLIs",
   "main": "electron/main.cjs",
@@ -12,6 +12,7 @@
     "test": "npm run test:unit",
     "test:unit": "node tests/run-unit.cjs",
     "test:e2e": "node tests/run-e2e.cjs",
+    "bench:telemetry": "node tests/bench/telemetry-bench.cjs",
     "dist": "npm run build && electron-builder",
     "dist:linux": "npm run build && electron-builder --linux AppImage && node scripts/build-linux-installer.cjs",
     "dist:linux:installer": "node scripts/build-linux-installer.cjs",

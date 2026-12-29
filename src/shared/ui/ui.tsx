@@ -4,7 +4,7 @@ import { X } from 'lucide-react';
 import { Button, IconButton } from './controls';
 import './ui.css';
 
-export { Button, IconButton, Field, TextInput, TextArea, SelectField, SearchField } from './controls';
+export { Button, IconButton, CheckboxField, Field, TextInput, TextArea, SelectField, SearchField } from './controls';
 
 export function InlineNotice({ children, onDismiss, action, tone = 'info' }: {
   children: ReactNode; onDismiss?: () => void; action?: ReactNode; tone?: 'info' | 'success' | 'error';
@@ -32,6 +32,25 @@ export function EmptyState({ title, children, action, icon, density = 'normal', 
 
 export function LoadingState({ children = 'Carregando…', className = '' }: { children?: ReactNode; className?: string }) {
   return <p className={`ui-loading ${className}`} role="status"><span className="loading-ring" aria-hidden="true"/>{children}</p>;
+}
+
+/** Cobre uma área enquanto algo carrega, mantendo a interface responsiva e anunciando o estado a leitores de tela. */
+export function LoadingOverlay({ label, detail, className = '' }: { label: string; detail?: ReactNode; className?: string }) {
+  return <div className={`ui-loading-overlay ${className}`} role="status" aria-live="polite" aria-busy="true">
+    <div className="ui-loading-overlay-card">
+      <span className="loading-ring" aria-hidden="true"/>
+      <strong>{label}</strong>
+      {detail && <small>{detail}</small>}
+      <div className="ui-skeleton-list" aria-hidden="true"><i/><i/><i/></div>
+    </div>
+  </div>;
+}
+
+// Placeholder de conteúdo ainda não carregado: preserva a altura e evita saltos de layout.
+export function Skeleton({ lines = 3, label = 'Carregando…', className = '' }: { lines?: number; label?: string; className?: string }) {
+  return <div className={`ui-skeleton ${className}`} role="status" aria-busy="true" aria-label={label}>
+    {Array.from({ length: lines }, (_, index) => <span key={index} className="ui-skeleton-line" data-last={index === lines - 1 || undefined}/>)}
+  </div>;
 }
 
 export function ProjectRequired({ action }: { action?: ReactNode } = {}) {

@@ -1,4 +1,5 @@
 import { SearchField } from '../../shared/ui/ui';
+import { PagedList } from '../../shared/ui/paged-list';
 import { ChevronRight, CircleAlert, CircleCheck, CircleDot, Clock3, Ellipsis, EyeOff, Folder, LayoutGrid, LocateFixed, PanelBottom, PauseCircle, PencilLine, Pin, TerminalSquare, Trash2, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
@@ -196,10 +197,10 @@ export function CanvasSidebar({ project, projectPicker, context, contexts, sessi
               return entries.length > 0 && <details className="canvas-section" key={label + Boolean(query)}
                 open={index !== 5 || !!query || entries.some(tree => tree.id === view)}>
                 <summary>{label}<i data-count={entries.length}/></summary>
-                {entries.map(tree => tree.root ? row(tree.root, tree.terminal ? 'terminals' : tree.id, tree) :
+                <PagedList items={entries} pageSize={60} resetKey={query} label="sessões" render={tree => tree.root ? row(tree.root, tree.terminal ? 'terminals' : tree.id, tree) :
                   <details key={tree.id} open><summary>Orquestrador indisponível</summary>
                     <div className="agent-canvas-folder-sessions">{tree.kids.map(child => row(child, tree.id))}</div>
-                  </details>)}
+                  </details>}/>
               </details>;
             })}
             {(() => {
