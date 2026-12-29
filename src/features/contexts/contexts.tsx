@@ -34,9 +34,11 @@ export function useContexts(project: string | null, onError: (message: string) =
     }
     let alive = true;
     let request = 0;
-    const refresh = async () => {
+    // Só a carga inicial (projeto/contexto novo) mostra "carregando"; recargas por evento acontecem em segundo plano
+    // para não desabilitar controles (ex.: criar área) a cada gravação de sessão.
+    const refresh = async (background = false) => {
       const revision = ++request;
-      setLoading(true);
+      if (!background) setLoading(true);
       try {
         const next = await window.arsenal.listContexts(project);
         if (!alive || revision !== request) return;
@@ -54,7 +56,7 @@ export function useContexts(project: string | null, onError: (message: string) =
       }
     };
     const unsubscribe = window.arsenal.onEvent(event => {
-      if (event.type === 'context-changed') void refresh();
+      if (event.type === 'context-changed') void refresh(true);
     });
     void refresh();
     return () => { alive = false; unsubscribe(); };

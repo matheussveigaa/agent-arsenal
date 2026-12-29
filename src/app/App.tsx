@@ -206,6 +206,9 @@ export function App() {
   const [pendingMigration, setPendingMigration] = useState<Session>();
   const [pendingDelete, setPendingDelete] = useState<{ session: Session; host: Document; error?: string; includeSubagents?: boolean }>();
   const [deletedSessions, setDeletedSessions] = useState<Set<string>>(() => new Set());
+  // O evento `exit` chega na hora; o registro salvo só é recarregado depois (com coalescência).
+  // Até lá, sessões que já saíram não podem aparecer como em execução.
+  const [exitedSessions, setExitedSessions] = useState<ReadonlyMap<string, number | undefined>>(() => new Map());
   const [subagentQueue, setSubagentQueue] = useState<SubagentQueueState>({ limit: 3, activeCount: 0, pendingCount: 0, active: [], pending: [] });
   useEffect(() => {
     const refresh = () => window.arsenal.snapshot().then(setSnapshot).catch(error => setError(String(error)));
@@ -223,6 +226,12 @@ export function App() {
       if (event.type === 'workspace-changed') void refresh();
       if (event.type === 'session-launched' && event.session) {
         const session = event.session;
+        setExitedSessions(previous => {
+          if (!previous.has(session.id)) return previous;
+          const next = new Map(previous);
+          next.delete(session.id);
+          return next;
+        });
         setDeletedSessions(previous => {
           if (!previous.has(session.id)) return previous;
           const next = new Set(previous);
@@ -297,6 +306,10 @@ export function App() {
       if (event.type === 'session-provider' && event.provider) {
         const { id, provider } = event;
         setSessions(previous => previous.map(session => session.id === id ? { ...session, ...provider } : session));
+      }
+      if (event.type === 'exit' && event.id) {
+        const { id, exitCode } = event;
+        setExitedSessions(previous => new Map(previous).set(id, exitCode));
       }
       if (event.type === 'exit') setSessions(previous => previous.map(session => session.id === event.id ? { ...session, exitCode: event.exitCode } : session));
       if (event.type === 'notice' && event.id) setNotices(previous => ({ ...previous, [event.id!]: true }));
@@ -639,11 +652,11 @@ export function App() {
       project: snapshot.project!, contextId: contexts.selected, task: agent.task, skillName: agent.skillName, model: agent.model, effort: agent.effort,
       effective: agent.effective,
       parentId: agent.parentId, parentName: agent.parentName ?? (agent.parentId ? names.get(agent.parentId) : undefined),
-      exitCode: agent.exitCode, interrupted: agent.interrupted, archived: true, nativeResume: agent.nativeResume, workflowChild: agent.workflowChild,
-      live: Boolean(agent.live),
+      exitCode: agent.exitCode ?? exitedSessions.get(agent.id), interrupted: agent.interrupted, archived: true, nativeResume: agent.nativeResume, workflowChild: agent.workflowChild,
+      live: Boolean(agent.live) && !exitedSessions.has(agent.id),
       worktree: agent.worktree,
     }));
-  }, [openSessions, saved, snapshot.project, contexts.selected]);
+  }, [openSessions, saved, snapshot.project, contexts.selected, exitedSessions]);
   const contextSessions = useMemo(() => [...openSessions, ...history], [openSessions, history]);
   const allContextSessionGroups = useMemo(() => groupSessions(contextSessions), [contextSessions]);
   const hiddenTerminals = useMemo(() => new Set(snapshot.hiddenTerminals), [snapshot.hiddenTerminals]);
@@ -1555,7 +1568,9 @@ export function App() {
   {projectSwitch !== 'idle' && <LoadingOverlay className="ui-loading-overlay--viewport" label="Trocando de projeto…"
     detail="Carregando sessões, contextos e habilidades."/>}
   {pendingDelete?.session.project === snapshot.project && pendingDelete && (() => {
-    const { session, host, error, includeSubagents = false } = pendingDelete;
+    const { host, error, includeSubagents = false } = pendingDelete;
+    // O estado atual vence a cópia do clique: a sessão pode ter terminado enquanto o diálogo estava aberto.
+    const session = contextSessions.find(item => item.id === pendingDelete.session.id) ?? pendingDelete.session;
     const deleting = closing.includes(session.id);
     const linked = session.mode === 'interactive' ? contextSessions.filter(item => item.parentId === session.id) : [];
     return <ConfirmDialog host={host.defaultView && !host.defaultView.closed ? host : document}
@@ -1565,7 +1580,7 @@ export function App() {
       onCancel={() => setPendingDelete(undefined)} onConfirm={() => void deleteSession(session, includeSubagents && linked.length > 0)}>
       <strong>{session.name} · {session.task || session.id.slice(0, 8)}</strong><br/>
       O histórico e o repasse da sessão no Agent Arsenal serão apagados de forma irreversível.
-      {(!session.archived || session.live) && session.exitCode === undefined && ' A execução em andamento será encerrada.'}
+      {(!session.archived || session.live) && session.exitCode === undefined && !exitedSessions.has(session.id) && ' A execução em andamento será encerrada.'}
       {session.mode === 'interactive' && !(includeSubagents && linked.length) && ' Os subagentes vinculados serão preservados.'}
       {linked.length > 0 && <CheckboxField className="session-delete-subagents" checked={includeSubagents} disabled={deleting}
         label={`Excluir também ${linked.length === 1 ? 'o subagente vinculado' : `os ${linked.length} subagentes vinculados`}`}

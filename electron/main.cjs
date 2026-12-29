@@ -1674,6 +1674,9 @@ async function startSession(options, directory, contextStorage, restore, workflo
       if (background) updated();
       flushTerminal(id, record);
       if (!record.attached) emitExit(id, record);
+      // O registro de saída (exitCode, live) só ficou gravado agora: sem isto, o último aviso coalescido pode ter
+      // saído antes dele e a interface manteria a sessão como em execução.
+      contextChanged();
       return complete(record.exitCode, fullReport ?? report);
     }).finally(resolveFinished);
   });
