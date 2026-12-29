@@ -4,7 +4,7 @@ import { MetricCard } from '../shared/ui/patterns';
 import { ProviderIcon } from '../shared/ui/providers';
 import { workspacePages, type WorkspacePage } from './workspace-pages';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, CheckCircle2, ChevronRight, Code2, Cpu, GitBranch, PanelLeftClose, PanelLeftOpen, Plus, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
+import { BookOpen, CheckCircle2, ChevronRight, Code2, Cpu, GitBranch, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, ShieldCheck, Square, TerminalSquare, X } from 'lucide-react';
 import { AgentTree, ArchivedOutput, groupSessions, isSessionRunning, RenameSessionDialog, sessionTitle, type AgentSession as Session } from '../features/orchestrator/agents';
 import { AgentCanvas } from '../features/orchestrator/agent-canvas';
 import { nextAreaPoint, transferAreaMembers, type AreaRequest } from '../features/orchestrator/canvas-area-model';
@@ -12,7 +12,8 @@ import { canDelegateFromCanvas, canvasFolders, canvasHasChat, canvasId, canvasSe
   type CanvasLaunchKind, type CanvasOrigin, type CanvasPoint } from '../features/orchestrator/agent-canvas-model';
 import { HiddenSessionsDialog } from '../features/terminal/hidden-sessions';
 import { Projects, projectName, type ProjectItem } from '../features/projects/projects';
-import { Specifications, type SpecProject } from '../features/specifications/specifications';
+import { PlanReviewModal } from '../features/plan-review/plan-review';
+import type { SpecProject } from '../features/specifications/specifications';
 import { readShellDockMode, TerminalLayout, writeShellDockMode, type ShellDockMode } from '../features/terminal/terminal-layout';
 import { ShellPanel } from '../features/terminal/shell-panel';
 import { DockedShellTerminal } from '../features/terminal/shell-view';
@@ -23,17 +24,16 @@ import { emptyComposerDraft, OrchestratorComposer, OrchestratorView, useConversa
   type ComposerDraft, type SessionActivity } from '../features/orchestrator/orchestrator';
 import { CronModal, useSessionCrons } from '../features/orchestrator/cron-modal';
 import { CliDiagnostics, type CliDiagnostic } from '../features/orchestrator/cli-diagnostics';
+import { useHarnessDetection, hasMissingHarness } from '../features/orchestrator/harness-detection';
 import { useSessionDefaults, useSessionModels, type HarnessModel, type SessionModel } from '../features/orchestrator/session-models';
 import { ContextFollowup, ContextSwitcher, HandoffEditor, MemoryLibrary, MemoryPanel, useContexts, type AgentArchive, type ContextMemory, type ContextSummary, type MemoryAction, type TrashItem } from '../features/contexts/contexts';
 import { WorkflowEditor, WorkflowRunModal, workflowFromRun, type Workflow, type WorkflowGenerateTrigger, type WorkflowModalRunRequest } from '../features/workflows/workflows';
 import { TelegramSettings } from '../features/telegram/telegram-settings';
-import { TelemetryView } from '../features/telemetry/telemetry';
-import { McpManager } from '../features/mcp/mcp-manager';
-import { CodeViewer, type CodeFileRequest, type GitOriginalResult, type WorkspaceDirResult, type WorkspaceEntry, type WorkspaceFileResult } from '../features/code-viewer/code-viewer';
+import type { CodeFileRequest, GitOriginalResult, WorkspaceDirResult, WorkspaceEntry, WorkspaceFileResult } from '../features/code-viewer/code-viewer';
+import { CodeViewer, LazyView, McpManager, Specifications, TelemetryView } from './lazy-views';
 import { SessionWorktreeBar, WorktreesManagerModal } from '../features/worktrees/worktrees';
-import { PlanReviewModal } from '../features/plan-review/plan-review';
 import { SidebarUpdateFooter, UpdateBanner, useUpdater } from '../features/updater/update-banner';
-import { Button, ConfirmDialog, EmptyState, ErrorAlert, Modal, ProjectRequired, SearchField } from '../shared/ui/ui';
+import { Button, CheckboxField, ConfirmDialog, EmptyState, ErrorAlert, LoadingOverlay, Modal, ProjectRequired, SearchField } from '../shared/ui/ui';
 import { SubagentScopeFields } from '../shared/ui/subagent-scope';
 import type { ArsenalApi, ArsenalEvent as Event, CodeFileTarget, Harness, LaunchOptions, PlanReview, ShellProfile, ShellSession, Skill, Snapshot, SubagentQueueState, SubagentScope, WorkflowGenerationPlanInput, WorktreeInspection } from '../../shared/ipc';
 import { isWorkspaceSidebarShortcut, readWorkspaceSidebarHidden, writeWorkspaceSidebarHidden } from './workspace-navigation';
@@ -47,6 +47,8 @@ const empty: Snapshot = { project: null, harnesses: [], skills: [], openspecPath
 const brandIconUrl = new URL('../../resources/icon-512.png', import.meta.url).href;
 
 import { DockedTerminal } from '../features/terminal/TerminalView';
+
+const PROJECT_SWITCH_TIMEOUT_MS = 20000;
 
 function SessionPanelData({ session, children }: {
   session?: Session;
@@ -106,6 +108,7 @@ export function App() {
   }), []);
   useEffect(() => { void window.arsenal.listWorkflows().then(setWorkflows).catch(error => setWorkflowLoadError(String(error))); }, []);
   const { driver, selectDriver: setDriver, preference, savePreference } = useSessionDefaults(snapshot.harnesses);
+  const harnessDetection = useHarnessDetection(snapshot.harnesses, harnesses => setSnapshot(current => ({ ...current, harnesses })));
   const [sessions, setSessions] = useState<Session[]>([]); const [active, setActive] = useState(''); const [prompt, setPrompt] = useState(''); const [workspaceSubagent, setSubagent] = useState(false); const [busy, setBusy] = useState(false); const [error, setError] = useState(''); const [notices, setNotices] = useState<Record<string, boolean>>({});
   const [parentId, setParentId] = useState('');
   const [delegateModal, setDelegateModal] = useState(false);
@@ -172,6 +175,19 @@ export function App() {
   const [copiedHandoff, setCopiedHandoff] = useState('');
   const [skillsQuery, setSkillsQuery] = useState('');
   const contexts = useContexts(snapshot.project, setError);
+  const [projectSwitch, setProjectSwitch] = useState<'idle' | 'pending' | 'loading'>('idle');
+  const projectLoaded = useRef(false);
+  useEffect(() => {
+    if (projectSwitch !== 'loading') { projectLoaded.current = false; return; }
+    // Espera o carregamento começar para o overlay não sumir antes de o novo projeto aparecer.
+    if (contexts.loading) projectLoaded.current = true;
+    else if (projectLoaded.current) setProjectSwitch('idle');
+  }, [projectSwitch, contexts.loading]);
+  useEffect(() => {
+    if (projectSwitch !== 'loading') return;
+    const timer = window.setTimeout(() => setProjectSwitch('idle'), PROJECT_SWITCH_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [projectSwitch]);
   const [selectedSkills, setSelectedSkills] = useState<Skill[]>([]);
   const sessionModels = useSessionModels({ workspace: snapshot.project, driver,
     binary: snapshot.harnesses.find(harness => harness.id === driver)?.path,
@@ -188,7 +204,7 @@ export function App() {
   const recoveringDraftRef = useRef<string>();
   const [pendingClose, setPendingClose] = useState<Session>();
   const [pendingMigration, setPendingMigration] = useState<Session>();
-  const [pendingDelete, setPendingDelete] = useState<{ session: Session; host: Document; error?: string }>();
+  const [pendingDelete, setPendingDelete] = useState<{ session: Session; host: Document; error?: string; includeSubagents?: boolean }>();
   const [deletedSessions, setDeletedSessions] = useState<Set<string>>(() => new Set());
   const [subagentQueue, setSubagentQueue] = useState<SubagentQueueState>({ limit: 3, activeCount: 0, pendingCount: 0, active: [], pending: [] });
   useEffect(() => {
@@ -364,11 +380,20 @@ export function App() {
     setPage('code');
   }
 
-  async function updateProjects(action: () => Promise<Snapshot>) {
+  async function updateProjects(action: () => Promise<Snapshot>, { overlayWhilePending = true } = {}) {
     setBusy(true);
     setError('');
-    try { setSnapshot(await action()); }
-    catch (error) { setError(error instanceof Error ? error.message : String(error)); }
+    setProjectSwitch(overlayWhilePending ? 'pending' : 'idle');
+    try {
+      const next = await action();
+      // O overlay só some depois que as sessões e os contextos do novo projeto terminarem de carregar.
+      setProjectSwitch(next.project && next.project !== snapshot.project ? 'loading' : 'idle');
+      setSnapshot(next);
+    }
+    catch (error) {
+      setProjectSwitch('idle');
+      setError(error instanceof Error ? error.message : String(error));
+    }
     finally { setBusy(false); }
   }
 
@@ -958,12 +983,13 @@ export function App() {
     } : previous);
   }
 
-  async function deleteSession(session: Session) {
+  async function deleteSession(session: Session, includeSubagents = false) {
     const { id } = session;
     setClosing(previous => [...previous, id]);
     try {
-      await window.arsenal.deleteAgent(session.project, session.contextId, id);
-      removeDeletedSessions([session]);
+      const result = await window.arsenal.deleteAgent(session.project, session.contextId, id, includeSubagents ? { includeSubagents } : undefined);
+      const deletedIds = new Set(result?.deletedIds ?? [id]);
+      removeDeletedSessions([session, ...contextSessions.filter(item => item.id !== id && deletedIds.has(item.id))]);
       setPendingDelete(undefined);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1001,7 +1027,8 @@ export function App() {
     || !selectedHarnessAvailable || hasUnavailableSkill || ((subagent || selectedSkills.length > 0) && !prompt.trim())));
   const launchDisabledReason = busy ? '' : !snapshot.project ? 'Selecione um projeto para continuar.'
     : !currentContext ? 'Selecione um contexto do projeto.'
-    : !selectedHarnessAvailable ? 'O CLI do provedor selecionado não foi encontrado no PATH.'
+    : !selectedHarnessAvailable ? (harnessDetection.verifying ? 'Verificando o CLI do provedor selecionado…'
+      : 'O CLI do provedor selecionado não foi encontrado. Instale-o e use “Rechecar provedores”.')
     : subagent && !selectedParent ? 'Abra um orquestrador neste contexto para vincular um subagente.'
     : subagent && sessionModels.loading ? 'Consultando catálogo de modelos do provedor…'
     : hasUnavailableSkill ? 'Remova as skills indisponíveis para continuar.'
@@ -1029,11 +1056,15 @@ export function App() {
     </div>
     <div className="harnesses-head">
       <label>PROVEDOR</label>
+      {hasMissingHarness(snapshot.harnesses) && <button type="button" className="context-action harness-recheck" disabled={harnessDetection.verifying}
+        onClick={() => void harnessDetection.recheck()}>
+        <RefreshCw size={12} aria-hidden="true"/> {harnessDetection.verifying ? 'Verificando…' : 'Rechecar provedores'}
+      </button>}
     </div>
     <div className="harnesses">
       {snapshot.harnesses.map(h => <button key={h.id} type="button" className={`harness ${driver === h.id ? 'chosen' : ''}`} aria-pressed={driver === h.id} onClick={() => setDriver(h.id)}>
         <ProviderIcon id={h.id} className={`harness-logo ${h.id}`}/>
-        <span><strong>{h.name}</strong><small><i className={h.path ? 'available' : ''}/>{h.path ? 'Disponível' : 'Não encontrado'}</small></span>
+        <span><strong>{h.name}</strong><small role="status"><i className={h.path ? 'available' : harnessDetection.verifying ? 'checking' : ''}/>{h.path ? 'Disponível' : harnessDetection.verifying ? 'Verificando…' : 'Não encontrado'}</small></span>
         {driver === h.id && <CheckCircle2 size={16}/>}
       </button>)}
     </div>
@@ -1393,10 +1424,10 @@ export function App() {
     <SidebarUpdateFooter updater={updater} compact/>
     <Projects items={snapshot.projects} selected={snapshot.project} busy={busy}
     select={directory => void updateProjects(() => window.arsenal.selectProject(directory))}
-    add={() => void updateProjects(() => window.arsenal.chooseProject())}
+    add={() => void updateProjects(() => window.arsenal.chooseProject(), { overlayWhilePending: false })}
     remove={directory => void updateProjects(() => window.arsenal.removeProject(directory))}/></div></>}
     beforePanes={<UpdateBanner updater={updater}/>}>
-  <div className={'workspace-panes' + (showCanvas ? ' canvas-mode' : '')}><div className={`workspace-scroll ${showCode ? 'code-mode' : ''}`}>{showCode && <CodeViewer project={snapshot.project} openRequest={codeRequest}/>}<div className="content" hidden={showCode}>{!showCanvas && !showCode && <PageHeader key={page} title={activePage.title}
+  <div className={'workspace-panes' + (showCanvas ? ' canvas-mode' : '')}><div className={`workspace-scroll ${showCode ? 'code-mode' : ''}`}>{showCode && <LazyView><CodeViewer project={snapshot.project} openRequest={codeRequest}/></LazyView>}<div className="content" hidden={showCode}>{!showCanvas && !showCode && <PageHeader key={page} title={activePage.title}
     description={page === 'workspace' && snapshot.project
       ? projectName(snapshot.project) + ' · ' + (runningOrchestratorsCount + runningSubagentsCount) + ' em execução neste contexto'
       : activePage.description}
@@ -1407,13 +1438,13 @@ export function App() {
     </> : undefined}/>}
 
   {error && <ErrorAlert onDismiss={() => setError('')}>{error}</ErrorAlert>}
-  {page === 'mcp' && <McpManager project={snapshot.project}/>}
+  {page === 'mcp' && <LazyView><McpManager project={snapshot.project}/></LazyView>}
   {page === 'telegram' && <TelegramSettings harnesses={snapshot.harnesses}/>}
-  {page === 'telemetry' && <TelemetryView/>}
+  {page === 'telemetry' && <LazyView><TelemetryView/></LazyView>}
   {page === 'workflows' && <WorkflowEditor workflows={workflows} skills={snapshot.skills} setWorkflows={setWorkflows}
     loadError={workflowLoadError} workspace={snapshot.project} harnesses={snapshot.harnesses}
     pendingGenerateTrigger={workflowGenerateTrigger} onConsumeGenerateTrigger={() => setWorkflowGenerateTrigger(null)}/>}
-  {page === 'specs' && <Specifications key={snapshot.project ?? ''} workspace={snapshot.project}
+  {page === 'specs' && <LazyView><Specifications key={snapshot.project ?? ''} workspace={snapshot.project}
     hasActiveSession={Boolean((current?.integrated && !current.archived && current.exitCode === undefined) ? current : orchestrators.find(s => s.integrated && !s.archived && s.exitCode === undefined))}
     canGenerateWorkflow={availableHarnesses.length > 0}
     onGenerateWorkflow={changeName => {
@@ -1438,7 +1469,7 @@ export function App() {
       {initializing ? <span className="loading-ring" aria-hidden="true"/> : <Plus size={17}/>} {initializing ? 'Inicializando…' : 'Inicializar OpenSpec'}
     </button>}>
       A inicialização cria a pasta openspec na raiz do projeto atual para organizar especificações, mudanças e tarefas.
-    </EmptyState>}/> }
+    </EmptyState>}/></LazyView> }
   <div hidden={page !== 'workspace'} className="workspace-view">
     {snapshot.project && <section className="workspace-summary" aria-label="Resumo da central">
       <MetricCard className="workspace-kpi" classPrefix="workspace-kpi" icon={<TerminalSquare size={16}/>}
@@ -1521,18 +1552,25 @@ export function App() {
       : <ProjectRequired/>}
   </div>}
   {snapshot.project && <WorktreesManagerModal project={snapshot.project} open={worktreesModal} onClose={() => setWorktreesModal(false)}/>}
+  {projectSwitch !== 'idle' && <LoadingOverlay className="ui-loading-overlay--viewport" label="Trocando de projeto…"
+    detail="Carregando sessões, contextos e habilidades."/>}
   {pendingDelete?.session.project === snapshot.project && pendingDelete && (() => {
-    const { session, host, error } = pendingDelete;
+    const { session, host, error, includeSubagents = false } = pendingDelete;
     const deleting = closing.includes(session.id);
+    const linked = session.mode === 'interactive' ? contextSessions.filter(item => item.parentId === session.id) : [];
     return <ConfirmDialog host={host.defaultView && !host.defaultView.closed ? host : document}
       title="Excluir sessão permanentemente?" confirm="Excluir permanentemente" confirming="Excluindo…"
       className="session-delete-dialog" confirmClassName="session-delete-confirm"
       busy={deleting} confirmDisabled={busy} error={error}
-      onCancel={() => setPendingDelete(undefined)} onConfirm={() => void deleteSession(session)}>
+      onCancel={() => setPendingDelete(undefined)} onConfirm={() => void deleteSession(session, includeSubagents && linked.length > 0)}>
       <strong>{session.name} · {session.task || session.id.slice(0, 8)}</strong><br/>
       O histórico e o repasse da sessão no Agent Arsenal serão apagados de forma irreversível.
       {(!session.archived || session.live) && session.exitCode === undefined && ' A execução em andamento será encerrada.'}
-      {session.mode === 'interactive' && ' Os subagentes vinculados serão preservados.'}
+      {session.mode === 'interactive' && !(includeSubagents && linked.length) && ' Os subagentes vinculados serão preservados.'}
+      {linked.length > 0 && <CheckboxField className="session-delete-subagents" checked={includeSubagents} disabled={deleting}
+        label={`Excluir também ${linked.length === 1 ? 'o subagente vinculado' : `os ${linked.length} subagentes vinculados`}`}
+        hint="Subagentes ativos ou na fila serão cancelados e seus registros e logs, apagados de forma irreversível."
+        onChange={event => setPendingDelete(previous => previous && { ...previous, includeSubagents: event.target.checked })}/>}
     </ConfirmDialog>;
   })()}
   {pendingPurge && pendingPurge.sessions[0]?.project === snapshot.project && (() => {

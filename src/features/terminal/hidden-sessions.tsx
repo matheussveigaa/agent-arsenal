@@ -1,6 +1,7 @@
 import { Eye, GitBranch, TerminalSquare, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Modal, SearchField } from '../../shared/ui/ui';
+import { PagedList } from '../../shared/ui/paged-list';
 import {
   DeleteSessionButton,
   SessionProviderIcon,
@@ -124,7 +125,7 @@ export function HiddenSessionsDialog({
           {!groups.length && (
             <p className="terminal-hidden-empty">Nenhuma aba oculta corresponde a "{trimmed}".</p>
           )}
-          {groups.map(group => (
+          <PagedList items={groups} pageSize={30} resetKey={trimmed} label="grupos de sessões" render={group => (
             <div className="agent-branch" key={group.id || 'unlinked'}>
               {group.root ? (
                 <>
@@ -150,7 +151,7 @@ export function HiddenSessionsDialog({
                 </ul>
               )}
             </div>
-          ))}
+          )}/>
         </div>
   </Modal>;
 }

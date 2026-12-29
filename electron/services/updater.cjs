@@ -545,7 +545,7 @@ function createUpdaterService({
     }
 
     const versionDir = path.join(updatesRoot, state.availableVersion);
-    fs.mkdirSync(versionDir, { recursive: true });
+    await fs.promises.mkdir(versionDir, { recursive: true });
     const safeName = path.basename(state.asset.name);
     const destPath = path.join(versionDir, safeName);
     const tmpPath = `${destPath}.part.${currentPid}`;
@@ -617,12 +617,10 @@ function createUpdaterService({
       const checksumSpec = await resolveExpectedChecksum(safeName);
       await verifyDownloadedChecksum(tmpPath, checksumSpec);
 
-      if (fs.existsSync(destPath)) {
-        fs.unlinkSync(destPath);
-      }
-      fs.renameSync(tmpPath, destPath);
+      await fs.promises.rm(destPath, { force: true });
+      await fs.promises.rename(tmpPath, destPath);
       if (platform === 'linux') {
-        try { fs.chmodSync(destPath, 0o755); } catch {}
+        await fs.promises.chmod(destPath, 0o755).catch(() => {});
       }
 
       return setState({
@@ -636,7 +634,7 @@ function createUpdaterService({
         error: null,
       });
     } catch (error) {
-      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
       if (abortController.signal.aborted) {
         return setState({
           status: 'available',
@@ -697,10 +695,10 @@ function createUpdaterService({
         if (assetKind === 'linux-appimage' && installEnv.appImagePath) {
           const targetAppImage = installEnv.appImagePath;
           const stagedPath = `${targetAppImage}.new.${currentPid}`;
-          fs.copyFileSync(installerPath, stagedPath);
-          fs.chmodSync(stagedPath, 0o755);
-          fs.renameSync(stagedPath, targetAppImage);
-          try { fs.unlinkSync(installerPath); } catch {}
+          await fs.promises.copyFile(installerPath, stagedPath);
+          await fs.promises.chmod(stagedPath, 0o755);
+          await fs.promises.rename(stagedPath, targetAppImage);
+          await fs.promises.rm(installerPath, { force: true }).catch(() => {});
           const child = spawnImpl(targetAppImage, [], {
             detached: true,
             stdio: 'ignore',
@@ -719,8 +717,8 @@ function createUpdaterService({
           systemInstall: Boolean(installEnv.manifest?.systemInstall),
           scriptPath: helperPath,
         });
-        fs.writeFileSync(helperPath, helperScript, { encoding: 'utf8', mode: 0o755 });
-        try { fs.chmodSync(helperPath, 0o755); } catch {}
+        await fs.promises.writeFile(helperPath, helperScript, { encoding: 'utf8', mode: 0o755 });
+        await fs.promises.chmod(helperPath, 0o755).catch(() => {});
 
         const child = spawnImpl('bash', [helperPath], {
           detached: true,

@@ -740,6 +740,23 @@ h2 {
 .harness small i.available {
   background:#b6e681
 }
+.harness small i.checking {
+  background:var(--status-warning-border);
+  animation:harness-checking 1.1s ease-in-out infinite
+}
+@keyframes harness-checking {
+  50% { opacity:.35 }
+}
+@media (prefers-reduced-motion: reduce) {
+  .harness small i.checking { animation:none }
+}
+.harness-recheck {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:3px 8px;
+  font-size:11px
+}
 .harness>svg {
   flex:none;
   color:var(--accent-soft)

@@ -22,6 +22,20 @@ const {
   formatSessionIndicator,
 } = require('./telegram-format.cjs');
 const { DEFAULT_CAVEMAN_MODE, cavemanLabel, parseCavemanMode } = require('./caveman.cjs');
+const { createActivityTracker } = require('./telegram-activity.cjs');
+const { sendReferencedImages } = require('./telegram-image-send.cjs');
+const { redactToken, safeErrorMessage, readBodyWithLimit } = require('./telegram-security.cjs');
+const {
+  VIDEO_DOWNLOAD_LIMIT_BYTES,
+  extractVideoAttachment,
+  formatVideoTooLargeMessage,
+  isFileTooBigError,
+  saveVideoToProject,
+  pruneProjectMedia,
+  PRUNE_INTERVAL_MS,
+  createFrameExtractor,
+  buildVideoPrompt,
+} = require('./telegram-video.cjs');
 
 const LONG_DOCUMENT_THRESHOLD = 14000;
 
@@ -147,11 +161,19 @@ function createTelegramBotService({
   fetchImpl = (url, init) => globalThis.fetch(url, init),
   streamThrottleMs = 900,
   onStatusChange = undefined,
+  typingIntervalMs = undefined,
+  statusThrottleMs = undefined,
+  startGraceMs = undefined,
+  frameExtractor = createFrameExtractor(),
+  rateLimitSleep = undefined,
 }) {
+  const activity = createActivityTracker({ typingIntervalMs, statusThrottleMs, startGraceMs });
+  const sentImages = new Set();
   let bot = null;
   let runningPromise = null;
   let status = { state: 'disconnected', botUsername: '', error: '' };
   let unsubscribeEvents = null;
+  let pruneTimer = null;
 
   // Per-binding ephemeral UI state (pending skills, pending workflow, custom question input)
   const pendingSkills = new Map(); // key -> Array<{ id, scope, name }>
@@ -322,7 +344,7 @@ function createTelegramBotService({
       );
     } catch (error) {
       const reason = formatTopicCreationError(error);
-      console.warn('Telegram desktop topic sync:', error?.description || error?.message || error);
+      console.warn('Telegram desktop topic sync:', safeErrorMessage(error));
       if (lastForumSyncError !== reason) {
         lastForumSyncError = reason;
         await safeSendHtml(
@@ -432,6 +454,22 @@ function createTelegramBotService({
     }
     if (!footerSent && footerHtml) {
       await safeSendHtml(api, chatId, threadId, footerHtml);
+    }
+  }
+
+  /** Envia ao tópico as imagens (png/jpg/webp/gif) citadas na resposta do agente; falhas viram aviso, nunca exceção. */
+  async function deliverReferencedImages(api, { chatId, threadId, sessionId, text, projectDir }) {
+    try {
+      const result = await sendReferencedImages({
+        api, chatId, threadId, text, projectDir, sessionId, sentRegistry: sentImages, sleep: rateLimitSleep,
+      });
+      const notices = [
+        ...result.failed.map(item => `não foi possível enviar <code>${escapeHtml(item.path)}</code> (${escapeHtml(String(item.error).slice(0, 120))})`),
+        ...result.skipped.map(item => `<code>${escapeHtml(item)}</code> não enviada (limite de imagens por resposta ou de 50 MB do Telegram)`),
+      ];
+      if (notices.length) await safeSendHtml(api, chatId, threadId, `ℹ️ ${notices.join('\nℹ️ ')}`);
+    } catch (error) {
+      console.warn('Telegram image delivery:', safeErrorMessage(error));
     }
   }
 
@@ -834,6 +872,7 @@ function createTelegramBotService({
               }
               const projectDir = session?.project || binding.project || controller.getProject?.();
               await sendFormattedMarkdown(api, chatId, threadId, entry.text, { footerHtml: indicator, projectDir });
+              await deliverReferencedImages(api, { chatId, threadId, sessionId: event.id, text: entry.text, projectDir });
             }
           } else if (entry.kind === 'error' && entry.text) {
             await flushAutoApprovals();
@@ -861,6 +900,7 @@ function createTelegramBotService({
         }
         await flushAutoApprovals();
       }
+      activity.handleState({ sessionId: event.id, running: Boolean(session.state?.running), history });
       await syncTopicName(api, session, bindings);
       return;
     }
@@ -888,6 +928,7 @@ function createTelegramBotService({
     }
 
     if (event.type === 'session-error' && event.id && event.text) {
+      await activity.finishSession(event.id, 'error');
       const bindings = await configStore.findBindingsBySession(event.id);
       for (const binding of bindings) {
         const { chatId, threadId } = parseBindingKey(binding.key);
@@ -897,6 +938,7 @@ function createTelegramBotService({
     }
 
     if (event.type === 'exit' && event.id) {
+      await activity.finishSession(event.id, 'cancelled');
       const bindings = await configStore.findBindingsBySession(event.id);
       const stopInitiatorKey = telegramStoppingSessions.get(event.id);
       const deletingFromTelegram = telegramDeletingSessions.has(event.id);
@@ -912,6 +954,7 @@ function createTelegramBotService({
     }
 
     if (event.type === 'session-deleted' && event.id) {
+      await activity.finishSession(event.id, 'cancelled');
       clearAutoApprovalForSession(event.id);
       await clearPendingInteractionsForSession(api, event.id);
       if (telegramDeletingSessions.has(event.id)) return;
@@ -1033,6 +1076,7 @@ function createTelegramBotService({
     }
 
     if (event.type === 'conversation-preview' && event.id) {
+      activity.handlePreview({ sessionId: event.id, tools: event.preview?.tools });
       const bindings = await configStore.findBindingsBySession(event.id);
       if (!bindings.length) return;
       const previewText = formatPreviewText(event.preview);
@@ -1282,7 +1326,7 @@ function createTelegramBotService({
           lastForumSyncError = '';
         } catch (err) {
           topicError = formatTopicCreationError(err);
-          console.warn('Telegram /newcontext createForumTopic:', err?.description || err?.message || err);
+          console.warn('Telegram /newcontext createForumTopic:', safeErrorMessage(err));
         }
         if (topic) {
           await safeSendHtml(
@@ -1568,7 +1612,7 @@ function createTelegramBotService({
           lastForumSyncError = '';
         } catch (topicErr) {
           topicError = formatTopicCreationError(topicErr);
-          console.warn('Telegram /new createForumTopic:', topicErr?.description || topicErr?.message || topicErr);
+          console.warn('Telegram /new createForumTopic:', safeErrorMessage(topicErr));
         }
         if (topic) {
           const created = await ensureActiveSession(topic.key, {
@@ -1684,7 +1728,7 @@ function createTelegramBotService({
         });
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, view.html, { reply_markup: view.reply_markup });
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
       }
     });
 
@@ -1710,7 +1754,7 @@ function createTelegramBotService({
         const indicator = info ? `\n${formatSessionIndicator(info, controller.drivers)}` : '';
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `▶️ Sessão <code>${escapeHtml(resumed.id.slice(0, 8))}</code> retomada (${fresh ? 'nova conversa com memória' : 'continuação'}).${indicator}`);
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
       }
     });
 
@@ -1724,9 +1768,10 @@ function createTelegramBotService({
       }
       try {
         controller.interrupt(resolved.sessionId);
+        await activity.finishSession(resolved.sessionId, 'cancelled');
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⏸️ Interrupção solicitada.');
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
       }
     });
 
@@ -1748,6 +1793,8 @@ function createTelegramBotService({
         );
         return;
       }
+      const refs = messageRefs(ctx);
+      const acknowledged = acknowledgeMessage(ctx, refs);
       try {
         const { sessionId, session } = await ensureActiveSession(key, { autoCreate: true });
         const wasRunning = Boolean(controller.getSessionInfo(sessionId)?.state?.running);
@@ -1756,6 +1803,7 @@ function createTelegramBotService({
         await controller.sendPrompt(sessionId, text, [], workflow?.id, skills, { force: true });
         pendingSkills.delete(key);
         pendingWorkflows.delete(key);
+        trackTurn(ctx, refs, sessionId);
         if (wasRunning) {
           await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⚡ Execução interrompida — enviando mensagem agora.');
         }
@@ -1764,7 +1812,10 @@ function createTelegramBotService({
           await syncTopicName(ctx.api, session, bindings, text);
         }
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await activity.settleMessage({ api: ctx.api, chatId: refs.chatId, messageId: refs.messageId });
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
+      } finally {
+        await acknowledged;
       }
     });
 
@@ -1793,7 +1844,7 @@ function createTelegramBotService({
         await clearPendingInteractionsForSession(ctx.api, sessionId);
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⏹️ Sessão encerrada.');
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
       } finally {
         await (sessionEventQueues.get(sessionId) || Promise.resolve()).catch(() => {});
         if (telegramStoppingSessions.get(sessionId) === key) {
@@ -2047,7 +2098,7 @@ function createTelegramBotService({
         const view = buildModelListView({ project, contextId, sessionId, session, models });
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, view.html, view.reply_markup ? { reply_markup: view.reply_markup } : {});
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
       }
     });
 
@@ -2105,7 +2156,7 @@ function createTelegramBotService({
         });
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, view.html, { reply_markup: view.reply_markup });
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
       }
     });
 
@@ -2123,7 +2174,7 @@ function createTelegramBotService({
         controller.setAutonomous(project, contextId, sessionId, next);
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚡ Modo autônomo: <b>${next ? 'ATIVADO' : 'DESATIVADO'}</b>.`);
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
       }
     });
 
@@ -2142,7 +2193,7 @@ function createTelegramBotService({
         controller.setCavemanMode(project, contextId, sessionId, next);
         await safeSendHtml(ctx.api, ctx.chat.id, threadId, `🦴 Modo Caveman: <b>${escapeHtml(cavemanLabel(next))}</b> (<code>${escapeHtml(next)}</code>).`);
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
       }
     });
 
@@ -2920,70 +2971,155 @@ function createTelegramBotService({
             await ctx.answerCallbackQuery().catch(() => {});
         }
       } catch (error) {
-        await ctx.answerCallbackQuery({ text: (error?.message || 'Erro ao executar ação.').slice(0, 180), show_alert: true }).catch(() => {});
+        await ctx.answerCallbackQuery({ text: redactToken(error?.message || 'Erro ao executar ação.').slice(0, 180), show_alert: true }).catch(() => {});
       }
     });
 
-    // Helper to download Telegram file as data URL
-    async function downloadTelegramImage(api, fileId, fallbackMime) {
-      const file = await api.getFile(fileId);
+    // Baixa um arquivo do Telegram respeitando o limite de tamanho (a Bot API limita getFile a 20 MB).
+    async function downloadTelegramFile(api, fileId, { maxBytes = Infinity, tooLargeMessage = 'Arquivo grande demais para baixar do Telegram.' } = {}) {
+      let file;
+      try {
+        file = await api.getFile(fileId);
+      } catch (error) {
+        if (isFileTooBigError(error)) throw new Error(tooLargeMessage);
+        throw error;
+      }
       const token = await configStore.getToken();
-      const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
-      const response = await fetchImpl(url);
-      if (!response.ok) throw new Error('Falha ao baixar imagem do Telegram.');
-      const buffer = Buffer.from(await response.arrayBuffer());
-      const mime = guessImageMime(file.file_path, fallbackMime);
-      return `data:${mime};base64,${buffer.toString('base64')}`;
+      const response = await fetchImpl(`https://api.telegram.org/file/bot${token}/${file.file_path}`);
+      if (!response.ok) throw new Error('Falha ao baixar o arquivo do Telegram.');
+      const declared = Number(response.headers?.get?.('content-length'));
+      if (Number.isFinite(declared) && declared > maxBytes) throw new Error(tooLargeMessage);
+      const buffer = await readBodyWithLimit(response, maxBytes, () => new Error(tooLargeMessage));
+      return { buffer, filePath: file.file_path };
     }
 
-    // Handle photo / image document messages
-    instance.on(['message:photo', 'message:document'], async ctx => {
-      const threadId = normalizeThreadId(ctx.message?.message_thread_id);
-      const key = bindingKey(ctx.chat.id, threadId);
-      let fileId;
-      let fallbackMime = 'image/jpeg';
+    // Helper to download Telegram file as data URL
+    async function downloadTelegramImage(api, fileId, fallbackMime) {
+      const { buffer, filePath } = await downloadTelegramFile(api, fileId);
+      return `data:${guessImageMime(filePath, fallbackMime)};base64,${buffer.toString('base64')}`;
+    }
 
-      if (ctx.message.photo?.length) {
-        fileId = ctx.message.photo[ctx.message.photo.length - 1].file_id;
-      } else if (ctx.message.document?.mime_type?.startsWith('image/')) {
-        fileId = ctx.message.document.file_id;
-        fallbackMime = ctx.message.document.mime_type;
-      } else {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, 'ℹ️ Apenas imagens (PNG, JPEG, WebP, GIF) podem ser anexadas ao chat.');
+    function messageRefs(ctx) {
+      const threadId = normalizeThreadId(ctx.message?.message_thread_id);
+      return { chatId: ctx.chat.id, threadId, key: bindingKey(ctx.chat.id, threadId), messageId: ctx.message?.message_id };
+    }
+
+    // Reação 👀 + "digitando…" imediatos; a promessa nunca rejeita e é aguardada ao fim do handler.
+    function acknowledgeMessage(ctx, refs) {
+      return activity.acknowledge({ api: ctx.api, chatId: refs.chatId, threadId: refs.threadId, messageId: refs.messageId });
+    }
+
+    function trackTurn(ctx, refs, sessionId) {
+      const info = controller.getSessionInfo(sessionId);
+      activity.begin({
+        api: ctx.api,
+        key: refs.key,
+        chatId: refs.chatId,
+        threadId: refs.threadId,
+        sessionId,
+        messageId: refs.messageId,
+        running: Boolean(info?.state?.running),
+        historyLength: info?.history?.length ?? 0,
+      });
+    }
+
+    function parseForceCaption(rawCaption) {
+      const raw = String(rawCaption || '').trim();
+      const match = raw.match(/^\/force(?:@\S+)?(?:\s+([\s\S]*))?$/i);
+      return match ? { force: true, caption: (match[1] || '').trim() } : { force: false, caption: raw };
+    }
+
+    // Envia o prompt (com imagens/quadros) ao agente com o mesmo fluxo de fila/force para qualquer mídia.
+    async function dispatchMediaPrompt(ctx, refs, { sessionId, session, text, images, force, mediaName, caption }) {
+      const { chatId, threadId, key } = refs;
+      const wasRunning = Boolean(controller.getSessionInfo(sessionId)?.state?.running);
+      const skills = pendingSkills.get(key) || [];
+      const workflow = pendingWorkflows.get(key);
+      const messageId = await controller.sendPrompt(sessionId, text, images, workflow?.id, skills, force ? { force: true } : undefined);
+      pendingSkills.delete(key);
+      pendingWorkflows.delete(key);
+      trackTurn(ctx, refs, sessionId);
+      if (force && wasRunning) {
+        await safeSendHtml(ctx.api, chatId, threadId, `⚡ Execução interrompida — enviando ${mediaName} agora.`);
+      } else if (!force && wasRunning && !workflow) {
+        const latestPending = controller.getSessionInfo(sessionId)?.state?.pendingMessages?.at(-1);
+        const queuedId = typeof messageId === 'string' ? messageId : latestPending?.id;
+        if (queuedId) {
+          const kb = new InlineKeyboard()
+            .text('⚡ Forçar envio agora', registerCallback({ action: 'force-queued', sessionId, messageId: queuedId }))
+            .text('❌ Remover da fila', registerCallback({ action: 'remove-queued', sessionId, messageId: queuedId }));
+          await safeSendHtml(ctx.api, chatId, threadId, '⏳ Mensagem adicionada à fila. Há uma execução em andamento.', { reply_markup: kb });
+        }
+      }
+      if (threadId && caption && session && !session.title) {
+        const bindings = await configStore.findBindingsBySession(sessionId);
+        await syncTopicName(ctx.api, session, bindings, caption);
+      }
+    }
+
+    async function handleImageMessage(ctx, refs, { fileId, fallbackMime }) {
+      const dataUrl = await downloadTelegramImage(ctx.api, fileId, fallbackMime);
+      const { sessionId, session } = await ensureActiveSession(refs.key, { autoCreate: true });
+      const { force, caption } = parseForceCaption(ctx.message.caption);
+      await dispatchMediaPrompt(ctx, refs, { sessionId, session, text: caption, images: [dataUrl], force, mediaName: 'imagem', caption });
+    }
+
+    // Vídeos: baixa (até 20 MB), salva em <projeto>/.arsenal/tmp/telegram e repassa caminho + quadros (ffmpeg).
+    // Nenhum provedor aceita vídeo nativamente, então o fluxo é idêntico para Claude, Codex e Antigravity.
+    async function handleVideoMessage(ctx, refs, attachment) {
+      const tooLargeMessage = formatVideoTooLargeMessage(attachment.fileSize);
+      if (attachment.fileSize > VIDEO_DOWNLOAD_LIMIT_BYTES) throw new Error(tooLargeMessage);
+      const { buffer } = await downloadTelegramFile(ctx.api, attachment.fileId, { maxBytes: VIDEO_DOWNLOAD_LIMIT_BYTES, tooLargeMessage });
+      const { sessionId, session, project } = await ensureActiveSession(refs.key, { autoCreate: true });
+      const projectDir = session?.workingDirectory || session?.project || project;
+      const saved = await saveVideoToProject({ projectDir, buffer, attachment });
+      let frames = { status: 'failed', frames: [] };
+      try {
+        frames = await frameExtractor.extract({ videoPath: saved.absolutePath, durationSeconds: attachment.duration });
+      } catch (error) {
+        console.warn('Telegram video frames:', safeErrorMessage(error));
+      }
+      if (frames.status === 'unavailable') {
+        await safeSendHtml(ctx.api, refs.chatId, refs.threadId, 'ℹ️ <b>ffmpeg</b> não encontrado: o agente receberá apenas o caminho do vídeo, sem quadros. Instale o ffmpeg (ou defina <code>ARSENAL_FFMPEG_PATH</code>) para enviar quadros como imagens.');
+      } else if (frames.status === 'failed') {
+        await safeSendHtml(ctx.api, refs.chatId, refs.threadId, 'ℹ️ Não foi possível extrair quadros do vídeo: o agente receberá apenas o caminho do arquivo.');
+      }
+      const { force, caption } = parseForceCaption(ctx.message.caption);
+      const text = buildVideoPrompt({
+        caption,
+        relativePath: saved.relativePath,
+        attachment,
+        fileSize: buffer.length,
+        frameStatus: frames.status,
+        frameCount: frames.frames.length,
+      });
+      await dispatchMediaPrompt(ctx, refs, { sessionId, session, text, images: frames.frames, force, mediaName: 'vídeo', caption });
+    }
+
+    // Handle photo / image document / video messages
+    instance.on(['message:photo', 'message:document', 'message:video', 'message:video_note', 'message:animation'], async ctx => {
+      const refs = messageRefs(ctx);
+      const video = extractVideoAttachment(ctx.message);
+      let image = null;
+      if (!video && ctx.message.photo?.length) {
+        image = { fileId: ctx.message.photo[ctx.message.photo.length - 1].file_id, fallbackMime: 'image/jpeg' };
+      } else if (!video && ctx.message.document?.mime_type?.startsWith('image/')) {
+        image = { fileId: ctx.message.document.file_id, fallbackMime: ctx.message.document.mime_type };
+      }
+      if (!video && !image) {
+        await safeSendHtml(ctx.api, refs.chatId, refs.threadId, 'ℹ️ Apenas imagens (PNG, JPEG, WebP, GIF) e vídeos podem ser anexados ao chat.');
         return;
       }
 
+      const acknowledged = acknowledgeMessage(ctx, refs);
       try {
-        const dataUrl = await downloadTelegramImage(ctx.api, fileId, fallbackMime);
-        const { sessionId, session } = await ensureActiveSession(key, { autoCreate: true });
-        const wasRunning = Boolean(controller.getSessionInfo(sessionId)?.state?.running);
-        const skills = pendingSkills.get(key) || [];
-        const workflow = pendingWorkflows.get(key);
-        const rawCaption = (ctx.message.caption || '').trim();
-        const forceMatch = rawCaption.match(/^\/force(?:@\S+)?(?:\s+([\s\S]*))?$/i);
-        const force = Boolean(forceMatch);
-        const caption = force ? (forceMatch[1] || '').trim() : rawCaption;
-        const messageId = await controller.sendPrompt(sessionId, caption, [dataUrl], workflow?.id, skills, force ? { force: true } : undefined);
-        pendingSkills.delete(key);
-        pendingWorkflows.delete(key);
-        if (force && wasRunning) {
-          await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⚡ Execução interrompida — enviando imagem agora.');
-        } else if (!force && wasRunning && !workflow) {
-          const latestPending = controller.getSessionInfo(sessionId)?.state?.pendingMessages?.at(-1);
-          const queuedId = typeof messageId === 'string' ? messageId : latestPending?.id;
-          if (queuedId) {
-            const kb = new InlineKeyboard()
-              .text('⚡ Forçar envio agora', registerCallback({ action: 'force-queued', sessionId, messageId: queuedId }))
-              .text('❌ Remover da fila', registerCallback({ action: 'remove-queued', sessionId, messageId: queuedId }));
-            await safeSendHtml(ctx.api, ctx.chat.id, threadId, '⏳ Mensagem adicionada à fila. Há uma execução em andamento.', { reply_markup: kb });
-          }
-        }
-        if (threadId && caption && session && !session.title) {
-          const bindings = await configStore.findBindingsBySession(sessionId);
-          await syncTopicName(ctx.api, session, bindings, caption);
-        }
+        if (video) await handleVideoMessage(ctx, refs, video);
+        else await handleImageMessage(ctx, refs, image);
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await activity.settleMessage({ api: ctx.api, chatId: refs.chatId, messageId: refs.messageId });
+        await safeSendHtml(ctx.api, refs.chatId, refs.threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
+      } finally {
+        await acknowledged;
       }
     });
 
@@ -3035,11 +3171,13 @@ function createTelegramBotService({
             await safeSendHtml(ctx.api, ctx.chat.id, threadId, '✅ Resposta enviada ao agente.');
           }
         } catch (error) {
-          await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+          await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
         }
         return;
       }
 
+      const refs = messageRefs(ctx);
+      const acknowledged = acknowledgeMessage(ctx, refs);
       try {
         const { sessionId, session } = await ensureActiveSession(key, { autoCreate: true });
         const wasRunning = Boolean(controller.getSessionInfo(sessionId)?.state?.running);
@@ -3048,6 +3186,7 @@ function createTelegramBotService({
         const messageId = await controller.sendPrompt(sessionId, text, [], workflow?.id, skills);
         pendingSkills.delete(key);
         pendingWorkflows.delete(key);
+        trackTurn(ctx, refs, sessionId);
         if (wasRunning && !workflow) {
           const latestPending = controller.getSessionInfo(sessionId)?.state?.pendingMessages?.at(-1);
           const queuedId = typeof messageId === 'string' ? messageId : latestPending?.id;
@@ -3063,13 +3202,26 @@ function createTelegramBotService({
           await syncTopicName(ctx.api, session, bindings, text);
         }
       } catch (error) {
-        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(error.message)}`);
+        await activity.settleMessage({ api: ctx.api, chatId: refs.chatId, messageId: refs.messageId });
+        await safeSendHtml(ctx.api, ctx.chat.id, threadId, `⚠️ ${escapeHtml(redactToken(error.message))}`);
+      } finally {
+        await acknowledged;
       }
     });
 
     instance.catch(err => {
-      console.warn('Telegram bot error:', err?.message || err);
+      console.warn('Telegram bot error:', safeErrorMessage(err));
     });
+  }
+
+  // Remove vídeos antigos de todos os projetos conhecidos; nunca lança.
+  async function pruneAllProjectMedia() {
+    try {
+      const snap = await controller.snapshot();
+      await Promise.all((snap?.projects || []).map(item => pruneProjectMedia(item.directory).catch(() => {})));
+    } catch (error) {
+      console.warn('Telegram media prune:', safeErrorMessage(error));
+    }
   }
 
   async function start({ polling = true } = {}) {
@@ -3085,14 +3237,17 @@ function createTelegramBotService({
     const instance = createBot(token);
     wireBotHandlers(instance);
     bot = instance;
+    void pruneAllProjectMedia();
+    pruneTimer = setInterval(() => { void pruneAllProjectMedia(); }, PRUNE_INTERVAL_MS);
+    pruneTimer.unref?.();
     unsubscribeEvents = controller.onEvent(event => {
-      void handleControllerEvent(event).catch(error => console.warn('Telegram event sync:', error?.message || error));
+      void handleControllerEvent(event).catch(error => console.warn('Telegram event sync:', safeErrorMessage(error)));
     });
 
     try {
       await instance.init();
       await instance.api.setMyCommands(BOT_COMMANDS).catch(error => {
-        console.warn('Telegram setMyCommands:', error?.message || error);
+        console.warn('Telegram setMyCommands:', safeErrorMessage(error));
       });
       const username = instance.botInfo?.username || '';
       if (polling) {
@@ -3101,7 +3256,7 @@ function createTelegramBotService({
           onStart: () => setStatus({ state: 'connected', botUsername: username, error: '' }),
         }).catch(error => {
           if (bot === instance) {
-            setStatus({ state: 'error', error: error?.message || String(error) });
+            setStatus({ state: 'error', error: safeErrorMessage(error) });
           }
         });
       } else {
@@ -3110,12 +3265,14 @@ function createTelegramBotService({
       return instance;
     } catch (error) {
       await stop();
-      setStatus({ state: 'error', botUsername: '', error: error?.message || String(error) });
+      setStatus({ state: 'error', botUsername: '', error: safeErrorMessage(error) });
       return null;
     }
   }
 
   async function stop() {
+    if (pruneTimer) clearInterval(pruneTimer);
+    pruneTimer = null;
     if (unsubscribeEvents) {
       unsubscribeEvents();
       unsubscribeEvents = null;
@@ -3124,6 +3281,8 @@ function createTelegramBotService({
       if (entry.timer) clearTimeout(entry.timer);
     }
     streamingState.clear();
+    activity.stopAll();
+    sentImages.clear();
     autoApprovalNotices.clear();
     postedPlanReviews.clear();
     awaitingReviewFeedback.clear();

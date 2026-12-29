@@ -31,3 +31,37 @@ test('reabre o histórico salvo com texto completo, imagens e cursores por sequ�
   log.add({ kind: 'assistant', text: 'Mensagem depois da retomada' });
   assert.equal(log.page().entries.at(-1).seq, 10);
 });
+
+test('limita o histórico em memória sem perder entradas pendentes de gravação nem handoffs não entregues', () => {
+  const log = conversationLog([], { maxEntries: 100, keepEntries: 60 });
+  for (let index = 1; index <= 150; index++) log.add({ kind: 'assistant', text: 'Entrada ' + index });
+  assert.equal(log.trim(), 0, 'nada gravado ainda: nada pode ser descartado');
+  assert.equal(log.history().length, 150);
+
+  log.takeDirty();
+  assert.equal(log.trim(), 90);
+  assert.equal(log.history().length, 60);
+  assert.equal(log.firstSeq(), 91);
+  assert.equal(log.hasOlder(), true);
+  assert.equal(log.page().entries.at(-1).text, 'Entrada 150');
+
+  // A janela em memória continua contígua; entradas antigas são lidas do disco via hasOlder().
+  const oldest = log.page(log.firstSeq() + 5);
+  assert.deepEqual(oldest.entries.map(entry => entry.seq), [91, 92, 93, 94, 95]);
+  assert.equal(oldest.before, 91);
+});
+
+test('trim preserva handoff não entregue e entradas reenfileiradas após falha de gravação', () => {
+  const log = conversationLog([], { maxEntries: 20, keepEntries: 5 });
+  for (let index = 1; index <= 30; index++) log.add({ kind: index === 3 ? 'handoff' : 'assistant', text: 'Entrada ' + index });
+  log.takeDirty();
+  log.trim();
+  assert.equal(log.firstSeq(), 3, 'handoff pendente interrompe o descarte pela frente');
+  log.markDelivered(log.history()[0].kind === 'handoff' ? log.history()[0] : undefined);
+  const items = log.takeDirty();
+  log.requeue(items);
+  assert.equal(log.trim(), 0, 'entradas reenfileiradas continuam em memória');
+  log.takeDirty();
+  assert.ok(log.trim() > 0);
+  assert.equal(log.history().length, 5);
+});

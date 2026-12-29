@@ -33,6 +33,11 @@ function windowName({ id, name, minutes, monthly }: ProviderLimit) {
   return name ? `${period} · ${name}` : period;
 }
 
+/** Polling periódico só roda com a janela visível; ao voltar, o foco já dispara um refresh. */
+function isDocumentHidden(host?: Document): boolean {
+  return (host ?? document).hidden;
+}
+
 export function ConversationUsage({ session, usage, limits = [], running, host, onOpenSubagent,
   prOpen, openPr, closePr, onInsertPrDraft, onSendPrFeedback }: {
   session: AgentSession; usage?: TokenUsage; limits?: ProviderLimit[]; running: boolean; host?: Document; onOpenSubagent?: (id: string) => void;
@@ -79,7 +84,7 @@ export function ConversationUsage({ session, usage, limits = [], running, host, 
       }
     });
     forceRefresh();
-    const timer = setInterval(forceRefresh, 60_000);
+    const timer = setInterval(() => { if (!isDocumentHidden(host)) forceRefresh(); }, 60_000);
     view.addEventListener('focus', forceRefresh);
     return () => {
       active = false;
@@ -90,16 +95,16 @@ export function ConversationUsage({ session, usage, limits = [], running, host, 
     };
   }, [project, contextId, id, archived, host]);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    const timer = setInterval(() => { if (!isDocumentHidden(host)) setNow(Date.now()); }, 15_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [host]);
   useEffect(() => {
     if ((driver !== 'claude' && driver !== 'codex' && driver !== 'antigravity') || archived || (driver === 'codex' && running && session.mode === 'interactive')) return;
     const refresh = () => void window.arsenal.refreshSessionLimits(project, contextId, id).catch(() => {});
     refresh();
-    const timer = setInterval(refresh, 60_000);
+    const timer = setInterval(() => { if (!isDocumentHidden(host)) refresh(); }, 60_000);
     return () => clearInterval(timer);
-  }, [archived, contextId, driver, id, project, running, session.mode]);
+  }, [archived, contextId, driver, host, id, project, running, session.mode]);
 
   const active = limits.filter(limit => !limit.resetsAt || limit.resetsAt * 1000 > now);
   const lowest = active.reduce<ProviderLimit | undefined>((selected, limit) =>

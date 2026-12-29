@@ -113,7 +113,12 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
 
     // Navegar para a tela de Telemetria
     await app.run('Array.from(document.querySelectorAll("nav button")).find(b => b.textContent.includes("Telemetria")).click()');
-    await waitFor(() => app.run('Boolean(document.querySelector(".telemetry-view [data-telemetry-kpi=\'app-memory\']"))'));
+    // Abre na hora com o que estiver em cache (stale-while-revalidate): nunca fica preso em "Coletando…".
+    await waitFor(() => app.run('Boolean(document.querySelector(".telemetry-view [data-telemetry-kpi=\'app-memory\']"))'), { attempts: 40 });
+    // Disco/sessões são varridos em background; a tela converge sozinha para o estado atualizado.
+    await waitFor(() => app.run('document.querySelector(".telemetry-view")?.getAttribute("data-telemetry-scan") === "fresh"'));
+    assert.equal(await app.run('Boolean(document.querySelector("[data-telemetry-scan-badge]"))'), false, 'selo de atualização some quando a varredura termina');
+    assert.equal(await app.run('Boolean(document.querySelector(".telemetry-view .ui-skeleton"))'), false, 'skeleton some quando há dados');
 
     const ui = await app.run(`(() => {
       const kpi = id => document.querySelector('[data-telemetry-kpi="' + id + '"] .telemetry-kpi-value')?.textContent?.trim() ?? '';
@@ -162,6 +167,19 @@ const { windows, root, waitFor, client } = require('./helpers.cjs');
     assert.ok(ui.processRows >= 1, 'tabela de processos Electron deve listar processos');
     assert.ok(ui.activeSessionRows >= 3, `tabela de sessões ativas deve listar as 3 sessões (atual: ${ui.activeSessionRows})`);
     assert.equal(ui.hasProjectRow, true, 'tabela de memórias por projeto deve listar ProjetoTelemetria');
+
+    // "Atualizar agora" força varredura completa e termina atualizado, sem erro.
+    await app.run('Array.from(document.querySelectorAll(".telemetry-toolbar-actions button")).find(b => b.textContent.includes("Atualizar agora")).click()');
+    await waitFor(() => app.run('!Array.from(document.querySelectorAll(".telemetry-toolbar-actions button")).find(b => b.textContent.includes("agora") || b.textContent.includes("Atualizando"))?.disabled && document.querySelector(".telemetry-view")?.getAttribute("data-telemetry-scan") === "fresh"'));
+    assert.equal(await app.run('Boolean(document.querySelector(".telemetry-view [role=\'alert\']"))'), false, 'atualizar agora não deve exibir erro');
+
+    // Reabrir a aba reaproveita o cache: já mostra dados no primeiro quadro, sem skeleton.
+    await app.run('document.querySelector(".workspace-nav button").click()');
+    await waitFor(() => app.run('!document.querySelector(".telemetry-view")'));
+    await app.run('Array.from(document.querySelectorAll("nav button")).find(b => b.textContent.includes("Telemetria")).click()');
+    await waitFor(() => app.run('Boolean(document.querySelector(".telemetry-view [data-telemetry-kpi=\'app-memory\']"))'), { attempts: 40 });
+    assert.equal(await app.run('Boolean(document.querySelector(".telemetry-view .ui-skeleton"))'), false, 'reabertura usa cache, sem skeleton');
+    assert.ok(await app.run('(document.querySelector("[data-telemetry-kpi=\'provider-tokens\'] .telemetry-kpi-value")?.textContent ?? "").trim() !== "…"'), 'tokens exibidos na reabertura');
 
     // Testar botão "Atualizar limites" e validar limites exibidos para todos os provedores
     await app.run('Array.from(document.querySelectorAll(".telemetry-toolbar-actions button")).find(b => b.textContent.includes("Atualizar limites")).click()');

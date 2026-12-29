@@ -6,6 +6,7 @@ const { summarizeSessionTitle } = require('../shared/session-title.mjs');
 const pty = require('node-pty');
 const chokidar = require('chokidar');
 const { createDrivers, approvalAdapter, antigravityQuotaArgs, claudeQuotaArgs } = require('./providers/registry.cjs');
+const { getDefaultResolver } = require('./providers/binary-resolver.cjs');
 const { trackAntigravityTerminal } = require('./providers/antigravity/terminal.cjs');
 const { SkillRegistry } = require('./services/registry.cjs');
 const { resolveSkills, buildSkillRequest } = require('./services/session-skills.cjs');
@@ -24,6 +25,7 @@ const { readProjectInstructions } = require('./services/project-instructions.cjs
 const { DEFAULT_CAVEMAN_MODE, normalizeCavemanMode } = require('./services/caveman.cjs');
 const { validateMessageImages } = require('./services/message-images.cjs');
 const { conversationLog } = require('./services/conversation-log.cjs');
+const { coalesce } = require('./services/coalesce.cjs');
 const { tokenSnapshot, conversationTokenTotals, accumulateProviderUsage, claudeUsageLimits, codexLimits, antigravityLimits, mergeLimits, createLimitRefresher } = require('./providers/usage.cjs');
 const { createWorkflowStore, prepareWorkflow, restoreWorkflow, workflowSummary } = require('./services/workflows.cjs');
 const { generateWorkflow } = require('./services/workflow-generator.cjs');
@@ -63,14 +65,18 @@ const commandApprovals = createCommandApprovals(app.getPath('userData'));
 const workflowStore = createWorkflowStore(app.getPath('userData'));
 const telemetryHistory = createTelemetryHistoryStore(app.getPath('userData'));
 const drivers = createDrivers();
+// Warm up: merges the login-shell/registry PATH into process.env and primes the detection cache.
+void Promise.all(Object.values(drivers).map(driver => driver.detectBinaryPath())).catch(() => {});
 let controller;
+const RESUME_HISTORY_ENTRIES = 2000;
 const emit = event => {
   if (controller) controller.emit(event);
   else if (window && !window.isDestroyed()) window.webContents.send('arsenal:event', event);
 };
 const shellTerminal = createShellTerminalService({ emit });
 const registry = new SkillRegistry(() => emit({ type: 'workspace-changed' }), path.join(app.getPath('userData'), 'github-skills'));
-const contextChanged = () => emit({ type: 'context-changed' });
+// Rajadas de gravações (uso, saída, registro) viram um único evento para a interface recarregar.
+const contextChanged = coalesce(() => emit({ type: 'context-changed' }), { wait: 150, maxWait: 600 });
 let contextWatcher;
 const activeMemoryRuns = new Map();
 const memoryOperations = new Map();
@@ -98,10 +104,11 @@ function withMemory(storage, action) {
 
 function watchContexts(directory) {
   void contextWatcher?.close();
-  contextWatcher = chokidar.watch(directory, { ignoreInitial: true, followSymlinks: false });
+  // Logs, histórico, uso e checkpoints mudam a todo instante e não alteram a lista de contextos.
+  const quiet = file => /\.(tmp|log|chat\.json|usage\.jsonl)$/.test(file) || file.includes('.checkpoints');
+  contextWatcher = chokidar.watch(directory, { ignoreInitial: true, followSymlinks: false, ignored: quiet });
   contextWatcher.on('all', (_, file) => {
-    if (!file.endsWith('.tmp') && !file.endsWith('.log') && !file.endsWith('.chat.json')
-      && !file.includes('.checkpoints')) contextChanged();
+    if (!quiet(file)) contextChanged();
   }).on('error', error => console.warn('Context watcher:', error.message));
 }
 
@@ -372,15 +379,20 @@ function flushTerminal(id, session) {
 }
 async function snapshot() {
   const selected = project;
-  const harnesses = await Promise.all(Object.values(drivers).map(async d => ({ id: d.id, name: d.displayName, path: await d.detectBinaryPath() })));
-  const openspecPath = await findOpenSpec(selected);
-  const skills = (await registry.load(selected)).map(({ instructions, skillDirectory, ...skill }) => ({
+  // As leituras são independentes; fazê-las em sequência atrasava cada troca de projeto.
+  const [harnesses, openspecPath, loadedSkills, saved] = await Promise.all([
+    Promise.all(Object.values(drivers).map(async d => ({ id: d.id, name: d.displayName, path: await d.detectBinaryPath() }))),
+    findOpenSpec(selected),
+    registry.load(selected),
+    projectStore().load(),
+  ]);
+  const skills = loadedSkills.map(({ instructions, skillDirectory, ...skill }) => ({
     ...skill, usable: Boolean(instructions),
   }));
-  const saved = await projectStore().load();
   const selection = saved.projects.find(item => item.directory === selected);
-  return { project: selected, harnesses, skills, openspecPath, projects: saved.projects.map(item => ({
-    directory: item.directory, available: fs.existsSync(item.directory),
+  const availability = await Promise.all(saved.projects.map(item => fs.promises.access(item.directory).then(() => true, () => false)));
+  return { project: selected, harnesses, skills, openspecPath, projects: saved.projects.map((item, index) => ({
+    directory: item.directory, available: availability[index],
   })), selection: { contextId: selection?.contextId, agentId: selection?.agentId },
   hiddenTerminals: Array.isArray(selection?.hiddenTerminals) ? selection.hiddenTerminals : [] };
 }
@@ -407,8 +419,12 @@ async function activateProject(directory) {
   const storage = await memory.openProjectStorage(app.getPath('userData'), directory);
   project = directory;
   projectMemory = storage;
-  registry.watch(directory);
-  watchContexts(storage);
+  // Os observadores varrem pastas em disco; iniciá-los depois da resposta mantém a troca de projeto ágil.
+  setImmediate(() => {
+    if (project !== directory) return;
+    registry.watch(directory);
+    watchContexts(storage);
+  });
 }
 
 app.whenReady().then(async () => {
@@ -545,6 +561,13 @@ controller = createSessionController({
   launchSession: (...args) => launchSession(...args),
   stopSession: (...args) => stopSession(...args),
   prepareSessionTransfer: (...args) => prepareSessionTransfer(...args),
+  cancelQueuedSubagents: (parentId, childIds = []) => {
+    // Subagentes ainda na fila do orquestrador (sem sessão iniciada) são cancelados antes da exclusão.
+    const queued = new Set([...subagents.inspect({ parentId }).pending.map(item => item.id), ...childIds]);
+    for (const queuedId of queued) {
+      if (queuedId) cancelQueuedSubagentById(queuedId, 'Orquestrador excluído.');
+    }
+  },
   cronScheduler,
   onEmit: event => {
     if (window && !window.isDestroyed()) window.webContents.send('arsenal:event', event);
@@ -660,6 +683,11 @@ const telemetryService = createTelemetryService({
   probeProviderLimits,
 });
 registerTelemetryIpc(ipcMain, { telemetryService, shell, getWindow: () => window });
+// Aquece varredura e detecção de CLIs fora do caminho crítico de inicialização.
+const TELEMETRY_WARM_UP_DELAY_MS = 4000;
+setTimeout(() => {
+  void telemetryService.warmUp().catch(error => console.warn('Telemetry warm-up:', error.message));
+}, TELEMETRY_WARM_UP_DELAY_MS).unref();
 registerWorktreesIpc(ipcMain, {
   app,
   shell,
@@ -682,7 +710,8 @@ ipcMain.handle('session:refresh-limits', (event, expected, contextId, id) => {
   if (event.senderFrame !== window?.webContents.mainFrame) return;
   controller.refreshSessionLimits(expected, contextId, id);
 });
-ipcMain.handle('agent:delete', (_, expected, contextId, id) => controller.deleteAgent(expected, contextId, id));
+ipcMain.handle('agent:delete', (_, expected, contextId, id, options) => controller.deleteAgent(expected, contextId, id,
+  options && typeof options === 'object' ? { includeSubagents: options.includeSubagents === true } : undefined));
 ipcMain.handle('agent:rename', (_, expected, contextId, id, title) => controller.renameAgent(expected, contextId, id, title));
 ipcMain.handle('agent:resume', (_, options) => controller.resumeAgent(options));
 ipcMain.handle('session:prompt', async (_, id, text, attachments, workflowId, selections = [], options) => {
@@ -762,6 +791,12 @@ const launchFromCanvas = createCanvasLaunchJournal(path.join(app.getPath('userDa
   });
 ipcMain.handle('session:launch', (_, options) => options?.canvasOperation === undefined
   ? controller.launch({ ...options, reservedId: undefined }) : launchFromCanvas(options));
+ipcMain.handle('harness:redetect', async () => {
+  await getDefaultResolver().ensurePath({ force: true });
+  return Promise.all(Object.values(drivers).map(async driver => ({
+    id: driver.id, name: driver.displayName, path: await driver.redetectBinaryPath(),
+  })));
+});
 ipcMain.handle('harness:diagnostic', (_, id) => {
   if (!Object.hasOwn(drivers, id)) throw new Error('Provedor não reconhecido.');
   return drivers[id].diagnostic();
@@ -987,11 +1022,13 @@ async function startSession(options, directory, contextStorage, restore, workflo
     nativeBreakdown: nativeResume ? previousUsage.nativeBreakdown : undefined,
     ...((integrated || resumeNativeUsage || baseBackgroundUsage) && previousUsage.byProvider ? { byProvider: previousUsage.byProvider } : {}),
   };
-  const previousConversation = integrated && restore
-    ? await memory.readConversation(contextStorage, context.id, id).catch(error => {
+  // Retomar carrega só a janela recente do histórico; o restante continua no disco e é paginado sob demanda.
+  const previousTail = integrated && restore
+    ? await memory.readConversationTail(contextStorage, context.id, id, { limit: RESUME_HISTORY_ENTRIES }).catch(error => {
       console.warn('Conversation history:', error.message);
-      return [];
-    }) : [];
+      return { entries: [], complete: true };
+    }) : { entries: [], complete: true };
+  const previousConversation = previousTail.entries;
   const workflow = integrated && restore ? restoreWorkflow(await memory.readWorkflow(contextStorage, context.id, id)) : undefined;
   const firstRequest = previousConversation.find(entry => entry?.kind === 'user'
     && typeof entry.text === 'string' && (entry.text.trim() || entry.images?.length));
@@ -1223,8 +1260,8 @@ async function startSession(options, directory, contextStorage, restore, workflo
             if (saved.parentId !== id || saved.mode !== 'background-subagent') return null;
             let rawReport = saved.handoff || saved.result || '';
             const reportFile = path.join(contextStorage, 'contexts', contextId, 'sessions', childId + '.report.txt');
-            if (saved.reportSaved && fs.existsSync(reportFile)) {
-              try { rawReport = fs.readFileSync(reportFile, 'utf8'); } catch {}
+            if (saved.reportSaved) {
+              try { rawReport = await fs.promises.readFile(reportFile, 'utf8'); } catch {}
             }
             const status = saved.interrupted || saved.exitCode === 130 ? 'interrupted'
               : saved.exitCode === 0 ? 'completed' : saved.exitCode !== undefined ? 'failed' : 'unknown';
@@ -1467,15 +1504,19 @@ async function startSession(options, directory, contextStorage, restore, workflo
     } : undefined,
     handoffQueue: integrated ? new Set() : undefined,
     subagentQueue: background ? undefined : new AbortController(),
-    conversation: integrated || background ? conversationLog(previousConversation) : undefined,
+    conversation: integrated || background ? conversationLog(previousConversation, { hasOlder: !previousTail.complete }) : undefined,
     name: driver.displayName, driver: driver.id, task: (task || previousTask || '').slice(0, 500), finished: new Promise(resolve => { resolveFinished = resolve; }),
     title, saveTitle: run.title, rename: run.rename, savePlanReview: run.planReview,
-    saveModel: (settings, nativeId) => run.model(settings, nativeId, record.conversation.history().slice()),
+    saveModel: async (settings, nativeId) => {
+      await record.saveOutput(true);
+      return run.model(settings, nativeId);
+    },
     invocation: { command, prefix: isShim ? commandArgs.slice(0, 1) : [] },
     async saveProvider(target, settings, nativeId, usage, effective) {
       const { driver, command, prefix } = target;
       const configuration = { model: settings.model, effort: settings.effort };
-      await run.model(configuration, nativeId, record.conversation.history().slice(),
+      await record.saveOutput(true);
+      await run.model(configuration, nativeId, undefined,
         { driver: driver.id, agent: driver.displayName, usage, effective });
       record.driver = driver.id;
       record.name = driver.displayName;
@@ -1502,11 +1543,16 @@ async function startSession(options, directory, contextStorage, restore, workflo
       const revision = this.conversation?.revision();
       if (revision && revision !== savedConversationRevision) {
         savedConversationRevision = revision;
-        writes.push(run.conversation(this.conversation.history().slice()).catch(error => {
-          if (savedConversationRevision === revision) savedConversationRevision = 0;
-          console.warn('Conversation output:', error.message);
-          if (requireConversation) throw error;
-        }));
+        // Grava só o que mudou desde a última vez, em vez de reescrever o histórico inteiro.
+        const items = this.conversation.takeDirty();
+        if (items.length) {
+          writes.push(run.conversation(items).then(() => this.conversation.trim(), error => {
+            this.conversation.requeue(items);
+            if (savedConversationRevision === revision) savedConversationRevision = 0;
+            console.warn('Conversation output:', error.message);
+            if (requireConversation) throw error;
+          }));
+        }
       }
       return Promise.all(writes);
     },

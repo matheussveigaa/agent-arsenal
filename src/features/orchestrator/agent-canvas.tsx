@@ -38,6 +38,7 @@ type Drag = {
   ids: string[]; marquee?: CanvasRect | true; moved?: boolean; next?: CanvasLayout; drop?: string; sidebar?: boolean;
 };
 const noAreas: CanvasArea[] = [];
+const CANVAS_FETCH_CONCURRENCY = 4;
 const interactiveSurface = 'input, textarea, select, [contenteditable], .xterm, .agent-canvas-chat, dialog, [role="dialog"]';
 const canvasSessionsForAreas = (sessions: AgentSession[]) => new Map(canvasSessions(sessions, [], 'all').map(session => [canvasId(session), session]));
 
@@ -63,7 +64,24 @@ function useCanvasConversations(sessions: AgentSession[]) {
     const timers = new Map<string, number>();
     const revisions = new Map<string, number>();
 
-    const fetchOne = async (session: AgentSession) => {
+    // Com centenas de sessões salvas, buscar todas as conversas de uma vez travava a abertura do app.
+    // As buscas passam por uma fila com poucas requisições simultâneas, começando pelas sessões abertas.
+    const waiting: AgentSession[] = [];
+    let inFlight = 0;
+    const pump = () => {
+      while (active && inFlight < CANVAS_FETCH_CONCURRENCY && waiting.length) {
+        const next = waiting.shift()!;
+        inFlight++;
+        void fetchNow(next).finally(() => { inFlight--; pump(); });
+      }
+    };
+    const fetchOne = (session: AgentSession) => {
+      const index = waiting.findIndex(item => item.id === session.id);
+      if (index >= 0) waiting.splice(index, 1);
+      if (session.archived) waiting.push(session); else waiting.unshift(session);
+      pump();
+    };
+    const fetchNow = async (session: AgentSession) => {
       const nextRev = (revisions.get(session.id) ?? 0) + 1;
       revisions.set(session.id, nextRev);
       try {

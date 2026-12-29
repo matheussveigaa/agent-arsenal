@@ -17,6 +17,7 @@ const { createTelegramConfigStore } = require('../../electron/services/telegram-
 const { createTelegramBotService } = require('../../electron/services/telegram-bot.cjs');
 const { claudeLimits, codexLimits, antigravityLimits, mergeLimits } = require('../../electron/providers/usage.cjs');
 
+const PARITY_FRAME = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==';
 const providerFixture = path.join(__dirname, '..', 'fixtures', 'provider-cli.cjs');
 const antigravityFixture = path.join(__dirname, '..', 'fixtures', 'antigravity-cli.cjs');
 
@@ -55,7 +56,7 @@ function createMockBotFactory(apiCalls, options = {}) {
       if (method === 'editForumTopic') {
         return { ok: true, result: true };
       }
-      if (method === 'sendMessage' || method === 'sendDocument') {
+      if (method === 'sendMessage' || method === 'sendDocument' || method === 'sendPhoto') {
         msgId += 1;
         return { ok: true, result: { message_id: msgId, chat: { id: payload.chat_id, type: 'private' }, date: 1, text: payload.text || '' } };
       }
@@ -83,6 +84,19 @@ function makeMsg(updateId, text, { chatId = 700, threadId, userId = 10, isForum 
       ...(threadId ? { message_thread_id: threadId, is_topic_message: true } : {}),
       text,
       ...(cmdLen ? { entities: [{ offset: 0, length: cmdLen, type: 'bot_command' }] } : {}),
+    },
+  };
+}
+
+function makeVideoMsg(updateId, caption, { chatId = 700, threadId, userId = 10, isForum = false } = {}) {
+  const { message } = makeMsg(updateId, 'x', { chatId, threadId, userId, isForum });
+  const { text: _text, entities: _entities, ...base } = message;
+  return {
+    update_id: updateId,
+    message: {
+      ...base,
+      caption,
+      video: { file_id: `parity-video-${updateId}`, file_unique_id: 'uv', width: 320, height: 240, duration: 6, file_size: 2048, mime_type: 'video/mp4' },
     },
   };
 }
@@ -296,6 +310,9 @@ for (const providerId of listProviderIds()) {
       controller,
       createBot: createMockBotFactory(apiCalls, { failCreateForumTopic: () => failTopicReason }),
       streamThrottleMs: 0,
+      fetchImpl: async () => ({ ok: true, headers: { get: () => null }, arrayBuffer: async () => Buffer.from('PARITY-VIDEO-BYTES') }),
+      frameExtractor: { extract: async () => ({ status: 'ok', frames: [PARITY_FRAME] }) },
+      rateLimitSleep: async () => {},
     });
     const bot = await service.start({ polling: false });
     t.after(() => service.stop());
@@ -563,6 +580,23 @@ for (const providerId of listProviderIds()) {
       assert.ok(richMsg.payload.text.includes('• <b><code>telegram-format.cjs</code></b>: OK'), `tabela não convertida para ${providerId}: ${richMsg.payload.text}`);
       assert.ok(!richMsg.payload.text.includes('| --- |'), `separador de tabela cru exposto para ${providerId}: ${richMsg.payload.text}`);
 
+      // 4.7. Vídeo recebido no Telegram vira caminho + quadros no provedor real e há feedback 👀 → 👍
+      const videoUpdateId = 470;
+      const idxBeforeVideo = apiCalls.length;
+      await bot.handleUpdate(makeVideoMsg(videoUpdateId, 'conversation-link-check Analise o vídeo'));
+      const videoReactions = () => apiCalls.slice(idxBeforeVideo)
+        .filter(c => c.method === 'setMessageReaction' && c.payload.message_id === videoUpdateId)
+        .map(c => c.payload.reaction[0].emoji);
+      assert.equal(videoReactions()[0], '👀', `reação imediata ausente para vídeo (${providerId})`);
+      assert.ok(apiCalls.slice(idxBeforeVideo).some(c => c.method === 'sendChatAction' && c.payload.action === 'typing'), `typing ausente (${providerId})`);
+      await waitFor(() => !session.pty.state().running && videoReactions().includes('👍'));
+      assert.deepEqual(videoReactions(), ['👀', '👍'], `reações do turno de vídeo (${providerId})`);
+      const videoTurn = session.conversation.history().filter(entry => entry.kind === 'user').at(-1);
+      assert.ok(videoTurn.text.includes('.arsenal/tmp/telegram/video-'), `caminho do vídeo não chegou ao provedor (${providerId}): ${videoTurn.text}`);
+      assert.deepEqual(videoTurn.images, [PARITY_FRAME], `quadros do vídeo não chegaram como imagem (${providerId})`);
+      const savedVideos = await fsp.readdir(path.join(projectDir, '.arsenal', 'tmp', 'telegram'));
+      assert.ok(savedVideos.some(name => name.startsWith('video-') && name.endsWith('.mp4')), `vídeo não salvo no projeto (${providerId})`);
+
       // 5. Encerrar sessão via /stop fecha no desktop (detach + hidden + session-closed) sem duplicar aviso no Telegram
       const beforeStopMsgs = apiCalls.filter(c => c.method === 'sendMessage').length;
       await bot.handleUpdate(makeMsg(6, '/stop'));
@@ -619,6 +653,24 @@ for (const providerId of listProviderIds()) {
       return sent.find(c => !c.payload.text.startsWith('⏳') && !c.payload.text.startsWith('ℹ️'));
     });
     assert.ok(topicReply.payload.text.length > 0, `resposta no tópico vazia para ${providerId}`);
+
+    // 6c.1. Imagem citada pelo agente é enviada ao mesmo tópico com legenda (sendPhoto) para todos os provedores
+    await fsp.mkdir(path.join(projectDir, 'shots'), { recursive: true });
+    const shotBytes = Buffer.alloc(40);
+    Buffer.from('89504e470d0a1a0a', 'hex').copy(shotBytes, 0);
+    shotBytes.writeUInt32BE(13, 8);
+    shotBytes.write('IHDR', 12, 'ascii');
+    shotBytes.writeUInt32BE(640, 16);
+    shotBytes.writeUInt32BE(480, 20);
+    await fsp.writeFile(path.join(projectDir, 'shots', `${providerId}.png`), shotBytes);
+    const desktopRecord = sessions.get(desktopSession.id);
+    const beforeImageSend = apiCalls.length;
+    desktopRecord.conversation.add({ kind: 'assistant', text: `Screenshot gerado em \`shots/${providerId}.png\`` });
+    controller.emit({ type: 'conversation-changed', id: desktopSession.id });
+    const photoCall = await waitFor(() => apiCalls.slice(beforeImageSend).find(c => c.method === 'sendPhoto'));
+    assert.equal(photoCall.payload.chat_id, -100555);
+    assert.equal(photoCall.payload.message_thread_id, syncedThreadId, `foto fora do tópico para ${providerId}`);
+    assert.ok(photoCall.payload.caption.includes(`shots/${providerId}.png`), `legenda ausente para ${providerId}: ${photoCall.payload.caption}`);
 
     // 6d. /new executado no tópico General (threadId 1) cria novo tópico automaticamente e não envia message_thread_id=1
     const topicsBeforeGeneralNew = apiCalls.filter(c => c.method === 'createForumTopic').length;

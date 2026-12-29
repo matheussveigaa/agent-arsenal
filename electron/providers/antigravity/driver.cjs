@@ -1,6 +1,3 @@
-const { access } = require('node:fs/promises');
-const os = require('node:os');
-const path = require('node:path');
 const { CLIDriver } = require('../base.cjs');
 
 const antigravityQuotaArgs = ['usage', '--json'];
@@ -10,17 +7,8 @@ class AntigravityDriver extends CLIDriver {
     super('antigravity', 'Antigravity');
     this.binaryName = 'agy';
     this.authStatusArgs = antigravityQuotaArgs;
-  }
-
-  async detectBinaryPath() {
-    const binary = await super.detectBinaryPath();
-    if (binary && (process.platform !== 'win32' || /\.exe$/i.test(binary))) return binary;
-    const directory = process.platform === 'win32'
-      ? process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'agy', 'bin')
-      : path.join(os.homedir(), '.local', 'bin');
-    if (!directory) return null;
-    const candidate = path.join(directory, process.platform === 'win32' ? 'agy.exe' : 'agy');
-    try { await access(candidate); return candidate; } catch { return null; }
+    // Only the native agy.exe is usable on Windows; .cmd shims are ignored (known dirs include %LOCALAPPDATA%\agy\bin and ~/.local/bin).
+    this.windowsExtensions = ['.exe'];
   }
 
   authStatus({ stdout, stderr }, success) {
