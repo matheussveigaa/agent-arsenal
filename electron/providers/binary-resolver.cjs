@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFile } = require('node:child_process');
+const { spawn } = require('node:child_process');
 
 const LOGIN_SHELL_TIMEOUT_MS = 8000;
 const REGISTRY_TIMEOUT_MS = 4000;
@@ -63,15 +63,47 @@ function parseLoginShellPath(output, platform) {
   return splitPath(text.slice(start + PATH_START.length, end), platform);
 }
 
-/** @param {string} command @param {string[]} args @param {{ timeout?: number, env?: NodeJS.ProcessEnv }} [options] */
-function run(command, args, { timeout, env } = {}) {
+const OUTPUT_LIMIT = 256 * 1024;
+const OUTPUT_GRACE_MS = 150;
+
+/**
+ * Runs a probe and settles on the process `exit` (not on pipe close): a login profile can leave a background
+ * child holding stdout open, which would keep `execFile` pending forever. `detached` puts the probe in its own
+ * session (no controlling terminal) so the whole group can be killed once the answer is in.
+ * @param {string} command @param {string[]} args
+ * @param {{ timeout?: number, env?: NodeJS.ProcessEnv, detached?: boolean }} [options]
+ */
+function run(command, args, { timeout, env, detached = false } = {}) {
   return new Promise((resolve, reject) => {
-    const child = execFile(command, args, { timeout, env, windowsHide: true, maxBuffer: 256 * 1024 }, (error, stdout) => {
+    const child = spawn(command, args, { env, detached, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    let output = '';
+    let settled = false;
+    let timer = null;
+    const killTree = () => {
+      try {
+        if (detached && child.pid && process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch { /* Already gone. */ }
+    };
+    const settle = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killTree();
       if (error) reject(error);
-      else resolve({ stdout: String(stdout) });
+      else resolve({ stdout: output });
+    };
+    if (timeout) timer = setTimeout(() => settle(Object.assign(new Error('Tempo esgotado: ' + command), { killed: true })), timeout);
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      if (output.length > OUTPUT_LIMIT) settle(new Error('Saída grande demais: ' + command));
     });
-    child.stdin?.on('error', () => {});
-    child.stdin?.end();
+    child.on('error', settle);
+    child.on('exit', code => {
+      // A saída final pode chegar depois do `exit`: dá uma pequena margem antes de resolver.
+      const exitError = code === 0 ? undefined : Object.assign(new Error(`${command} saiu com código ${code}`), { code });
+      setTimeout(() => settle(exitError), OUTPUT_GRACE_MS);
+    });
   });
 }
 
@@ -138,12 +170,20 @@ function createBinaryResolver(options = {}) {
     const fish = path.basename(shell) === 'fish';
     const script = fish ? `printf '%s%s%s' ${PATH_START} (string join : $PATH) ${PATH_END}`
       : `printf '%s%s%s' '${PATH_START}' "$PATH" '${PATH_END}'`;
+    let hardLimit;
     try {
-      const { stdout } = await runCommand(shell, [fish ? '-lc' : '-ilc', script], {
-        timeout: LOGIN_SHELL_TIMEOUT_MS, env: { ...env, TERM: 'dumb', CI: '1' },
+      // Nova sessão (sem terminal de controle): um shell interativo não pode parar por job control.
+      const probe = runCommand(shell, [fish ? '-lc' : '-ilc', script], {
+        timeout: LOGIN_SHELL_TIMEOUT_MS, env: { ...env, TERM: 'dumb', CI: '1' }, detached: true,
       });
+      // Limite duro: mesmo que o processo não responda, a detecção nunca fica pendente.
+      const limit = new Promise((_, reject) => {
+        hardLimit = setTimeout(() => reject(new Error('login shell timeout')), LOGIN_SHELL_TIMEOUT_MS + 2000);
+        hardLimit.unref?.();
+      });
+      const { stdout } = await Promise.race([probe, limit]);
       return parseLoginShellPath(stdout, platform);
-    } catch { return []; }
+    } catch { return []; } finally { clearTimeout(hardLimit); }
   }
 
   async function registryDirectories() {
